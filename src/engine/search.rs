@@ -1,0 +1,1877 @@
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use chrono::{DateTime as ChronoDateTime, Utc};
+use serde_json::{json, Map, Value};
+use tantivy::collector::{Collector, Count, SegmentCollector, TopDocs};
+use tantivy::query::Query;
+use tantivy::schema::Value as TantivyValue;
+use tantivy::{
+    DocAddress, DocId, Score, Searcher, SegmentOrdinal, SegmentReader, TantivyDocument,
+    TantivyError,
+};
+
+use crate::engine::fast_field_cache::FastFieldCache;
+use crate::engine::highlight::HighlightRequest;
+use crate::engine::query::HighlightSpec;
+use crate::engine::schema::{CompiledSchema, FieldKind, FIELD_ID};
+use crate::error::{AppError, Result};
+
+/// Wrapper around any Tantivy `Collector` that forces `requires_scoring() == true`
+/// so queries that filter by score (`min_score`, `function_score`) always receive
+/// real BM25 scores even during `Count` or `AggregationCollector` execution.
+pub struct ScoringCollector<C>(pub C);
+
+impl<C: Collector> Collector for ScoringCollector<C> {
+    type Fruit = C::Fruit;
+    type Child = C::Child;
+
+    fn for_segment(
+        &self,
+        segment_local_id: SegmentOrdinal,
+        segment: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        self.0.for_segment(segment_local_id, segment)
+    }
+
+    fn requires_scoring(&self) -> bool {
+        true
+    }
+
+    fn merge_fruits(
+        &self,
+        segment_fruits: Vec<<Self::Child as SegmentCollector>::Fruit>,
+    ) -> tantivy::Result<Self::Fruit> {
+        self.0.merge_fruits(segment_fruits)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortMissing {
+    First,
+    Last,
+}
+
+#[derive(Debug, Clone)]
+pub enum SortSpec {
+    Score {
+        desc: bool,
+    },
+    Id {
+        desc: bool,
+    },
+    Doc {
+        desc: bool,
+    },
+    Field {
+        name: String,
+        kind: FieldKind,
+        desc: bool,
+        missing: SortMissing,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SortValue {
+    F64(f64),
+    I64(i64),
+    Str(String),
+    Missing,
+}
+
+impl SortValue {
+    pub fn to_json(&self) -> Value {
+        match self {
+            SortValue::F64(f) => json!(f),
+            SortValue::I64(i) => json!(i),
+            SortValue::Str(s) => Value::String(s.clone()),
+            SortValue::Missing => Value::Null,
+        }
+    }
+
+    pub fn from_json(v: &Value, spec: &SortSpec) -> Result<Self> {
+        if v.is_null() {
+            return Ok(SortValue::Missing);
+        }
+        match spec {
+            SortSpec::Score { .. } => v
+                .as_f64()
+                .map(SortValue::F64)
+                .ok_or_else(|| AppError::Invalid("search_after score must be numeric".into())),
+            SortSpec::Id { .. } => v
+                .as_str()
+                .map(|s| SortValue::Str(s.to_string()))
+                .ok_or_else(|| AppError::Invalid("search_after _id must be string".into())),
+            SortSpec::Doc { .. } => v
+                .as_i64()
+                .map(SortValue::I64)
+                .ok_or_else(|| AppError::Invalid("search_after _doc must be integer".into())),
+            SortSpec::Field { kind, .. } => match kind {
+                FieldKind::I64 | FieldKind::Date | FieldKind::Bool => v
+                    .as_i64()
+                    .or_else(|| v.as_f64().map(|f| f as i64))
+                    .map(SortValue::I64)
+                    .ok_or_else(|| {
+                        AppError::Invalid("search_after numeric/date value must be integer".into())
+                    }),
+                FieldKind::F64 => v
+                    .as_f64()
+                    .map(SortValue::F64)
+                    .ok_or_else(|| AppError::Invalid("search_after float must be numeric".into())),
+                FieldKind::Keyword | FieldKind::Text => v
+                    .as_str()
+                    .map(|s| SortValue::Str(s.to_string()))
+                    .ok_or_else(|| AppError::Invalid("search_after keyword must be string".into())),
+            },
+        }
+    }
+
+    fn cmp_with_order(&self, other: &Self, desc: bool, missing: SortMissing) -> Ordering {
+        match (self, other) {
+            (SortValue::Missing, SortValue::Missing) => Ordering::Equal,
+            (SortValue::Missing, _) => match missing {
+                SortMissing::First => Ordering::Less,
+                SortMissing::Last => Ordering::Greater,
+            },
+            (_, SortValue::Missing) => match missing {
+                SortMissing::First => Ordering::Greater,
+                SortMissing::Last => Ordering::Less,
+            },
+            (a, b) => {
+                let ord = match (a, b) {
+                    (SortValue::F64(x), SortValue::F64(y)) => x.total_cmp(y),
+                    (SortValue::I64(x), SortValue::I64(y)) => x.cmp(y),
+                    (SortValue::Str(x), SortValue::Str(y)) => x.cmp(y),
+                    _ => Ordering::Equal,
+                };
+                if desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            }
+        }
+    }
+}
+
+impl SortSpec {
+    pub fn is_desc(&self) -> bool {
+        match self {
+            SortSpec::Score { desc }
+            | SortSpec::Id { desc }
+            | SortSpec::Doc { desc }
+            | SortSpec::Field { desc, .. } => *desc,
+        }
+    }
+
+    pub fn missing(&self) -> SortMissing {
+        match self {
+            SortSpec::Field { missing, .. } => *missing,
+            _ => SortMissing::Last,
+        }
+    }
+
+    pub fn parse_es_sort(raw: &Value, schema: &CompiledSchema) -> Result<Vec<Self>> {
+        let items: Vec<&Value> = match raw {
+            Value::Array(arr) => arr.iter().collect(),
+            other => vec![other],
+        };
+        let mut specs = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                Value::String(field) => {
+                    if let Some(stripped) = field.strip_prefix('-') {
+                        specs.push(Self::from_field_and_opts(
+                            stripped,
+                            Some("desc"),
+                            SortMissing::Last,
+                            schema,
+                        )?);
+                    } else {
+                        specs.push(Self::from_field_and_opts(
+                            field,
+                            None,
+                            SortMissing::Last,
+                            schema,
+                        )?);
+                    }
+                }
+                Value::Object(obj) => {
+                    if obj.len() != 1 {
+                        return Err(AppError::Invalid("sort entry must have one field".into()));
+                    }
+                    let (field, v) = obj.iter().next().unwrap();
+                    let (order_str, missing) = match v {
+                        Value::String(s) => (Some(s.as_str()), SortMissing::Last),
+                        Value::Object(o) => {
+                            let ord = o.get("order").and_then(|x| x.as_str());
+                            let miss = match o.get("missing") {
+                                None | Some(Value::Null) => SortMissing::Last,
+                                Some(Value::String(s)) if s == "_first" => SortMissing::First,
+                                Some(Value::String(s)) if s == "_last" => SortMissing::Last,
+                                Some(other) => {
+                                    return Err(AppError::Invalid(format!(
+                                        "sort missing must be '_first' or '_last', got {other}"
+                                    )));
+                                }
+                            };
+                            (ord, miss)
+                        }
+                        _ => return Err(AppError::Invalid("invalid sort field options".into())),
+                    };
+                    specs.push(Self::from_field_and_opts(field, order_str, missing, schema)?);
+                }
+                _ => return Err(AppError::Invalid("invalid sort clause".into())),
+            }
+        }
+        if specs.is_empty() {
+            specs.push(SortSpec::Score { desc: true });
+        }
+        Ok(specs)
+    }
+
+    fn from_field_and_opts(
+        field: &str,
+        order: Option<&str>,
+        missing: SortMissing,
+        schema: &CompiledSchema,
+    ) -> Result<Self> {
+        let parse_order = |default_desc: bool| -> Result<bool> {
+            match order {
+                None => Ok(default_desc),
+                Some(s) if s.eq_ignore_ascii_case("desc") => Ok(true),
+                Some(s) if s.eq_ignore_ascii_case("asc") => Ok(false),
+                Some(other) => Err(AppError::Invalid(format!("invalid sort order '{other}'"))),
+            }
+        };
+
+        match field {
+            "_score" => Ok(SortSpec::Score {
+                desc: parse_order(true)?,
+            }),
+            "_id" => Ok(SortSpec::Id {
+                desc: parse_order(false)?,
+            }),
+            "_doc" => Ok(SortSpec::Doc {
+                desc: parse_order(false)?,
+            }),
+            other => {
+                let spec = schema.field_spec(other).ok_or_else(|| {
+                    AppError::Invalid(format!("cannot sort on unmapped field '{other}'"))
+                })?;
+                if !spec.fast {
+                    return Err(AppError::Invalid(format!(
+                        "cannot sort on field '{other}' with doc_values: false"
+                    )));
+                }
+                Ok(SortSpec::Field {
+                    name: other.to_string(),
+                    kind: spec.kind,
+                    desc: parse_order(false)?,
+                    missing,
+                })
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum SourceFilter {
+    All,
+    None,
+    Filter {
+        includes: Vec<String>,
+        excludes: Vec<String>,
+    },
+}
+
+impl SourceFilter {
+    pub fn from_es(raw: Option<&Value>) -> Result<Self> {
+        let Some(v) = raw else {
+            return Ok(SourceFilter::All);
+        };
+        match v {
+            Value::Bool(true) => Ok(SourceFilter::All),
+            Value::Bool(false) => Ok(SourceFilter::None),
+            Value::String(s) => Ok(SourceFilter::Filter {
+                includes: vec![s.clone()],
+                excludes: Vec::new(),
+            }),
+            Value::Array(arr) => Ok(SourceFilter::Filter {
+                includes: arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect(),
+                excludes: Vec::new(),
+            }),
+            Value::Object(obj) => {
+                let includes = obj
+                    .get("includes")
+                    .and_then(|x| x.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let excludes = obj
+                    .get("excludes")
+                    .and_then(|x| x.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(SourceFilter::Filter { includes, excludes })
+            }
+            _ => Err(AppError::Invalid("invalid _source parameter".into())),
+        }
+    }
+
+    pub fn apply(&self, source: Value) -> Option<Value> {
+        match self {
+            SourceFilter::All => Some(source),
+            SourceFilter::None => None,
+            SourceFilter::Filter { includes, excludes } => {
+                let Some(obj) = source.as_object() else {
+                    return Some(source);
+                };
+                let mut out = Map::new();
+                for (k, v) in obj {
+                    let included = includes.is_empty()
+                        || includes
+                            .iter()
+                            .any(|p| p == k || p.starts_with(&format!("{k}.")));
+                    let excluded = excludes.iter().any(|p| p == k);
+                    if included && !excluded {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+                Some(Value::Object(out))
+            }
+        }
+    }
+}
+
+// --- Collapse & inner_hits ---
+
+#[derive(Debug, Clone)]
+pub struct InnerHitsSpec {
+    pub name: String,
+    pub size: usize,
+    pub from: usize,
+    pub sort: Vec<SortSpec>,
+    pub has_explicit_sort: bool,
+    pub source_filter: SourceFilter,
+    pub highlight: Option<HighlightRequest>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CollapseSpec {
+    pub field: String,
+    pub kind: FieldKind,
+    pub inner_hits: Vec<InnerHitsSpec>,
+}
+
+impl CollapseSpec {
+    pub fn from_es(raw: &Value, outer_size: usize, schema: &CompiledSchema) -> Result<Self> {
+        let obj = raw
+            .as_object()
+            .ok_or_else(|| AppError::Invalid("collapse must be an object".into()))?;
+        for k in obj.keys() {
+            if !matches!(
+                k.as_str(),
+                "field" | "inner_hits" | "max_concurrent_group_searches"
+            ) {
+                return Err(AppError::Invalid(format!(
+                    "collapse: unsupported option '{k}'"
+                )));
+            }
+        }
+        let field = obj
+            .get("field")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::Invalid("collapse.field must be a nonempty string".into()))?;
+        if let Some(v) = obj.get("max_concurrent_group_searches") {
+            if !v.is_null() {
+                let n = v.as_i64().ok_or_else(|| {
+                    AppError::Invalid(
+                        "collapse.max_concurrent_group_searches must be an integer in [1,16]".into(),
+                    )
+                })?;
+                if !(1..=16).contains(&n) {
+                    return Err(AppError::Invalid(
+                        "collapse.max_concurrent_group_searches must be an integer in [1,16]".into(),
+                    ));
+                }
+            }
+        }
+
+        let fspec = schema.field_spec(field).ok_or_else(|| {
+            AppError::Invalid(format!("collapse field '{field}' is not mapped"))
+        })?;
+        if !matches!(
+            fspec.kind,
+            FieldKind::Keyword | FieldKind::I64 | FieldKind::F64 | FieldKind::Date
+        ) {
+            return Err(AppError::Invalid(format!(
+                "collapse field '{field}' must be keyword, numeric, or date"
+            )));
+        }
+        if !fspec.fast {
+            return Err(AppError::Invalid(format!(
+                "collapse field '{field}' requires doc_values: true"
+            )));
+        }
+
+        let mut inner_hits = Vec::new();
+        if let Some(raw_inner) = obj.get("inner_hits").filter(|v| !v.is_null()) {
+            let items: Vec<&Value> = match raw_inner {
+                Value::Object(_) => vec![raw_inner],
+                Value::Array(arr) => {
+                    if arr.is_empty() {
+                        return Err(AppError::Invalid(
+                            "collapse.inner_hits array must not be empty".into(),
+                        ));
+                    }
+                    arr.iter().collect()
+                }
+                _ => {
+                    return Err(AppError::Invalid(
+                        "collapse.inner_hits must be an object or array of objects".into(),
+                    ));
+                }
+            };
+            let require_name = items.len() > 1;
+            let mut seen_names = HashSet::new();
+            let mut total_inner_size = 0usize;
+            for item in items {
+                let ih_obj = item.as_object().ok_or_else(|| {
+                    AppError::Invalid("collapse.inner_hits entry must be an object".into())
+                })?;
+                if ih_obj.contains_key("collapse") {
+                    return Err(AppError::Invalid(
+                        "collapse.inner_hits: nested collapse is not supported".into(),
+                    ));
+                }
+                for k in ih_obj.keys() {
+                    if !matches!(
+                        k.as_str(),
+                        "name" | "size" | "from" | "sort" | "_source" | "highlight"
+                    ) {
+                        return Err(AppError::Invalid(format!(
+                            "collapse.inner_hits: unsupported option '{k}'"
+                        )));
+                    }
+                }
+                let name = match ih_obj.get("name").filter(|v| !v.is_null()) {
+                    Some(v) => v
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            AppError::Invalid(
+                                "collapse.inner_hits.name must be a nonempty string".into(),
+                            )
+                        })?
+                        .to_string(),
+                    None if require_name => {
+                        return Err(AppError::Invalid(
+                            "collapse.inner_hits.name is required when multiple inner_hits are specified"
+                                .into(),
+                        ));
+                    }
+                    None => field.to_string(),
+                };
+                if !seen_names.insert(name.clone()) {
+                    return Err(AppError::Invalid(format!(
+                        "collapse.inner_hits: duplicate name '{name}'"
+                    )));
+                }
+                let size = match ih_obj.get("size").filter(|v| !v.is_null()) {
+                    Some(v) => {
+                        let n = v.as_i64().ok_or_else(|| {
+                            AppError::Invalid(
+                                "collapse.inner_hits.size must be an integer in [0,100]".into(),
+                            )
+                        })?;
+                        if !(0..=100).contains(&n) {
+                            return Err(AppError::Invalid(
+                                "collapse.inner_hits.size must be an integer in [0,100]".into(),
+                            ));
+                        }
+                        n as usize
+                    }
+                    None => 3,
+                };
+                let from = match ih_obj.get("from").filter(|v| !v.is_null()) {
+                    Some(v) => {
+                        let n = v.as_i64().ok_or_else(|| {
+                            AppError::Invalid(
+                                "collapse.inner_hits.from must be an integer in [0,10000]".into(),
+                            )
+                        })?;
+                        if !(0..=10_000).contains(&n) {
+                            return Err(AppError::Invalid(
+                                "collapse.inner_hits.from must be an integer in [0,10000]".into(),
+                            ));
+                        }
+                        n as usize
+                    }
+                    None => 0,
+                };
+                if from.saturating_add(size) > 10_000 {
+                    return Err(AppError::Invalid(
+                        "collapse.inner_hits from + size must be <= 10000".into(),
+                    ));
+                }
+                total_inner_size += size;
+                let (sort, has_explicit_sort) = match ih_obj.get("sort").filter(|v| !v.is_null()) {
+                    Some(s) => (SortSpec::parse_es_sort(s, schema)?, true),
+                    None => (vec![SortSpec::Score { desc: true }], false),
+                };
+                let source_filter = SourceFilter::from_es(ih_obj.get("_source"))?;
+                let highlight = match ih_obj.get("highlight").filter(|v| !v.is_null()) {
+                    Some(h) => Some(HighlightRequest::from_es_value(h)?),
+                    None => None,
+                };
+                inner_hits.push(InnerHitsSpec {
+                    name,
+                    size,
+                    from,
+                    sort,
+                    has_explicit_sort,
+                    source_filter,
+                    highlight,
+                });
+            }
+            if outer_size.saturating_mul(total_inner_size) > 1_000 {
+                return Err(AppError::Invalid(format!(
+                    "collapse size * inner_hits.size ({}) exceeds maximum of 1000",
+                    outer_size.saturating_mul(total_inner_size)
+                )));
+            }
+        }
+
+        Ok(CollapseSpec {
+            field: field.to_string(),
+            kind: fspec.kind,
+            inner_hits,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CollapseKey {
+    Missing,
+    Str(String),
+    I64(i64),
+    F64Bits(u64),
+    DateNs(i64),
+}
+
+impl CollapseKey {
+    pub fn to_es_field_value(&self) -> Option<Value> {
+        match self {
+            CollapseKey::Missing => None,
+            CollapseKey::Str(s) => Some(Value::String(s.clone())),
+            CollapseKey::I64(n) => Some(json!(n)),
+            CollapseKey::F64Bits(b) => Some(json!(f64::from_bits(*b))),
+            CollapseKey::DateNs(ns) => {
+                let dt = ChronoDateTime::<Utc>::from_timestamp_nanos(*ns);
+                Some(Value::String(dt.to_rfc3339()))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub index: String,
+    pub id: String,
+    pub score: Option<f64>,
+    pub source: Option<Value>,
+    pub sort: Option<Vec<SortValue>>,
+    pub highlight: Option<BTreeMap<String, Vec<String>>>,
+    pub fields: Option<Map<String, Value>>,
+    pub inner_hits: Option<Map<String, Value>>,
+}
+
+impl SearchHit {
+    pub fn to_es_json(self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("_index".into(), Value::String(self.index));
+        obj.insert("_id".into(), Value::String(self.id));
+        obj.insert(
+            "_score".into(),
+            self.score.map(|s| json!(s)).unwrap_or(Value::Null),
+        );
+        if let Some(src) = self.source {
+            obj.insert("_source".into(), src);
+        }
+        if let Some(fields) = self.fields {
+            obj.insert("fields".into(), Value::Object(fields));
+        }
+        if let Some(hl) = self.highlight {
+            obj.insert(
+                "highlight".into(),
+                serde_json::to_value(hl).unwrap_or(Value::Null),
+            );
+        }
+        if let Some(sort) = self.sort {
+            obj.insert(
+                "sort".into(),
+                Value::Array(sort.into_iter().map(|s| s.to_json()).collect()),
+            );
+        }
+        if let Some(ih) = self.inner_hits {
+            obj.insert("inner_hits".into(), Value::Object(ih));
+        }
+        Value::Object(obj)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_single_index_hits(
+    searcher: &Searcher,
+    schema: &CompiledSchema,
+    index_name: &str,
+    query: &dyn Query,
+    from: usize,
+    size: usize,
+    track_total_hits: bool,
+    track_scores: bool,
+    force_scoring_for_filter: bool,
+    sort_specs: &[SortSpec],
+    has_explicit_sort: bool,
+    search_after: Option<&[SortValue]>,
+    source_filter: &SourceFilter,
+    hl_req: Option<&HighlightRequest>,
+    hl_spec: Option<&HighlightSpec>,
+    collapse: Option<&CollapseSpec>,
+    fast_field_cache: Option<&Arc<FastFieldCache>>,
+) -> Result<(Vec<SearchHit>, u64, Option<f64>)> {
+    if let Some(col_spec) = collapse {
+        return execute_collapsed_single_index(
+            searcher,
+            schema,
+            index_name,
+            query,
+            from,
+            size,
+            track_scores,
+            force_scoring_for_filter,
+            sort_specs,
+            has_explicit_sort,
+            source_filter,
+            hl_req,
+            hl_spec,
+            col_spec,
+            fast_field_cache,
+        );
+    }
+
+    if size == 0 {
+        let total = if track_total_hits {
+            if force_scoring_for_filter {
+                searcher.search(query, &ScoringCollector(Count))? as u64
+            } else {
+                searcher.search(query, &Count)? as u64
+            }
+        } else {
+            0
+        };
+        return Ok((Vec::new(), total, None));
+    }
+
+    let is_pure_score_desc = sort_specs.len() == 1
+        && matches!(sort_specs[0], SortSpec::Score { desc: true })
+        && search_after.is_none();
+
+    // Fast path: pure BM25 score descending (both default and explicit `sort: [{"_score": "desc"}]`).
+    // When track_total_hits == false, TopDocs runs WITHOUT Count, enabling Tantivy Block-Max WAND!
+    if is_pure_score_desc {
+        let limit = from + size;
+        let (top_docs, total): (Vec<(Score, DocAddress)>, u64) = if track_total_hits {
+            let (td, cnt) = searcher.search(
+                query,
+                &(TopDocs::with_limit(limit).order_by_score(), Count),
+            )?;
+            (td, cnt as u64)
+        } else {
+            let td = searcher.search(query, &TopDocs::with_limit(limit).order_by_score())?;
+            let cnt = td.len() as u64;
+            (td, cnt)
+        };
+
+        let max_score = top_docs.first().map(|(s, _)| *s as f64);
+        let mut hits = Vec::with_capacity(size.min(top_docs.len()));
+        for (score, addr) in top_docs.into_iter().skip(from).take(size) {
+            let sort_out = if has_explicit_sort {
+                Some(vec![SortValue::F64(score as f64)])
+            } else {
+                None
+            };
+            hits.push(hydrate_hit(
+                searcher,
+                schema,
+                index_name,
+                addr,
+                Some(score as f64),
+                sort_out,
+                source_filter,
+                hl_req,
+                hl_spec,
+                None,
+                None,
+            )?);
+        }
+        return Ok((hits, total, max_score));
+    }
+
+    // General path: explicit sort, multi-field sort, `track_scores`, and/or `search_after`.
+    // Uses a Tantivy `Collector` with lazy cached fast-field opening, SIMD block-at-a-time
+    // `for_each_no_score` when scoring is disabled, and a bounded per-segment top-K heap.
+    let expose_score =
+        track_scores || sort_specs.iter().any(|s| matches!(s, SortSpec::Score { .. }));
+    let compute_score = expose_score || force_scoring_for_filter;
+    let limit = from + size;
+
+    let collector = SortedTopDocsCollector {
+        limit,
+        sort_specs: Arc::from(sort_specs),
+        search_after: search_after.map(Arc::from),
+        expose_score,
+        compute_score,
+        fast_field_cache: fast_field_cache.cloned(),
+    };
+    let (candidates, total_matches, max_score) = searcher.search(query, &collector)?;
+
+    let mut hits = Vec::with_capacity(size.min(candidates.len()));
+    for cand in candidates.into_iter().skip(from).take(size) {
+        let hit_score = if expose_score {
+            Some(cand.score as f64)
+        } else {
+            None
+        };
+        let sort_out = if has_explicit_sort || search_after.is_some() {
+            Some(cand.keys.into_vec())
+        } else {
+            None
+        };
+        hits.push(hydrate_hit(
+            searcher,
+            schema,
+            index_name,
+            cand.addr,
+            hit_score,
+            sort_out,
+            source_filter,
+            hl_req,
+            hl_spec,
+            None,
+            None,
+        )?);
+    }
+
+    Ok((hits, total_matches, max_score))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_collapsed_single_index(
+    searcher: &Searcher,
+    schema: &CompiledSchema,
+    index_name: &str,
+    query: &dyn Query,
+    from: usize,
+    size: usize,
+    track_scores: bool,
+    force_scoring_for_filter: bool,
+    sort_specs: &[SortSpec],
+    has_explicit_sort: bool,
+    source_filter: &SourceFilter,
+    hl_req: Option<&HighlightRequest>,
+    hl_spec: Option<&HighlightSpec>,
+    collapse: &CollapseSpec,
+    fast_field_cache: Option<&Arc<FastFieldCache>>,
+) -> Result<(Vec<SearchHit>, u64, Option<f64>)> {
+    let any_inner_needs_score = collapse
+        .inner_hits
+        .iter()
+        .any(|ih| ih.sort.iter().any(|s| matches!(s, SortSpec::Score { .. })));
+    let expose_score =
+        track_scores || sort_specs.iter().any(|s| matches!(s, SortSpec::Score { .. }));
+    let compute_score = expose_score || force_scoring_for_filter || any_inner_needs_score;
+
+    let weight = if compute_score {
+        query.weight(tantivy::query::EnableScoring::enabled_from_searcher(searcher))?
+    } else {
+        query.weight(tantivy::query::EnableScoring::disabled_from_searcher(searcher))?
+    };
+
+    struct GroupState {
+        head_addr: DocAddress,
+        head_score: Score,
+        head_keys: Vec<SortValue>,
+        members: Vec<(DocAddress, Score)>,
+    }
+
+    let collect_members = !collapse.inner_hits.is_empty();
+    let mut groups: HashMap<CollapseKey, GroupState> = HashMap::new();
+    let mut total_matches = 0u64;
+    let mut max_score: Option<f64> = None;
+    let cache_ref = fast_field_cache.map(|c| c.as_ref());
+
+    for (seg_ord, seg_reader) in searcher.segment_readers().iter().enumerate() {
+        let alive = seg_reader.alive_bitset();
+        let mut scorer = weight.scorer(seg_reader, 1.0)?;
+        let mut doc = scorer.doc();
+        if doc == tantivy::TERMINATED {
+            continue;
+        }
+        let mut readers: Option<(SegmentSortReaders, SegmentCollapseReader)> = None;
+
+        while doc != tantivy::TERMINATED {
+            if alive.map_or(true, |b| b.is_alive(doc)) {
+                let (sort_readers, col_reader) = match readers.as_ref() {
+                    Some(pair) => pair,
+                    None => readers.insert((
+                        SegmentSortReaders::open_cached(seg_reader, sort_specs, cache_ref)?,
+                        SegmentCollapseReader::open_cached(
+                            seg_reader,
+                            &collapse.field,
+                            collapse.kind,
+                            cache_ref,
+                        )?,
+                    )),
+                };
+                total_matches += 1;
+                let score = if compute_score { scorer.score() } else { 0.0 };
+                if expose_score {
+                    let s64 = score as f64;
+                    max_score = Some(max_score.map_or(s64, |m| m.max(s64)));
+                }
+                let addr = DocAddress::new(seg_ord as u32, doc);
+                let keys = sort_readers.extract_keys(doc, score);
+                let ckey = col_reader.extract_key(doc);
+
+                match groups.get_mut(&ckey) {
+                    Some(g) => {
+                        let cmp = cmp_sort_keys(&keys, &g.head_keys, sort_specs)
+                            .then_with(|| addr.cmp(&g.head_addr));
+                        if cmp == Ordering::Less {
+                            g.head_addr = addr;
+                            g.head_score = score;
+                            g.head_keys = keys;
+                        }
+                        if collect_members {
+                            g.members.push((addr, score));
+                        }
+                    }
+                    None => {
+                        let members = if collect_members {
+                            vec![(addr, score)]
+                        } else {
+                            Vec::new()
+                        };
+                        groups.insert(
+                            ckey,
+                            GroupState {
+                                head_addr: addr,
+                                head_score: score,
+                                head_keys: keys,
+                                members,
+                            },
+                        );
+                    }
+                }
+            }
+            doc = scorer.advance();
+        }
+    }
+
+    if size == 0 {
+        return Ok((Vec::new(), total_matches, max_score));
+    }
+
+    let mut ordered: Vec<(CollapseKey, GroupState)> = groups.into_iter().collect();
+    ordered.sort_by(|a, b| {
+        cmp_sort_keys(&a.1.head_keys, &b.1.head_keys, sort_specs)
+            .then_with(|| a.1.head_addr.cmp(&b.1.head_addr))
+    });
+
+    let mut hits = Vec::with_capacity(size.min(ordered.len()));
+    for (ckey, group) in ordered.into_iter().skip(from).take(size) {
+        let fields_map = ckey.to_es_field_value().map(|v| {
+            let mut m = Map::new();
+            m.insert(collapse.field.clone(), Value::Array(vec![v]));
+            m
+        });
+
+        let inner_hits_map = if !collapse.inner_hits.is_empty() {
+            let mut ih_out = Map::new();
+            for ih in &collapse.inner_hits {
+                let ih_val = build_inner_hits_for_group(
+                    searcher,
+                    schema,
+                    index_name,
+                    &group.members,
+                    ih,
+                    hl_spec,
+                    cache_ref,
+                )?;
+                ih_out.insert(ih.name.clone(), ih_val);
+            }
+            Some(ih_out)
+        } else {
+            None
+        };
+
+        let hit_score = if expose_score {
+            Some(group.head_score as f64)
+        } else {
+            None
+        };
+        let sort_out = if has_explicit_sort {
+            Some(group.head_keys)
+        } else {
+            None
+        };
+
+        hits.push(hydrate_hit(
+            searcher,
+            schema,
+            index_name,
+            group.head_addr,
+            hit_score,
+            sort_out,
+            source_filter,
+            hl_req,
+            hl_spec,
+            fields_map,
+            inner_hits_map,
+        )?);
+    }
+
+    Ok((hits, total_matches, max_score))
+}
+
+fn build_inner_hits_for_group(
+    searcher: &Searcher,
+    schema: &CompiledSchema,
+    index_name: &str,
+    members: &[(DocAddress, Score)],
+    ih: &InnerHitsSpec,
+    hl_spec: Option<&HighlightSpec>,
+    fast_field_cache: Option<&FastFieldCache>,
+) -> Result<Value> {
+    let expose_score = ih.sort.iter().any(|s| matches!(s, SortSpec::Score { .. }));
+    let total = members.len() as u64;
+    let mut max_score: Option<f64> = None;
+
+    // Open segment sort readers lazily per segment ordinal.
+    let seg_readers = searcher.segment_readers();
+    let mut cached_sort_readers: Vec<Option<SegmentSortReaders>> =
+        (0..seg_readers.len()).map(|_| None).collect();
+
+    let mut ranked: Vec<(DocAddress, Score, Vec<SortValue>)> = Vec::with_capacity(members.len());
+    for &(addr, score) in members {
+        if expose_score {
+            let s64 = score as f64;
+            max_score = Some(max_score.map_or(s64, |m| m.max(s64)));
+        }
+        let seg_idx = addr.segment_ord as usize;
+        if cached_sort_readers[seg_idx].is_none() {
+            cached_sort_readers[seg_idx] = Some(SegmentSortReaders::open_cached(
+                &seg_readers[seg_idx],
+                &ih.sort,
+                fast_field_cache,
+            )?);
+        }
+        let keys = cached_sort_readers[seg_idx]
+            .as_ref()
+            .unwrap()
+            .extract_keys(addr.doc_id, score);
+        ranked.push((addr, score, keys));
+    }
+
+    ranked.sort_by(|a, b| cmp_sort_keys(&a.2, &b.2, &ih.sort).then_with(|| a.0.cmp(&b.0)));
+
+    let mut hits_json = Vec::with_capacity(ih.size.min(ranked.len()));
+    for (addr, score, keys) in ranked.into_iter().skip(ih.from).take(ih.size) {
+        let hit_score = if expose_score {
+            Some(score as f64)
+        } else {
+            None
+        };
+        let sort_out = if ih.has_explicit_sort { Some(keys) } else { None };
+        let h = hydrate_hit(
+            searcher,
+            schema,
+            index_name,
+            addr,
+            hit_score,
+            sort_out,
+            &ih.source_filter,
+            ih.highlight.as_ref(),
+            hl_spec,
+            None,
+            None,
+        )?;
+        hits_json.push(h.to_es_json());
+    }
+
+    Ok(json!({
+        "hits": {
+            "total": { "value": total, "relation": "eq" },
+            "max_score": max_score,
+            "hits": hits_json
+        }
+    }))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum SortKeys {
+    Single(SortValue),
+    Multi(Vec<SortValue>),
+}
+
+impl SortKeys {
+    #[inline]
+    fn cmp_with(&self, other: &Self, specs: &[SortSpec]) -> Ordering {
+        match (self, other) {
+            (SortKeys::Single(a), SortKeys::Single(b)) => {
+                let spec = &specs[0];
+                a.cmp_with_order(b, spec.is_desc(), spec.missing())
+            }
+            (SortKeys::Multi(a), SortKeys::Multi(b)) => cmp_sort_keys(a, b, specs),
+            _ => Ordering::Equal,
+        }
+    }
+
+    #[inline]
+    fn cmp_slice(&self, other: &[SortValue], specs: &[SortSpec]) -> Ordering {
+        match self {
+            SortKeys::Single(a) => {
+                let spec = &specs[0];
+                a.cmp_with_order(&other[0], spec.is_desc(), spec.missing())
+            }
+            SortKeys::Multi(a) => cmp_sort_keys(a, other, specs),
+        }
+    }
+
+    fn into_vec(self) -> Vec<SortValue> {
+        match self {
+            SortKeys::Single(v) => vec![v],
+            SortKeys::Multi(v) => v,
+        }
+    }
+}
+
+struct SortCandidate {
+    addr: DocAddress,
+    score: Score,
+    keys: SortKeys,
+}
+
+#[inline]
+fn cmp_sort_candidate(a: &SortCandidate, b: &SortCandidate, specs: &[SortSpec]) -> Ordering {
+    a.keys
+        .cmp_with(&b.keys, specs)
+        .then_with(|| a.addr.cmp(&b.addr))
+}
+
+/// Bounded max-heap keeping the `limit` smallest elements according to `cmp`
+/// (`items[0]` is the worst element currently retained).
+struct TopKHeap<T> {
+    items: Vec<T>,
+    limit: usize,
+}
+
+impl<T> TopKHeap<T> {
+    fn new(limit: usize) -> Self {
+        Self {
+            items: Vec::with_capacity(limit.min(64)),
+            limit,
+        }
+    }
+
+    #[inline]
+    fn push_with<F>(&mut self, item: T, mut cmp: F)
+    where
+        F: FnMut(&T, &T) -> Ordering,
+    {
+        if self.limit == 0 {
+            return;
+        }
+        if self.items.len() < self.limit {
+            let idx = self.items.len();
+            self.items.push(item);
+            self.sift_up(idx, &mut cmp);
+        } else if cmp(&item, &self.items[0]) == Ordering::Less {
+            self.items[0] = item;
+            self.sift_down(0, &mut cmp);
+        }
+    }
+
+    fn sift_up<F>(&mut self, mut idx: usize, cmp: &mut F)
+    where
+        F: FnMut(&T, &T) -> Ordering,
+    {
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if cmp(&self.items[idx], &self.items[parent]) == Ordering::Greater {
+                self.items.swap(idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn sift_down<F>(&mut self, mut idx: usize, cmp: &mut F)
+    where
+        F: FnMut(&T, &T) -> Ordering,
+    {
+        let len = self.items.len();
+        loop {
+            let left = 2 * idx + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let mut largest = idx;
+            if cmp(&self.items[left], &self.items[largest]) == Ordering::Greater {
+                largest = left;
+            }
+            if right < len && cmp(&self.items[right], &self.items[largest]) == Ordering::Greater {
+                largest = right;
+            }
+            if largest != idx {
+                self.items.swap(idx, largest);
+                idx = largest;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn into_vec(self) -> Vec<T> {
+        self.items
+    }
+
+    fn into_sorted_vec<F>(mut self, cmp: F) -> Vec<T>
+    where
+        F: FnMut(&T, &T) -> Ordering,
+    {
+        self.items.sort_by(cmp);
+        self.items
+    }
+}
+
+struct SortedTopDocsCollector {
+    limit: usize,
+    sort_specs: Arc<[SortSpec]>,
+    search_after: Option<Arc<[SortValue]>>,
+    expose_score: bool,
+    compute_score: bool,
+    fast_field_cache: Option<Arc<FastFieldCache>>,
+}
+
+struct SortedSegmentFruit {
+    candidates: Vec<SortCandidate>,
+    total_matches: u64,
+    max_score: Option<f64>,
+    error: Option<String>,
+}
+
+struct SortedTopDocsSegmentCollector {
+    segment_ord: SegmentOrdinal,
+    seg_reader: SegmentReader,
+    sort_specs: Arc<[SortSpec]>,
+    search_after: Option<Arc<[SortValue]>>,
+    expose_score: bool,
+    fast_field_cache: Option<Arc<FastFieldCache>>,
+    readers: Option<SegmentSortReaders>,
+    error: Option<String>,
+    heap: TopKHeap<SortCandidate>,
+    total_matches: u64,
+    max_score: Option<f64>,
+}
+
+impl SortedTopDocsSegmentCollector {
+    #[inline]
+    fn ensure_readers(&mut self) -> Option<&SegmentSortReaders> {
+        if self.error.is_some() {
+            return None;
+        }
+        if self.readers.is_none() {
+            match SegmentSortReaders::open_cached(
+                &self.seg_reader,
+                &self.sort_specs,
+                self.fast_field_cache.as_deref(),
+            ) {
+                Ok(r) => self.readers = Some(r),
+                Err(e) => {
+                    self.error = Some(e.to_string());
+                    return None;
+                }
+            }
+        }
+        self.readers.as_ref()
+    }
+}
+
+impl Collector for SortedTopDocsCollector {
+    type Fruit = (Vec<SortCandidate>, u64, Option<f64>);
+    type Child = SortedTopDocsSegmentCollector;
+
+    fn for_segment(
+        &self,
+        segment_local_id: SegmentOrdinal,
+        segment: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        Ok(SortedTopDocsSegmentCollector {
+            segment_ord: segment_local_id,
+            seg_reader: segment.clone(),
+            sort_specs: Arc::clone(&self.sort_specs),
+            search_after: self.search_after.clone(),
+            expose_score: self.expose_score,
+            fast_field_cache: self.fast_field_cache.clone(),
+            readers: None,
+            error: None,
+            heap: TopKHeap::new(self.limit),
+            total_matches: 0,
+            max_score: None,
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        self.compute_score
+    }
+
+    fn merge_fruits(
+        &self,
+        segment_fruits: Vec<<Self::Child as SegmentCollector>::Fruit>,
+    ) -> tantivy::Result<Self::Fruit> {
+        let mut total_matches = 0u64;
+        let mut max_score: Option<f64> = None;
+        let mut non_empty_segments: Vec<Vec<SortCandidate>> = Vec::new();
+
+        for fruit in segment_fruits {
+            if let Some(msg) = fruit.error {
+                return Err(TantivyError::InternalError(msg));
+            }
+            total_matches += fruit.total_matches;
+            if let Some(ms) = fruit.max_score {
+                max_score = Some(max_score.map_or(ms, |m| m.max(ms)));
+            }
+            if !fruit.candidates.is_empty() {
+                non_empty_segments.push(fruit.candidates);
+            }
+        }
+
+        let specs = &self.sort_specs;
+        let sorted = match non_empty_segments.len() {
+            0 => Vec::new(),
+            1 => {
+                let mut only = non_empty_segments.pop().unwrap();
+                only.sort_by(|a, b| cmp_sort_candidate(a, b, specs));
+                only
+            }
+            _ => {
+                let mut merged = TopKHeap::new(self.limit);
+                for seg_cands in non_empty_segments {
+                    for cand in seg_cands {
+                        merged.push_with(cand, |a, b| cmp_sort_candidate(a, b, specs));
+                    }
+                }
+                merged.into_sorted_vec(|a, b| cmp_sort_candidate(a, b, specs))
+            }
+        };
+
+        Ok((sorted, total_matches, max_score))
+    }
+}
+
+impl SegmentCollector for SortedTopDocsSegmentCollector {
+    type Fruit = SortedSegmentFruit;
+
+    #[inline]
+    fn collect(&mut self, doc: DocId, score: Score) {
+        if self.ensure_readers().is_none() {
+            return;
+        }
+        self.total_matches += 1;
+        if self.expose_score {
+            let s64 = score as f64;
+            self.max_score = Some(self.max_score.map_or(s64, |m| m.max(s64)));
+        }
+        let keys = self
+            .readers
+            .as_ref()
+            .unwrap()
+            .extract_sort_keys(doc, score);
+        if let Some(after) = &self.search_after {
+            if keys.cmp_slice(after, &self.sort_specs) != Ordering::Greater {
+                return;
+            }
+        }
+        let specs = &self.sort_specs;
+        let cand = SortCandidate {
+            addr: DocAddress::new(self.segment_ord, doc),
+            score,
+            keys,
+        };
+        self.heap
+            .push_with(cand, |a, b| cmp_sort_candidate(a, b, specs));
+    }
+
+    fn collect_block(&mut self, docs: &[DocId]) {
+        if docs.is_empty() || self.ensure_readers().is_none() {
+            return;
+        }
+        self.total_matches += docs.len() as u64;
+        if self.expose_score {
+            self.max_score = Some(self.max_score.map_or(0.0, |m| m.max(0.0)));
+        }
+        let readers = self.readers.as_ref().unwrap();
+        let specs = &self.sort_specs;
+        let after = self.search_after.as_deref();
+        let seg_ord = self.segment_ord;
+        for &doc in docs {
+            let keys = readers.extract_sort_keys(doc, 0.0);
+            if let Some(after_slice) = after {
+                if keys.cmp_slice(after_slice, specs) != Ordering::Greater {
+                    continue;
+                }
+            }
+            let cand = SortCandidate {
+                addr: DocAddress::new(seg_ord, doc),
+                score: 0.0,
+                keys,
+            };
+            self.heap
+                .push_with(cand, |a, b| cmp_sort_candidate(a, b, specs));
+        }
+    }
+
+    fn harvest(self) -> Self::Fruit {
+        SortedSegmentFruit {
+            candidates: self.heap.into_vec(),
+            total_matches: self.total_matches,
+            max_score: self.max_score,
+            error: self.error,
+        }
+    }
+}
+
+pub fn cmp_sort_keys(a: &[SortValue], b: &[SortValue], specs: &[SortSpec]) -> Ordering {
+    for ((va, vb), spec) in a.iter().zip(b.iter()).zip(specs.iter()) {
+        let ord = va.cmp_with_order(vb, spec.is_desc(), spec.missing());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+enum SegmentCollapseReader {
+    I64(Option<tantivy::columnar::Column<i64>>),
+    F64(Option<tantivy::columnar::Column<f64>>),
+    Date(Option<tantivy::columnar::Column<tantivy::DateTime>>),
+    Str(Option<tantivy::columnar::StrColumn>),
+}
+
+impl SegmentCollapseReader {
+    fn open_cached(
+        seg: &SegmentReader,
+        field: &str,
+        kind: FieldKind,
+        cache: Option<&FastFieldCache>,
+    ) -> Result<Self> {
+        let ff = seg.fast_fields();
+        Ok(match kind {
+            FieldKind::I64 => Self::I64(match cache {
+                Some(c) => c.get_i64(seg, field),
+                None => ff.i64(field).ok(),
+            }),
+            FieldKind::F64 => Self::F64(match cache {
+                Some(c) => c.get_f64(seg, field),
+                None => ff.f64(field).ok(),
+            }),
+            FieldKind::Date => Self::Date(match cache {
+                Some(c) => c.get_date(seg, field),
+                None => ff.date(field).ok(),
+            }),
+            FieldKind::Keyword | FieldKind::Text => Self::Str(match cache {
+                Some(c) => c.get_str(seg, field)?,
+                None => ff.str(field)?,
+            }),
+            FieldKind::Bool => Self::I64(None),
+        })
+    }
+
+    fn extract_key(&self, doc: DocId) -> CollapseKey {
+        match self {
+            Self::I64(Some(c)) => c
+                .first(doc)
+                .map(CollapseKey::I64)
+                .unwrap_or(CollapseKey::Missing),
+            Self::F64(Some(c)) => c
+                .first(doc)
+                .map(|v| CollapseKey::F64Bits(v.to_bits()))
+                .unwrap_or(CollapseKey::Missing),
+            Self::Date(Some(c)) => c
+                .first(doc)
+                .map(|dt| CollapseKey::DateNs(dt.into_timestamp_nanos()))
+                .unwrap_or(CollapseKey::Missing),
+            Self::Str(Some(c)) => c
+                .term_ords(doc)
+                .next()
+                .and_then(|ord| {
+                    let mut buf = String::new();
+                    c.ord_to_str(ord, &mut buf)
+                        .ok()
+                        .map(|_| CollapseKey::Str(buf))
+                })
+                .unwrap_or(CollapseKey::Missing),
+            _ => CollapseKey::Missing,
+        }
+    }
+}
+
+enum SegmentSortCol {
+    Score,
+    Doc,
+    I64(Option<tantivy::columnar::Column<i64>>),
+    F64(Option<tantivy::columnar::Column<f64>>),
+    Bool(Option<tantivy::columnar::Column<bool>>),
+    Date(Option<tantivy::columnar::Column<tantivy::DateTime>>),
+    Str(Option<tantivy::columnar::StrColumn>),
+}
+
+pub(crate) struct SegmentSortReaders {
+    cols: Vec<SegmentSortCol>,
+}
+
+impl SegmentSortReaders {
+    pub(crate) fn open_cached(
+        seg: &SegmentReader,
+        specs: &[SortSpec],
+        cache: Option<&FastFieldCache>,
+    ) -> Result<Self> {
+        let ff = seg.fast_fields();
+        let mut cols = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let col = match spec {
+                SortSpec::Score { .. } => SegmentSortCol::Score,
+                SortSpec::Doc { .. } => SegmentSortCol::Doc,
+                SortSpec::Id { .. } => SegmentSortCol::Str(match cache {
+                    Some(c) => c.get_str(seg, FIELD_ID)?,
+                    None => ff.str(FIELD_ID)?,
+                }),
+                SortSpec::Field { name, kind, .. } => match kind {
+                    FieldKind::I64 => SegmentSortCol::I64(match cache {
+                        Some(c) => c.get_i64(seg, name),
+                        None => ff.i64(name).ok(),
+                    }),
+                    FieldKind::F64 => SegmentSortCol::F64(match cache {
+                        Some(c) => c.get_f64(seg, name),
+                        None => ff.f64(name).ok(),
+                    }),
+                    FieldKind::Bool => SegmentSortCol::Bool(match cache {
+                        Some(c) => c.get_bool(seg, name),
+                        None => ff.bool(name).ok(),
+                    }),
+                    FieldKind::Date => SegmentSortCol::Date(match cache {
+                        Some(c) => c.get_date(seg, name),
+                        None => ff.date(name).ok(),
+                    }),
+                    FieldKind::Keyword | FieldKind::Text => SegmentSortCol::Str(match cache {
+                        Some(c) => c.get_str(seg, name)?,
+                        None => ff.str(name)?,
+                    }),
+                },
+            };
+            cols.push(col);
+        }
+        Ok(Self { cols })
+    }
+
+    #[inline]
+    fn extract_col_value(col: &SegmentSortCol, doc: DocId, score: Score) -> SortValue {
+        match col {
+            SegmentSortCol::Score => SortValue::F64(score as f64),
+            SegmentSortCol::Doc => SortValue::I64(doc as i64),
+            SegmentSortCol::I64(Some(c)) => c
+                .first(doc)
+                .map(SortValue::I64)
+                .unwrap_or(SortValue::Missing),
+            SegmentSortCol::F64(Some(c)) => c
+                .first(doc)
+                .map(SortValue::F64)
+                .unwrap_or(SortValue::Missing),
+            SegmentSortCol::Bool(Some(c)) => c
+                .first(doc)
+                .map(|b| SortValue::I64(if b { 1 } else { 0 }))
+                .unwrap_or(SortValue::Missing),
+            SegmentSortCol::Date(Some(c)) => c
+                .first(doc)
+                .map(|dt| SortValue::I64(dt.into_timestamp_millis()))
+                .unwrap_or(SortValue::Missing),
+            SegmentSortCol::Str(Some(c)) => c
+                .term_ords(doc)
+                .next()
+                .and_then(|ord| {
+                    let mut buf = String::new();
+                    c.ord_to_str(ord, &mut buf).ok().map(|_| SortValue::Str(buf))
+                })
+                .unwrap_or(SortValue::Missing),
+            _ => SortValue::Missing,
+        }
+    }
+
+    #[inline]
+    fn extract_sort_keys(&self, doc: DocId, score: Score) -> SortKeys {
+        if self.cols.len() == 1 {
+            SortKeys::Single(Self::extract_col_value(&self.cols[0], doc, score))
+        } else {
+            SortKeys::Multi(self.extract_keys(doc, score))
+        }
+    }
+
+    pub(crate) fn extract_keys(&self, doc: DocId, score: Score) -> Vec<SortValue> {
+        let mut keys = Vec::with_capacity(self.cols.len());
+        for col in &self.cols {
+            keys.push(Self::extract_col_value(col, doc, score));
+        }
+        keys
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hydrate_hit(
+    searcher: &Searcher,
+    schema: &CompiledSchema,
+    index_name: &str,
+    addr: DocAddress,
+    score: Option<f64>,
+    sort: Option<Vec<SortValue>>,
+    source_filter: &SourceFilter,
+    hl_req: Option<&HighlightRequest>,
+    hl_spec: Option<&HighlightSpec>,
+    fields: Option<Map<String, Value>>,
+    inner_hits: Option<Map<String, Value>>,
+) -> Result<SearchHit> {
+    let doc: TantivyDocument = searcher.doc(addr)?;
+    let id = doc
+        .get_first(schema.id_field)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let raw_source = doc
+        .get_first(schema.source_field)
+        .and_then(|v| v.as_str())
+        .unwrap_or("{}");
+
+    let parsed_source: Value =
+        serde_json::from_str(raw_source).unwrap_or(Value::Object(Map::new()));
+
+    let highlight = match (hl_req, hl_spec) {
+        (Some(req), Some(spec)) => req.highlight_source(&parsed_source, spec),
+        _ => None,
+    };
+
+    let filtered_source = source_filter.apply(parsed_source);
+
+    Ok(SearchHit {
+        index: index_name.to_string(),
+        id,
+        score,
+        source: filtered_source,
+        sort,
+        highlight,
+        fields,
+        inner_hits,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tantivy::merge_policy::NoMergePolicy;
+    use tantivy::query::{AllQuery, EmptyQuery, TermQuery};
+    use tantivy::schema::IndexRecordOption;
+    use tantivy::{Index, ReloadPolicy, Term};
+
+    #[test]
+    fn top_k_heap_keeps_smallest_elements_in_order() {
+        let mut heap = TopKHeap::new(3);
+        for v in [9, 1, 7, 3, 2, 8, 1, 5, 0, 4] {
+            heap.push_with(v, |a, b| a.cmp(b));
+        }
+        assert_eq!(heap.into_sorted_vec(|a, b| a.cmp(b)), vec![0, 1, 1]);
+
+        let mut empty = TopKHeap::new(0);
+        empty.push_with(42, |a, b| a.cmp(b));
+        assert!(empty.into_vec().is_empty());
+
+        let mut large_limit = TopKHeap::new(10);
+        for v in [3, 1, 2] {
+            large_limit.push_with(v, |a, b| b.cmp(a));
+        }
+        assert_eq!(large_limit.into_sorted_vec(|a, b| b.cmp(a)), vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn lazy_fast_field_open_and_cache_reuse_across_segments() {
+        let mapping = json!({
+            "properties": {
+                "fid": { "type": "long", "doc_values": false },
+                "start_idx": { "type": "long" },
+                "cik": { "type": "long" },
+                "text_content": { "type": "text" }
+            }
+        });
+        let schema = CompiledSchema::from_es_definition(None, Some(&mapping)).unwrap();
+        let index = Index::create_in_ram(schema.tantivy_schema.clone());
+        crate::engine::schema::register_analyzers(&index);
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+
+        // Commit 3 separate segments with piecewise-linear start_idx values.
+        for seg_idx in 0..3i64 {
+            let fid = 1000 + seg_idx;
+            for i in 0..20i64 {
+                let doc_id = format!("seg{seg_idx}_doc{i}");
+                let src = json!({
+                    "fid": fid,
+                    "start_idx": (20 - i) * 100 + seg_idx,
+                    "cik": 500 + seg_idx,
+                    "text_content": "gross margin revenue"
+                });
+                let doc = schema.build_document(&doc_id, &src).unwrap();
+                writer.add_document(doc).unwrap();
+            }
+            writer.commit().unwrap();
+        }
+
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .unwrap();
+        let searcher = reader.searcher();
+        assert_eq!(searcher.segment_readers().len(), 3);
+
+        let cache = Arc::new(FastFieldCache::new());
+        let sort_specs =
+            SortSpec::parse_es_sort(&json!([{"start_idx": {"order": "asc"}}]), &schema).unwrap();
+
+        // 1. EmptyQuery (0 matching docs across all 3 segments) must NOT open any fast-field column.
+        let (hits, total, _) = execute_single_index_hits(
+            &searcher,
+            &schema,
+            "filings",
+            &EmptyQuery,
+            0,
+            10,
+            true,
+            false,
+            false,
+            &sort_specs,
+            true,
+            None,
+            &SourceFilter::All,
+            None,
+            None,
+            None,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(hits.is_empty());
+        assert_eq!(total, 0);
+        assert_eq!(cache.miss_count(), 0);
+        assert_eq!(cache.hit_count(), 0);
+        assert_eq!(cache.len(), 0);
+
+        // 2. Single-segment query (fid = 1001) must open ONLY the 1 matching segment.
+        let fid_field = schema.field_handle("fid").unwrap();
+        let seg1_query = TermQuery::new(Term::from_field_i64(fid_field, 1001), IndexRecordOption::Basic);
+        let (hits, total, max_score) = execute_single_index_hits(
+            &searcher,
+            &schema,
+            "filings",
+            &seg1_query,
+            2,
+            5,
+            true,
+            false,
+            false,
+            &sort_specs,
+            true,
+            None,
+            &SourceFilter::All,
+            None,
+            None,
+            None,
+            Some(&cache),
+        )
+        .unwrap();
+        assert_eq!(total, 20);
+        assert!(max_score.is_none());
+        assert_eq!(hits.len(), 5);
+        assert_eq!(cache.miss_count(), 1);
+        assert_eq!(cache.hit_count(), 0);
+        assert_eq!(cache.len(), 1);
+        let start_vals: Vec<i64> = hits
+            .iter()
+            .map(|h| match h.sort.as_ref().unwrap()[0] {
+                SortValue::I64(v) => v,
+                _ => panic!("expected i64 sort value"),
+            })
+            .collect();
+        // start_idx values in seg 1 are 101, 201, ..., 2001; skip 2 take 5 -> 301..=701.
+        assert_eq!(start_vals, vec![301, 401, 501, 601, 701]);
+
+        // 3. Repeat same query -> 100% cache hit, 0 new misses.
+        let (hits2, total2, _) = execute_single_index_hits(
+            &searcher,
+            &schema,
+            "filings",
+            &seg1_query,
+            2,
+            5,
+            true,
+            false,
+            false,
+            &sort_specs,
+            true,
+            None,
+            &SourceFilter::All,
+            None,
+            None,
+            None,
+            Some(&cache),
+        )
+        .unwrap();
+        assert_eq!(total2, 20);
+        assert_eq!(hits2.len(), 5);
+        assert_eq!(cache.miss_count(), 1);
+        assert_eq!(cache.hit_count(), 1);
+
+        // 4. AllQuery matches all 3 segments -> 2 new misses (segs 0 & 2) + 1 hit (seg 1).
+        let (all_hits, all_total, _) = execute_single_index_hits(
+            &searcher,
+            &schema,
+            "filings",
+            &AllQuery,
+            0,
+            6,
+            true,
+            false,
+            false,
+            &sort_specs,
+            true,
+            None,
+            &SourceFilter::All,
+            None,
+            None,
+            None,
+            Some(&cache),
+        )
+        .unwrap();
+        assert_eq!(all_total, 60);
+        assert_eq!(cache.miss_count(), 3);
+        assert_eq!(cache.hit_count(), 2);
+        assert_eq!(cache.len(), 3);
+        let top6: Vec<i64> = all_hits
+            .iter()
+            .map(|h| match h.sort.as_ref().unwrap()[0] {
+                SortValue::I64(v) => v,
+                _ => panic!("expected i64 sort value"),
+            })
+            .collect();
+        assert_eq!(top6, vec![100, 101, 102, 200, 201, 202]);
+
+        // 5. search_after pagination across segments.
+        let after = [SortValue::I64(200)];
+        let (after_hits, after_total, _) = execute_single_index_hits(
+            &searcher,
+            &schema,
+            "filings",
+            &AllQuery,
+            0,
+            4,
+            true,
+            false,
+            false,
+            &sort_specs,
+            true,
+            Some(&after),
+            &SourceFilter::All,
+            None,
+            None,
+            None,
+            Some(&cache),
+        )
+        .unwrap();
+        assert_eq!(after_total, 60);
+        let after_vals: Vec<i64> = after_hits
+            .iter()
+            .map(|h| match h.sort.as_ref().unwrap()[0] {
+                SortValue::I64(v) => v,
+                _ => panic!("expected i64 sort value"),
+            })
+            .collect();
+        assert_eq!(after_vals, vec![201, 202, 300, 301]);
+        // All 3 segments served from cache!
+        assert_eq!(cache.miss_count(), 3);
+        assert_eq!(cache.hit_count(), 5);
+
+        // 6. Collapse + sort also lazily skips non-matching segments and uses cache.
+        let col_spec = CollapseSpec::from_es(&json!({"field": "cik"}), 10, &schema).unwrap();
+        let (col_hits, col_total, _) = execute_single_index_hits(
+            &searcher,
+            &schema,
+            "filings",
+            &seg1_query,
+            0,
+            10,
+            true,
+            false,
+            false,
+            &sort_specs,
+            true,
+            None,
+            &SourceFilter::All,
+            None,
+            None,
+            Some(&col_spec),
+            Some(&cache),
+        )
+        .unwrap();
+        assert_eq!(col_total, 20);
+        assert_eq!(col_hits.len(), 1);
+        // Only seg1's `cik` column was opened (1 new miss); `start_idx` hit cache!
+        assert_eq!(cache.miss_count(), 4);
+        assert_eq!(cache.hit_count(), 6);
+
+        // 7. Merging segments and calling retain_segments prunes stale segment entries.
+        let seg_ids: Vec<_> = searcher
+            .segment_readers()
+            .iter()
+            .map(|r| r.segment_id())
+            .collect();
+        writer.merge(&seg_ids).wait().unwrap();
+        reader.reload().unwrap();
+        let merged_searcher = reader.searcher();
+        assert_eq!(merged_searcher.segment_readers().len(), 1);
+        cache.retain_segments(&merged_searcher);
+        assert_eq!(cache.len(), 0);
+    }
+}

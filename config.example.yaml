@@ -1,0 +1,42 @@
+server:
+  host: "0.0.0.0"
+  port: 9200
+  request_timeout_secs: 30
+  max_request_body_mb: 100
+
+data:
+  dir: "./data/indexes"
+  required_file: ""
+  expected_indexes: []
+
+writer:
+  # Memory budget per open index writer (in MB)
+  heap_mb: 128
+  # Writer indexing threads per index (1-2 keeps small commits fast; 4+ for bulk loads)
+  num_threads: 2
+  # Periodic commit interval for refresh=false writes (ms)
+  commit_interval_ms: 500
+  # Coalesce window for concurrent refresh=wait_for/true requests (ms)
+  group_commit_window_ms: 10
+
+auth:
+  enabled: false
+  api_keys:
+    - "changeme-local-key"
+
+cors:
+  allowed_origins:
+    - "*"
+
+backup:
+  # Supports file:///path, local:///path, gs://bucket/prefix, or s3://bucket/prefix
+  store: ""
+  gcs_bucket: ""
+  gcs_prefix: "snapshots"
+  schedule: "" # 5-field UTC cron expression, e.g. "0 2 * * *"
+  retention_count: 7
+  temp_dir: ""
+
+logging:
+  level: "info"
+  format: "json" # json or text

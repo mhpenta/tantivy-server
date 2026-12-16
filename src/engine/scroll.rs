@@ -1,0 +1,438 @@
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tantivy::query::Query;
+use tantivy::{DocAddress, Score, Searcher, TERMINATED};
+use uuid::Uuid;
+
+use crate::engine::fast_field_cache::FastFieldCache;
+use crate::engine::highlight::HighlightRequest;
+use crate::engine::query::HighlightSpec;
+use crate::engine::schema::CompiledSchema;
+use crate::engine::search::{
+    cmp_sort_keys, hydrate_hit, SearchHit, SegmentSortReaders, SortSpec, SortValue, SourceFilter,
+};
+use crate::error::{AppError, Result};
+
+pub const MAX_SCROLL_TTL: Duration = Duration::from_secs(300);
+pub const MAX_ACTIVE_SCROLLS: usize = 64;
+
+pub struct PinnedScrollShard {
+    pub index_name: String,
+    pub searcher: Searcher,
+    pub schema: Arc<CompiledSchema>,
+    pub fast_field_cache: Arc<FastFieldCache>,
+    pub query: Box<dyn Query>,
+    pub runtime_error: Arc<Mutex<Option<String>>>,
+    pub sort_specs: Vec<SortSpec>,
+    pub hl_spec: HighlightSpec,
+}
+
+#[derive(Debug, Clone)]
+struct ScrollCursor {
+    keys: Vec<SortValue>,
+    shard_idx: usize,
+    addr: DocAddress,
+}
+
+pub struct ScrollContext {
+    pub id: String,
+    pub shards: Vec<PinnedScrollShard>,
+    pub page_size: usize,
+    pub track_scores: bool,
+    pub force_scoring: bool,
+    pub has_explicit_sort: bool,
+    pub source_filter: SourceFilter,
+    pub hl_req: Option<HighlightRequest>,
+    pub ttl: Duration,
+    pub expires_at: Instant,
+    cursor: Option<ScrollCursor>,
+    exhausted: bool,
+    total: u64,
+    max_score: Option<f64>,
+    has_total: bool,
+}
+
+impl ScrollContext {
+    fn references_index(&self, name: &str) -> bool {
+        self.shards.iter().any(|s| s.index_name == name)
+    }
+
+    pub fn next_page(&mut self, ttl_override: Option<Duration>) -> Result<Value> {
+        let started = Instant::now();
+        let ttl = ttl_override.unwrap_or(self.ttl);
+        self.ttl = ttl;
+        self.expires_at = Instant::now() + ttl;
+
+        if self.exhausted || (self.has_total && self.page_size == 0) {
+            return Ok(self.format_response(started.elapsed().as_millis() as u64, Vec::new()));
+        }
+
+        let expose_score = self.track_scores
+            || self
+                .shards
+                .first()
+                .map(|s| {
+                    s.sort_specs
+                        .iter()
+                        .any(|sp| matches!(sp, SortSpec::Score { .. }))
+                })
+                .unwrap_or(true);
+        let compute_score = expose_score || self.force_scoring;
+
+        let mut page_candidates: Vec<(usize, DocAddress, Score, Vec<SortValue>)> = Vec::new();
+        let mut page_total = 0u64;
+        let mut page_max_score: Option<f64> = None;
+
+        for (shard_idx, shard) in self.shards.iter().enumerate() {
+            let weight = if compute_score {
+                shard
+                    .query
+                    .weight(tantivy::query::EnableScoring::enabled_from_searcher(
+                        &shard.searcher,
+                    ))?
+            } else {
+                shard
+                    .query
+                    .weight(tantivy::query::EnableScoring::disabled_from_searcher(
+                        &shard.searcher,
+                    ))?
+            };
+
+            let mut shard_candidates: Vec<(DocAddress, Score, Vec<SortValue>)> = Vec::new();
+            for (seg_ord, seg_reader) in shard.searcher.segment_readers().iter().enumerate() {
+                let alive = seg_reader.alive_bitset();
+                let mut scorer = weight.scorer(seg_reader, 1.0)?;
+                let mut doc = scorer.doc();
+                if doc == TERMINATED {
+                    continue;
+                }
+                let mut readers: Option<SegmentSortReaders> = None;
+                while doc != TERMINATED {
+                    if alive.map_or(true, |b| b.is_alive(doc)) {
+                        let readers_ref = match readers.as_ref() {
+                            Some(r) => r,
+                            None => readers.insert(SegmentSortReaders::open_cached(
+                                seg_reader,
+                                &shard.sort_specs,
+                                Some(&shard.fast_field_cache),
+                            )?),
+                        };
+                        page_total += 1;
+                        let score = if compute_score { scorer.score() } else { 0.0 };
+                        if expose_score {
+                            let s64 = score as f64;
+                            page_max_score = Some(page_max_score.map_or(s64, |m| m.max(s64)));
+                        }
+                        let addr = DocAddress::new(seg_ord as u32, doc);
+                        let keys = readers_ref.extract_keys(doc, score);
+                        let after_cursor = match &self.cursor {
+                            Some(cur) => {
+                                cmp_scroll_pos(
+                                    &keys,
+                                    shard_idx,
+                                    addr,
+                                    &cur.keys,
+                                    cur.shard_idx,
+                                    cur.addr,
+                                    &shard.sort_specs,
+                                ) == Ordering::Greater
+                            }
+                            None => true,
+                        };
+                        if after_cursor {
+                            shard_candidates.push((addr, score, keys));
+                        }
+                    }
+                    doc = scorer.advance();
+                }
+            }
+
+            if let Ok(mut guard) = shard.runtime_error.lock() {
+                if let Some(msg) = guard.take() {
+                    return Err(AppError::Invalid(msg));
+                }
+            }
+
+            shard_candidates.sort_by(|a, b| {
+                cmp_sort_keys(&a.2, &b.2, &shard.sort_specs).then_with(|| a.0.cmp(&b.0))
+            });
+            if shard_candidates.len() > self.page_size {
+                shard_candidates.truncate(self.page_size);
+            }
+            for (addr, score, keys) in shard_candidates {
+                page_candidates.push((shard_idx, addr, score, keys));
+            }
+        }
+
+        if !self.has_total {
+            self.total = page_total;
+            self.max_score = page_max_score;
+            self.has_total = true;
+        }
+
+        if self.shards.len() > 1 {
+            let specs = &self.shards[0].sort_specs;
+            page_candidates.sort_by(|a, b| {
+                cmp_scroll_pos(&a.3, a.0, a.1, &b.3, b.0, b.1, specs)
+            });
+            if page_candidates.len() > self.page_size {
+                page_candidates.truncate(self.page_size);
+            }
+        }
+
+        if page_candidates.is_empty() || self.page_size == 0 {
+            self.exhausted = true;
+        } else {
+            let last = page_candidates.last().unwrap();
+            self.cursor = Some(ScrollCursor {
+                keys: last.3.clone(),
+                shard_idx: last.0,
+                addr: last.1,
+            });
+        }
+
+        let mut hits: Vec<SearchHit> = Vec::with_capacity(page_candidates.len());
+        for (shard_idx, addr, score, keys) in page_candidates {
+            let shard = &self.shards[shard_idx];
+            let hit_score = if expose_score {
+                Some(score as f64)
+            } else {
+                None
+            };
+            let sort_out = if self.has_explicit_sort {
+                Some(keys)
+            } else {
+                None
+            };
+            hits.push(hydrate_hit(
+                &shard.searcher,
+                &shard.schema,
+                &shard.index_name,
+                addr,
+                hit_score,
+                sort_out,
+                &self.source_filter,
+                self.hl_req.as_ref(),
+                Some(&shard.hl_spec),
+                None,
+                None,
+            )?);
+        }
+
+        self.expires_at = Instant::now() + ttl;
+        Ok(self.format_response(started.elapsed().as_millis() as u64, hits))
+    }
+
+    fn format_response(&self, took_ms: u64, hits: Vec<SearchHit>) -> Value {
+        let hits_json: Vec<Value> = hits.into_iter().map(|h| h.to_es_json()).collect();
+        let shards = self.shards.len();
+        json!({
+            "_scroll_id": self.id,
+            "took": took_ms,
+            "timed_out": false,
+            "_shards": {
+                "total": shards,
+                "successful": shards,
+                "skipped": 0,
+                "failed": 0
+            },
+            "hits": {
+                "total": { "value": self.total, "relation": "eq" },
+                "max_score": self.max_score,
+                "hits": hits_json
+            }
+        })
+    }
+}
+
+fn cmp_scroll_pos(
+    a_keys: &[SortValue],
+    a_shard: usize,
+    a_addr: DocAddress,
+    b_keys: &[SortValue],
+    b_shard: usize,
+    b_addr: DocAddress,
+    specs: &[SortSpec],
+) -> Ordering {
+    cmp_sort_keys(a_keys, b_keys, specs)
+        .then_with(|| a_shard.cmp(&b_shard))
+        .then_with(|| a_addr.cmp(&b_addr))
+}
+
+pub struct ScrollManager {
+    scrolls: Mutex<HashMap<String, Arc<tokio::sync::Mutex<ScrollContext>>>>,
+}
+
+impl Default for ScrollManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScrollManager {
+    pub fn new() -> Self {
+        Self {
+            scrolls: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn validate_ttl(ttl: Duration) -> Result<()> {
+        if ttl.is_zero() {
+            return Err(AppError::Invalid("scroll duration must be positive".into()));
+        }
+        if ttl > MAX_SCROLL_TTL {
+            return Err(AppError::Invalid(format!(
+                "scroll duration {:?} exceeds maximum allowed {:?}",
+                ttl, MAX_SCROLL_TTL
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn sweep_expired(&self) {
+        let now = Instant::now();
+        let mut map = self.scrolls.lock().unwrap();
+        map.retain(|_, ctx| {
+            if let Ok(guard) = ctx.try_lock() {
+                guard.expires_at > now
+            } else {
+                true
+            }
+        });
+    }
+
+    pub async fn start(
+        &self,
+        shards: Vec<PinnedScrollShard>,
+        page_size: usize,
+        track_scores: bool,
+        force_scoring: bool,
+        has_explicit_sort: bool,
+        source_filter: SourceFilter,
+        hl_req: Option<HighlightRequest>,
+        ttl: Duration,
+    ) -> Result<Value> {
+        Self::validate_ttl(ttl)?;
+        self.sweep_expired();
+
+        let id = Uuid::new_v4().simple().to_string();
+        let ctx = Arc::new(tokio::sync::Mutex::new(ScrollContext {
+            id: id.clone(),
+            shards,
+            page_size,
+            track_scores,
+            force_scoring,
+            has_explicit_sort,
+            source_filter,
+            hl_req,
+            ttl,
+            expires_at: Instant::now() + ttl,
+            cursor: None,
+            exhausted: false,
+            total: 0,
+            max_score: None,
+            has_total: false,
+        }));
+
+        {
+            let mut map = self.scrolls.lock().unwrap();
+            if map.len() >= MAX_ACTIVE_SCROLLS {
+                return Err(AppError::TooManyScrolls);
+            }
+            map.insert(id.clone(), Arc::clone(&ctx));
+        }
+
+        let res = tokio::task::spawn_blocking(move || {
+            let mut guard = ctx.blocking_lock();
+            guard.next_page(Some(ttl))
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("scroll task panicked: {e}")))?;
+
+        if res.is_err() {
+            let mut map = self.scrolls.lock().unwrap();
+            map.remove(&id);
+        }
+        res
+    }
+
+    pub async fn continue_scroll(
+        &self,
+        scroll_id: &str,
+        ttl_override: Option<Duration>,
+    ) -> Result<Value> {
+        if scroll_id.trim().is_empty() {
+            return Err(AppError::Invalid("scroll_id is required".into()));
+        }
+        if let Some(ttl) = ttl_override {
+            Self::validate_ttl(ttl)?;
+        }
+
+        let ctx = {
+            let map = self.scrolls.lock().unwrap();
+            map.get(scroll_id).cloned()
+        }
+        .ok_or(AppError::ScrollNotFound)?;
+
+        let id_owned = scroll_id.to_string();
+        let ctx_clone = Arc::clone(&ctx);
+        let result = tokio::task::spawn_blocking(move || {
+            let mut guard = ctx_clone.blocking_lock();
+            if Instant::now() > guard.expires_at {
+                return Err(AppError::ScrollNotFound);
+            }
+            guard.next_page(ttl_override)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("scroll task panicked: {e}")))?;
+
+        if matches!(result, Err(AppError::ScrollNotFound)) {
+            let mut map = self.scrolls.lock().unwrap();
+            map.remove(&id_owned);
+        }
+        result
+    }
+
+    pub fn clear(&self, ids: &[String], all: bool) -> (usize, bool) {
+        let mut map = self.scrolls.lock().unwrap();
+        if all {
+            let freed = map.len();
+            map.clear();
+            return (freed, true);
+        }
+        let mut freed = 0usize;
+        let mut found = false;
+        for id in ids {
+            if map.remove(id).is_some() {
+                freed += 1;
+                found = true;
+            }
+        }
+        (freed, found)
+    }
+
+    pub fn close_for_index(&self, index_name: &str) {
+        let mut map = self.scrolls.lock().unwrap();
+        map.retain(|_, ctx| {
+            if let Ok(guard) = ctx.try_lock() {
+                !guard.references_index(index_name)
+            } else {
+                true
+            }
+        });
+    }
+
+    pub fn clear_all(&self) {
+        let mut map = self.scrolls.lock().unwrap();
+        map.clear();
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.sweep_expired();
+        self.scrolls.lock().unwrap().len()
+    }
+}

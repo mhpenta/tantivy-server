@@ -1,0 +1,1518 @@
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+use tantivy_server::api::{build_router, AppState};
+use tantivy_server::backup::BackupManager;
+use tantivy_server::config::{BackupConfig, Config, DataConfig, WriterConfig};
+use tantivy_server::engine::Engine;
+use tantivy_server::metrics::Metrics;
+
+fn test_app(dir: &TempDir) -> (axum::Router, Arc<Engine>) {
+    test_app_with_backup(dir, None)
+}
+
+fn test_app_with_backup(
+    dir: &TempDir,
+    backup_cfg: Option<BackupConfig>,
+) -> (axum::Router, Arc<Engine>) {
+    let mut cfg = Config::default();
+    cfg.data = DataConfig {
+        dir: dir.path().to_string_lossy().to_string(),
+        required_file: String::new(),
+        expected_indexes: Vec::new(),
+    };
+    cfg.writer = WriterConfig {
+        heap_mb: 32,
+        num_threads: 1,
+        commit_interval_ms: 200,
+        group_commit_window_ms: 2,
+    };
+    if let Some(b) = backup_cfg {
+        cfg.backup = b;
+    }
+    let metrics = Arc::new(Metrics::new());
+    let engine = Arc::new(Engine::open(cfg.data.clone(), cfg.writer.clone()).expect("open engine"));
+    let snapshots = BackupManager::new(cfg.backup.clone(), Arc::clone(&engine), Arc::clone(&metrics))
+        .expect("init backup manager");
+    let snapshots = if snapshots.is_configured() {
+        Some(Arc::new(snapshots))
+    } else {
+        None
+    };
+    let router = build_router(AppState {
+        engine: Arc::clone(&engine),
+        config: Arc::new(cfg),
+        metrics,
+        snapshots,
+        version: "test".to_string(),
+    });
+    (router, engine)
+}
+
+async fn send_json(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value, axum::http::HeaderMap) {
+    let req_body = match body {
+        Some(v) => Body::from(serde_json::to_vec(&v).unwrap()),
+        None => Body::empty(),
+    };
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(req_body)
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            panic!("invalid json ({status}): {e} body={}", String::from_utf8_lossy(&bytes))
+        })
+    };
+    (status, json, headers)
+}
+
+async fn send_raw(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    body: &str,
+) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/x-ndjson")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json: Value = serde_json::from_slice(&bytes).unwrap();
+    (status, json)
+}
+
+#[tokio::test]
+async fn filings_e2e_intervals_aggs_highlight_and_delete_by_query() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+
+    // 1. Verify ES v8 compatibility headers
+    let (status, root, headers) = send_json(&app, Method::GET, "/", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers.get("x-elastic-product").unwrap(), "Elasticsearch");
+    assert!(headers.get("x-request-id").is_some());
+    assert_eq!(root["cluster_name"], "tantivy-server");
+
+    // 2. Create filings index with mixed keyword, numeric, date, and text fields
+    let mapping = json!({
+        "settings": { "number_of_shards": 1, "number_of_replicas": 0 },
+        "mappings": {
+            "properties": {
+                "cik": { "type": "long" },
+                "fid": { "type": "long", "doc_values": false },
+                "eid": { "type": "long", "doc_values": false },
+                "document_id": {
+                    "type": "text", "index": false, "include_term_vectors": false,
+                    "fields": { "keyword": { "type": "keyword", "ignore_above": 256, "doc_values": false } }
+                },
+                "filing_date": { "type": "date" },
+                "filing_type": {
+                    "type": "text", "index": false, "include_term_vectors": false,
+                    "fields": { "keyword": { "type": "keyword", "ignore_above": 256, "doc_values": true } }
+                },
+                "document_type": { "type": "keyword", "ignore_above": 256, "doc_values": false },
+                "title": { "type": "text", "index": false, "include_term_vectors": false },
+                "category": {
+                    "type": "text", "include_term_vectors": false,
+                    "fields": { "keyword": { "type": "keyword", "ignore_above": 256 } }
+                },
+                "text_content": { "type": "text", "analyzer": "verbatim" },
+                "seq": { "type": "long", "doc_values": false },
+                "chunk_idx": { "type": "long", "doc_values": false },
+                "start_idx": { "type": "long" },
+                "end_idx": { "type": "long", "index": false, "doc_values": false }
+            }
+        }
+    });
+    let (status, _, _) = send_json(&app, Method::PUT, "/filings", Some(mapping)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 3. Bulk ingest passages (including slash-containing IDs like "11/1-0")
+    let bulk_payload = [
+        r#"{"index":{"_id":"11/1-0"}}"#,
+        r#"{"cik":42,"fid":11,"eid":7,"seq":1,"chunk_idx":0,"start_idx":0,"end_idx":200,"document_id":"7","filing_date":"2024-03-15","filing_type":"10-K","category":"Financial","title":"Annual Report","text_content":"First sentence introduces operations. The International Trade Commission initiated a patent investigation. Under the license agreement we pay tiered royalties every quarter."}"#,
+        r#"{"index":{"_id":"11/1-800"}}"#,
+        r#"{"cik":42,"fid":11,"eid":7,"seq":1,"chunk_idx":1,"start_idx":800,"end_idx":1000,"document_id":"7","filing_date":"2024-03-15","filing_type":"10-K","category":"Financial","title":"Annual Report","text_content":"Management evaluates international operations, trade regulations, and commission expenses separately without forming the phrase."}"#,
+        r#"{"index":{"_id":"11/1-1600"}}"#,
+        r#"{"cik":42,"fid":11,"eid":7,"seq":1,"chunk_idx":2,"start_idx":1600,"end_idx":1800,"document_id":"7","filing_date":"2023-08-01","filing_type":"10-Q","category":"Financial","title":"Quarterly Report","text_content":"Stale passage to be cleaned up later."}"#,
+        r#"{"index":{"_id":"99/1-0"}}"#,
+        r#"{"cik":100,"fid":99,"eid":50,"seq":1,"chunk_idx":0,"start_idx":0,"end_idx":150,"document_id":"50","filing_date":"2025-02-10","filing_type":"8-K","category":"News","title":"Current Report","text_content":"We rely on a sole source foundry for advanced silicon wafers and royalties are paid on license shipments under our agreement."}"#,
+    ]
+    .join("\n")
+        + "\n";
+
+    let (status, bulk_resp) = send_raw(&app, Method::POST, "/filings/_bulk?refresh=wait_for", &bulk_payload).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bulk_resp["errors"], false);
+    assert_eq!(bulk_resp["items"].as_array().unwrap().len(), 4);
+
+    // 4. GET document with unescaped slash in ID
+    let (status, doc_resp, _) = send_json(&app, Method::GET, "/filings/_doc/11/1-0", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(doc_resp["found"], true);
+    assert_eq!(doc_resp["_source"]["cik"], 42);
+
+    // 5. Ordered exact phrase via `intervals` + sentence-boundary highlight (GetHighlightV2)
+    let phrase_search = json!({
+        "query": {
+            "bool": {
+                "must": [
+                    { "term": { "cik": 42 } },
+                    { "range": { "filing_date": { "gte": "2024-01-01", "lte": "2024-12-31" } } },
+                    { "intervals": { "text_content": { "match": { "query": "International Trade Commission", "ordered": true, "max_gaps": 0 } } } }
+                ]
+            }
+        },
+        "highlight": {
+            "fields": { "text_content": { "max_analyzed_offset": 999999 } },
+            "pre_tags": ["<u>"],
+            "post_tags": ["</u>"],
+            "fragment_size": 135,
+            "type": "unified",
+            "boundary_scanner": "sentence",
+            "boundary_max_scan": 125
+        }
+    });
+    let (status, res, _) = send_json(&app, Method::POST, "/filings/_search", Some(phrase_search)).await;
+    assert_eq!(status, StatusCode::OK);
+    // Must match ONLY 11/1-0 and exclude 11/1-800 where words are separated!
+    assert_eq!(res["hits"]["total"]["value"], 1);
+    assert_eq!(res["hits"]["hits"][0]["_id"], "11/1-0");
+    let hl = res["hits"]["hits"][0]["highlight"]["text_content"][0]
+        .as_str()
+        .unwrap();
+    assert!(hl.contains("<u>International</u> <u>Trade</u> <u>Commission</u>"), "unexpected highlight: {hl}");
+
+    // 6. Unordered proximity `intervals.all_of` with prefix leaf (matches both doc 11/1-0 and 99/1-0!)
+    let prox_search = json!({
+        "query": {
+            "intervals": {
+                "text_content": {
+                    "all_of": {
+                        "ordered": false,
+                        "max_gaps": 8,
+                        "intervals": [
+                            { "match": { "query": "license" } },
+                            { "match": { "query": "agreement" } },
+                            { "prefix": { "prefix": "royal" } }
+                        ]
+                    }
+                }
+            }
+        },
+        "sort": [{ "filing_date": { "order": "desc" } }, { "start_idx": { "order": "asc" } }]
+    });
+    let (status, res, _) = send_json(&app, Method::POST, "/filings/_search", Some(prox_search)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(res["hits"]["total"]["value"], 2);
+    assert_eq!(res["hits"]["hits"][0]["_id"], "99/1-0");
+    assert_eq!(res["hits"]["hits"][1]["_id"], "11/1-0");
+
+    // 7. search_after cursor pagination using sort values from first hit
+    let cursor = res["hits"]["hits"][0]["sort"].clone();
+    let page2_req = json!({
+        "query": { "match_all": {} },
+        "sort": [{ "filing_date": { "order": "desc" } }, { "start_idx": { "order": "asc" } }],
+        "search_after": cursor,
+        "size": 2,
+        "_source": ["cik", "filing_type"]
+    });
+    let (status, page2, _) = send_json(&app, Method::POST, "/filings/_search", Some(page2_req)).await;
+    assert_eq!(status, StatusCode::OK);
+    let p2_hits = page2["hits"]["hits"].as_array().unwrap();
+    assert_eq!(p2_hits.len(), 2);
+    assert_eq!(p2_hits[0]["_id"], "11/1-0");
+    // Verify _source projection included only requested fields
+    assert!(p2_hits[0]["_source"].get("text_content").is_none());
+    assert_eq!(p2_hits[0]["_source"]["cik"], 42);
+
+    // 8. Aggregations: terms on cik + cardinality on cik + filter->top_hits per filing_type
+    let agg_req = json!({
+        "size": 0,
+        "query": { "match_all": {} },
+        "aggs": {
+            "companies": { "terms": { "field": "cik", "size": 10, "order": { "_count": "desc" } } },
+            "unique_companies": { "cardinality": { "field": "cik" } },
+            "recent_10K": {
+                "filter": { "term": { "filing_type.keyword": "10-K" } },
+                "aggs": {
+                    "most_recent": {
+                        "top_hits": { "size": 1, "sort": [{ "filing_date": { "order": "desc" } }] }
+                    }
+                }
+            }
+        }
+    });
+    let (status, agg_res, _) = send_json(&app, Method::POST, "/filings/_search", Some(agg_req)).await;
+    assert_eq!(status, StatusCode::OK, "agg_res={agg_res}");
+    assert_eq!(agg_res["aggregations"]["unique_companies"]["value"], 2);
+    assert_eq!(agg_res["aggregations"]["companies"]["buckets"][0]["key"], 42);
+    assert_eq!(agg_res["aggregations"]["companies"]["buckets"][0]["doc_count"], 3);
+    assert_eq!(agg_res["aggregations"]["recent_10K"]["doc_count"], 2);
+    assert_eq!(
+        agg_res["aggregations"]["recent_10K"]["most_recent"]["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 9. delete_by_query exhibit cleanup (exact filing_text_refresh.go pattern!)
+    let dbq = json!({
+        "query": {
+            "bool": {
+                "filter": [
+                    { "term": { "eid": 7 } },
+                    { "term": { "fid": 11 } },
+                    { "term": { "seq": 1 } }
+                ],
+                "must_not": { "ids": { "values": ["11/1-0", "11/1-800"] } }
+            }
+        }
+    });
+    let (status, dbq_res, _) = send_json(
+        &app,
+        Method::POST,
+        "/filings/_delete_by_query?refresh=true",
+        Some(dbq),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(dbq_res["deleted"], 1);
+
+    let (status, cnt_res, _) = send_json(&app, Method::GET, "/filings/_count", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cnt_res["count"], 3);
+
+    // 10. Verify alias routing & persistence across restart
+    let (status, _, _) = send_json(&app, Method::PUT, "/filings/_alias/filings_live", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, cnt_alias, _) = send_json(&app, Method::GET, "/filings_live/_count", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cnt_alias["count"], 3);
+
+    engine.shutdown().await;
+
+    // Reopen from disk and verify docs & alias survived!
+    let (app2, engine2) = test_app(&tmp);
+    let (status, cnt_reopen, _) = send_json(&app2, Method::GET, "/filings_live/_count", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cnt_reopen["count"], 3);
+    engine2.shutdown().await;
+}
+
+#[tokio::test]
+async fn company_index_nested_lowercase_normalizer_and_phrase_prefix() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+
+    let company_mapping = json!({
+        "settings": {
+            "analysis": {
+                "normalizer": {
+                    "lowercase_normalizer": { "type": "custom", "filter": ["lowercase"] }
+                }
+            }
+        },
+        "mappings": {
+            "properties": {
+                "cik": { "type": "long" },
+                "name": {
+                    "type": "text",
+                    "fields": {
+                        "keyword_case_insensitive": {
+                            "type": "keyword",
+                            "normalizer": "lowercase_normalizer"
+                        }
+                    }
+                },
+                "sub_industry": { "type": "text" },
+                "tickers": {
+                    "type": "nested",
+                    "properties": {
+                        "ticker": { "type": "keyword" }
+                    }
+                },
+                "former_names": {
+                    "type": "nested",
+                    "properties": {
+                        "name": { "type": "text" }
+                    }
+                }
+            }
+        }
+    });
+    let (status, _, _) = send_json(&app, Method::PUT, "/companies", Some(company_mapping)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send_json(
+        &app,
+        Method::PUT,
+        "/companies/_doc/320193",
+        Some(json!({
+            "cik": 320193,
+            "name": "Apple Inc.",
+            "sub_industry": "Technology Hardware",
+            "tickers": [{ "ticker": "AAPL" }],
+            "former_names": [{ "name": "Apple Computer Inc." }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Multi-field company search combining nested tickers, lowercase normalizer, and phrase prefix
+    let search_req = json!({
+        "query": {
+            "bool": {
+                "should": [
+                    {
+                        "nested": {
+                            "path": "tickers",
+                            "query": { "bool": { "must": [{ "term": { "tickers.ticker": { "value": "AAPL", "boost": 10 } } }] } }
+                        }
+                    },
+                    { "term": { "name.keyword_case_insensitive": { "value": "apple inc.", "boost": 15 } } },
+                    { "match_phrase_prefix": { "name": { "query": "apple i", "boost": 2 } } },
+                    {
+                        "nested": {
+                            "path": "former_names",
+                            "query": { "bool": { "must": [{ "match": { "former_names.name": { "query": "apple computer", "boost": 2 } } }] } }
+                        }
+                    }
+                ]
+            }
+        }
+    });
+
+    let (status, res, _) = send_json(&app, Method::POST, "/companies/_search", Some(search_req)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(res["hits"]["total"]["value"], 1);
+    assert_eq!(res["hits"]["hits"][0]["_id"], "320193");
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn auth_group_commit_lifecycle_and_track_total_hits_false() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = Config::default();
+    cfg.data = DataConfig {
+        dir: tmp.path().to_string_lossy().to_string(),
+        required_file: String::new(),
+        expected_indexes: vec!["docs".to_string()],
+    };
+    cfg.writer = WriterConfig {
+        heap_mb: 32,
+        num_threads: 2,
+        commit_interval_ms: 150,
+        group_commit_window_ms: 5,
+    };
+    cfg.auth.enabled = true;
+    cfg.auth.api_keys = vec!["secret-token".to_string()];
+
+    let engine = Arc::new(Engine::open(cfg.data.clone(), cfg.writer.clone()).unwrap());
+    let app = build_router(AppState {
+        engine: Arc::clone(&engine),
+        config: Arc::new(cfg),
+        metrics: Arc::new(Metrics::new()),
+        snapshots: None,
+        version: "test".to_string(),
+    });
+
+    // Unauthorized request rejected with 401
+    let (status, _, _) = send_json(&app, Method::GET, "/_health", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Helper for authenticated requests
+    let send_auth = |method: Method, uri: &'static str, body: Option<Value>| {
+        let app = app.clone();
+        async move {
+            let req_body = match body {
+                Some(v) => Body::from(serde_json::to_vec(&v).unwrap()),
+                None => Body::empty(),
+            };
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", "Bearer secret-token")
+                .header("content-type", "application/json")
+                .body(req_body)
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, json)
+        }
+    };
+
+    // Readiness fails while expected index "docs" is missing
+    let (status, health) = send_auth(Method::GET, "/_ready", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(health["ready"], false);
+
+    // Create expected index
+    let (status, _) = send_auth(
+        Method::PUT,
+        "/docs",
+        Some(json!({ "mappings": { "properties": { "body": { "type": "text", "analyzer": "verbatim" } } } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, health) = send_auth(Method::GET, "/_ready", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health["ready"], true);
+
+    // Fire 8 concurrent PUT /_doc?refresh=wait_for requests (coalesced by group-commit writer!)
+    let mut joins = Vec::new();
+    for i in 0..8 {
+        let app_clone = app.clone();
+        joins.push(tokio::spawn(async move {
+            let req = Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/docs/_doc/d-{i}?refresh=wait_for"))
+                .header("authorization", "Bearer secret-token")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "body": format!("concurrent revenue passage {i}") })).unwrap(),
+                ))
+                .unwrap();
+            let resp = app_clone.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED);
+        }));
+    }
+    for j in joins {
+        j.await.unwrap();
+    }
+
+    // Search with track_total_hits: false omits hits.total and returns top hits via Block-Max WAND
+    let (status, res) = send_auth(
+        Method::POST,
+        "/docs/_search",
+        Some(json!({
+            "query": { "match": { "body": "revenue" } },
+            "size": 3,
+            "track_total_hits": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(res["hits"].get("total").is_none());
+    assert_eq!(res["hits"]["hits"].as_array().unwrap().len(), 3);
+
+    // Close index -> searching returns 400 index_closed_exception; reopen restores search
+    let (status, _) = send_auth(Method::POST, "/docs/_close", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, err_body) = send_auth(
+        Method::POST,
+        "/docs/_search",
+        Some(json!({ "query": { "match_all": {} } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err_body["error"]["type"], "index_closed_exception");
+
+    let (status, _) = send_auth(Method::POST, "/docs/_open", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, cnt) = send_auth(Method::GET, "/docs/_count", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cnt["count"], 8);
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn calendar_date_histogram_and_doc_values_false_keyword_terms_agg() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+
+    let mapping = json!({
+        "mappings": {
+            "properties": {
+                "filing_date": { "type": "date" },
+                "filing_type": {
+                    "type": "text",
+                    "index": false,
+                    "fields": {
+                        "keyword": { "type": "keyword", "ignore_above": 256, "doc_values": false }
+                    }
+                },
+                "text_content": { "type": "text", "analyzer": "verbatim" }
+            }
+        }
+    });
+    let (status, _, _) = send_json(&app, Method::PUT, "/filings", Some(mapping)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let bulk = concat!(
+        r#"{"index":{"_index":"filings","_id":"1"}}"#, "\n",
+        r#"{"filing_date":"2022-03-15","filing_type":"10-K","text_content":"revenue grew"}"#, "\n",
+        r#"{"index":{"_index":"filings","_id":"2"}}"#, "\n",
+        r#"{"filing_date":"2024-02-10","filing_type":"10-K","text_content":"revenue expanded"}"#, "\n",
+        r#"{"index":{"_index":"filings","_id":"3"}}"#, "\n",
+        r#"{"filing_date":"2024-08-05","filing_type":"10-Q","text_content":"revenue beat"}"#, "\n"
+    );
+    let (status, _) = send_raw(&app, Method::POST, "/_bulk?refresh=wait_for", bulk).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let query = json!({
+        "size": 0,
+        "query": { "match": { "text_content": "revenue" } },
+        "aggs": {
+            "by_year": {
+                "date_histogram": {
+                    "field": "filing_date",
+                    "calendar_interval": "year",
+                    "format": "yyyy"
+                },
+                "aggs": {
+                    "by_type": {
+                        "terms": { "field": "filing_type.keyword", "size": 10 }
+                    }
+                }
+            },
+            "all_types": {
+                "terms": { "field": "filing_type.keyword", "size": 10 }
+            }
+        }
+    });
+    let (status, res, _) = send_json(&app, Method::POST, "/filings/_search", Some(query)).await;
+    assert_eq!(status, StatusCode::OK, "response: {res}");
+
+    let years = res["aggregations"]["by_year"]["buckets"].as_array().unwrap();
+    assert_eq!(years.len(), 3, "expected 2022, empty 2023 gap, 2024: {years:?}");
+    assert_eq!(years[0]["key_as_string"], "2022");
+    assert_eq!(years[0]["doc_count"], 1);
+    assert_eq!(years[1]["key_as_string"], "2023");
+    assert_eq!(years[1]["doc_count"], 0);
+    assert_eq!(years[2]["key_as_string"], "2024");
+    assert_eq!(years[2]["doc_count"], 2);
+    assert_eq!(years[2]["by_type"]["buckets"].as_array().unwrap().len(), 2);
+
+    let types = res["aggregations"]["all_types"]["buckets"].as_array().unwrap();
+    assert_eq!(types[0]["key"], "10-K");
+    assert_eq!(types[0]["doc_count"], 2);
+    assert_eq!(types[1]["key"], "10-Q");
+    assert_eq!(types[1]["doc_count"], 1);
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn es_compat_function_score_min_score_and_multi_match_dismax() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+
+    let mapping = json!({
+        "mappings": {
+            "properties": {
+                "title": { "type": "text", "analyzer": "verbatim" },
+                "body": { "type": "text", "analyzer": "verbatim" },
+                "tag": { "type": "keyword" },
+                "popularity": { "type": "double" },
+                "published": { "type": "date" }
+            }
+        }
+    });
+    let (status, _, _) = send_json(&app, Method::PUT, "/articles", Some(mapping)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let bulk = concat!(
+        r#"{"index":{"_id":"old_popular"}}"#, "\n",
+        r#"{"title":"search engine","body":"search engine architecture","tag":"featured","popularity":100.0,"published":"2020-01-01"}"#, "\n",
+        r#"{"index":{"_id":"new_normal"}}"#, "\n",
+        r#"{"title":"search engine","body":"search engine notes","tag":"normal","popularity":10.0,"published":"2025-12-01"}"#, "\n",
+        r#"{"index":{"_id":"zero_pop"}}"#, "\n",
+        r#"{"title":"other","body":"search","tag":"normal","popularity":0.0,"published":"2025-12-01"}"#, "\n"
+    );
+    let (status, b) = send_raw(&app, Method::POST, "/articles/_bulk?refresh=wait_for", bulk).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(b["errors"], false);
+
+    // 1. function_score: filter + weight + field_value_factor (log1p) + boost_mode: replace
+    let fs_fvf = json!({
+        "query": {
+            "function_score": {
+                "query": { "match": { "body": "search" } },
+                "functions": [
+                    { "filter": { "term": { "tag": "featured" } }, "weight": 2.0 },
+                    { "field_value_factor": { "field": "popularity", "factor": 1.0, "modifier": "log1p", "missing": 1.0 } }
+                ],
+                "score_mode": "multiply",
+                "boost_mode": "replace"
+            }
+        }
+    });
+    let (status, res, _) = send_json(&app, Method::POST, "/articles/_search", Some(fs_fvf)).await;
+    assert_eq!(status, StatusCode::OK, "res={res}");
+    let hits = res["hits"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0]["_id"], "old_popular");
+    // 2.0 * log10(101.0) ~= 4.0086
+    let s0 = hits[0]["_score"].as_f64().unwrap();
+    assert!((s0 - 2.0 * 101.0_f64.log10()).abs() < 1e-3, "s0={s0}");
+    assert_eq!(hits[1]["_id"], "new_normal");
+    let s1 = hits[1]["_score"].as_f64().unwrap();
+    assert!((s1 - 11.0_f64.log10()).abs() < 1e-3, "s1={s1}");
+    assert_eq!(hits[2]["_id"], "zero_pop");
+    assert!((hits[2]["_score"].as_f64().unwrap() - 0.0).abs() < 1e-5);
+
+    // 2. field_value_factor domain error (log(0)) returns HTTP 400
+    let fs_err = json!({
+        "query": {
+            "function_score": {
+                "query": { "match": { "body": "search" } },
+                "field_value_factor": { "field": "popularity", "modifier": "log" }
+            }
+        }
+    });
+    let (status, _, _) = send_json(&app, Method::POST, "/articles/_search", Some(fs_err)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 3. function_score: gauss date decay favors newer document
+    let fs_decay = json!({
+        "query": {
+            "function_score": {
+                "query": { "match": { "title": "search" } },
+                "gauss": {
+                    "published": { "origin": "2025-12-01", "scale": "365d", "decay": 0.5 }
+                },
+                "boost_mode": "replace"
+            }
+        }
+    });
+    let (status, res, _) = send_json(&app, Method::POST, "/articles/_search", Some(fs_decay)).await;
+    assert_eq!(status, StatusCode::OK, "res={res}");
+    let hits = res["hits"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["_id"], "new_normal");
+    assert!((hits[0]["_score"].as_f64().unwrap() - 1.0).abs() < 1e-5);
+    assert_eq!(hits[1]["_id"], "old_popular");
+    assert!(hits[1]["_score"].as_f64().unwrap() < 0.1);
+
+    // 4. Top-level min_score filters hits, total, AND aggs consistently!
+    let min_score_req = json!({
+        "min_score": 2.0,
+        "query": {
+            "function_score": {
+                "query": { "match": { "body": "search" } },
+                "functions": [
+                    { "filter": { "term": { "tag": "featured" } }, "weight": 5.0 },
+                    { "filter": { "term": { "tag": "normal" } }, "weight": 1.0 }
+                ],
+                "score_mode": "first",
+                "boost_mode": "replace"
+            }
+        },
+        "aggs": {
+            "tags": { "terms": { "field": "tag", "size": 10 } }
+        }
+    });
+    let (status, res, _) = send_json(&app, Method::POST, "/articles/_search", Some(min_score_req)).await;
+    assert_eq!(status, StatusCode::OK, "res={res}");
+    assert_eq!(res["hits"]["total"]["value"], 1);
+    assert_eq!(res["hits"]["hits"][0]["_id"], "old_popular");
+    assert_eq!(res["aggregations"]["tags"]["buckets"].as_array().unwrap().len(), 1);
+    assert_eq!(res["aggregations"]["tags"]["buckets"][0]["key"], "featured");
+
+    // 5. multi_match DisMax (best_fields + tie_breaker) vs most_fields
+    let dismax0 = json!({
+        "query": {
+            "multi_match": {
+                "query": "search engine",
+                "fields": ["title", "body"],
+                "type": "best_fields",
+                "tie_breaker": 0.0
+            }
+        }
+    });
+    let dismax_tie = json!({
+        "query": {
+            "multi_match": {
+                "query": "search engine",
+                "fields": ["title", "body"],
+                "type": "best_fields",
+                "tie_breaker": 0.5
+            }
+        }
+    });
+    let (_, r0, _) = send_json(&app, Method::POST, "/articles/_search", Some(dismax0)).await;
+    let (_, r_tie, _) = send_json(&app, Method::POST, "/articles/_search", Some(dismax_tie)).await;
+    let score0 = r0["hits"]["hits"][0]["_score"].as_f64().unwrap();
+    let score_tie = r_tie["hits"]["hits"][0]["_score"].as_f64().unwrap();
+    assert!(score_tie > score0, "tie_breaker=0.5 ({score_tie}) should exceed tie_breaker=0 ({score0})");
+
+    // 6. intervals top-level boost & max_gaps > 50 rejection
+    let iv_boost = json!({
+        "query": {
+            "intervals": {
+                "body": { "match": { "query": "search engine", "ordered": true, "max_gaps": 0 } },
+                "boost": 3.0
+            }
+        }
+    });
+    let (status, res, _) = send_json(&app, Method::POST, "/articles/_search", Some(iv_boost)).await;
+    assert_eq!(status, StatusCode::OK, "res={res}");
+    assert_eq!(res["hits"]["total"]["value"], 2);
+
+    let iv_bad = json!({
+        "query": {
+            "intervals": {
+                "body": { "match": { "query": "search engine", "max_gaps": 51 } }
+            }
+        }
+    });
+    let (status, _, _) = send_json(&app, Method::POST, "/articles/_search", Some(iv_bad)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn es_compat_collapse_inner_hits_sort_missing_and_track_scores() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+
+    let mapping = json!({
+        "mappings": {
+            "properties": {
+                "company": { "type": "keyword" },
+                "rank": { "type": "long" },
+                "text": { "type": "text", "analyzer": "verbatim" }
+            }
+        }
+    });
+    let (status, _, _) = send_json(&app, Method::PUT, "/chunks", Some(mapping)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let bulk = concat!(
+        r#"{"index":{"_id":"a1"}}"#, "\n",
+        r#"{"company":"ACME","rank":10,"text":"supply chain disruption"}"#, "\n",
+        r#"{"index":{"_id":"a2"}}"#, "\n",
+        r#"{"company":"ACME","rank":20,"text":"supply chain resilience plan"}"#, "\n",
+        r#"{"index":{"_id":"b1"}}"#, "\n",
+        r#"{"company":"BETA","rank":5,"text":"supply chain costs"}"#, "\n",
+        r#"{"index":{"_id":"c_missing_rank"}}"#, "\n",
+        r#"{"company":"GAMMA","text":"supply chain overview"}"#, "\n"
+    );
+    let (status, _) = send_raw(&app, Method::POST, "/chunks/_bulk?refresh=wait_for", bulk).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 1. sort.missing: _first vs _last, track_scores: false vs true, and "-field" shorthand
+    let sort_first = json!({
+        "query": { "match": { "text": "supply" } },
+        "sort": [{ "rank": { "order": "asc", "missing": "_first" } }],
+        "track_scores": false
+    });
+    let (status, res, _) = send_json(&app, Method::POST, "/chunks/_search", Some(sort_first)).await;
+    assert_eq!(status, StatusCode::OK, "res={res}");
+    assert_eq!(res["hits"]["hits"][0]["_id"], "c_missing_rank");
+    assert!(res["hits"]["max_score"].is_null());
+    assert!(res["hits"]["hits"][0]["_score"].is_null());
+
+    let sort_desc_tracked = json!({
+        "query": { "match": { "text": "supply" } },
+        "sort": ["-rank"],
+        "track_scores": true
+    });
+    let (status, res, _) = send_json(&app, Method::POST, "/chunks/_search", Some(sort_desc_tracked)).await;
+    assert_eq!(status, StatusCode::OK, "res={res}");
+    assert_eq!(res["hits"]["hits"][0]["_id"], "a2");
+    assert_eq!(res["hits"]["hits"][3]["_id"], "c_missing_rank");
+    assert!(res["hits"]["max_score"].as_f64().unwrap() > 0.0);
+    assert!(res["hits"]["hits"][0]["_score"].as_f64().unwrap() > 0.0);
+
+    // 2. collapse by company with inner_hits + highlight + uncollapsed total & aggs
+    let collapse_req = json!({
+        "query": { "match": { "text": "supply" } },
+        "sort": [{ "rank": { "order": "desc", "missing": "_last" } }],
+        "collapse": {
+            "field": "company",
+            "inner_hits": {
+                "name": "top_chunks",
+                "size": 2,
+                "sort": [{ "rank": "asc" }],
+                "highlight": { "fields": { "text": {} } }
+            }
+        },
+        "aggs": {
+            "total_docs_per_company": { "terms": { "field": "company", "size": 10 } }
+        }
+    });
+    let (status, res, _) = send_json(&app, Method::POST, "/chunks/_search", Some(collapse_req)).await;
+    assert_eq!(status, StatusCode::OK, "res={res}");
+    // Outer total & aggs remain uncollapsed (4 docs total, 2 for ACME)
+    assert_eq!(res["hits"]["total"]["value"], 4);
+    assert_eq!(res["aggregations"]["total_docs_per_company"]["buckets"][0]["doc_count"], 2);
+    // Collapsed hits has 3 groups: ACME (head=a2), BETA (b1), GAMMA (c_missing_rank)
+    let hits = res["hits"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0]["_id"], "a2");
+    assert_eq!(hits[0]["fields"]["company"][0], "ACME");
+    let ih = &hits[0]["inner_hits"]["top_chunks"]["hits"];
+    assert_eq!(ih["total"]["value"], 2);
+    assert_eq!(ih["hits"][0]["_id"], "a1");
+    assert_eq!(ih["hits"][1]["_id"], "a2");
+    assert!(ih["hits"][0]["highlight"]["text"][0].as_str().unwrap().contains("<em>supply</em>"));
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn es_compat_scroll_snapshot_date_aggs_multi_index_and_metrics() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+
+    let mapping = json!({
+        "mappings": {
+            "properties": {
+                "tag": { "type": "keyword" },
+                "published": { "type": "date" },
+                "body": { "type": "text", "analyzer": "verbatim" }
+            }
+        }
+    });
+    for idx in ["idx_a", "idx_b"] {
+        let (status, _, _) = send_json(&app, Method::PUT, &format!("/{idx}"), Some(mapping.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    // Index docs including Go zero date (0001-01-01T00:00:00Z), empty date string "", non-Z ISO timestamp, and UAX #29 tokens
+    let bulk_a = concat!(
+        r#"{"index":{"_id":"1"}}"#, "\n",
+        r#"{"tag":"alpha","published":"2024-01-15T10:00:00","body":"Revenue grew 3.5% to $1,234.56 and we don't stop."}"#, "\n",
+        r#"{"index":{"_id":"2"}}"#, "\n",
+        r#"{"tag":"alpha","published":"2024-06-20","body":"Second alpha document."}"#, "\n",
+        r#"{"index":{"_id":"3"}}"#, "\n",
+        r#"{"tag":"beta","published":"0001-01-01T00:00:00Z","body":"Go zero date document."}"#, "\n",
+        r#"{"index":{"_id":"4"}}"#, "\n",
+        r#"{"tag":"beta","published":"","body":"Empty date string document."}"#, "\n"
+    );
+    let (status, res_a) = send_raw(&app, Method::POST, "/idx_a/_bulk?refresh=wait_for", bulk_a).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(res_a["errors"], false, "res_a={res_a}");
+
+    let bulk_b = concat!(
+        r#"{"index":{"_id":"5"}}"#, "\n",
+        r#"{"tag":"alpha","published":"2025-02-10","body":"Cross index alpha doc."}"#, "\n"
+    );
+    let (status, res_b) = send_raw(&app, Method::POST, "/idx_b/_bulk?refresh=wait_for", bulk_b).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(res_b["errors"], false);
+
+    // 1. UAX #29 highlighting preserves formatted numbers & apostrophes
+    let hl_req = json!({
+        "query": { "match": { "body": "1,234.56 don't" } },
+        "highlight": { "fields": { "body": {} } }
+    });
+    let (status, hl_res, _) = send_json(&app, Method::POST, "/idx_a/_search", Some(hl_req)).await;
+    assert_eq!(status, StatusCode::OK);
+    let frag = hl_res["hits"]["hits"][0]["highlight"]["body"][0].as_str().unwrap();
+    assert!(frag.contains("<em>1,234.56</em>"), "frag={frag}");
+    assert!(frag.contains("<em>don't</em>"), "frag={frag}");
+
+    // 2. Scroll snapshot isolation & clear
+    let scroll_start = json!({
+        "size": 2,
+        "query": { "match_all": {} },
+        "sort": ["_id"]
+    });
+    let (status, p1, _) = send_json(&app, Method::POST, "/idx_a/_search?scroll=1m", Some(scroll_start)).await;
+    assert_eq!(status, StatusCode::OK, "p1={p1}");
+    let scroll_id = p1["_scroll_id"].as_str().unwrap().to_string();
+    assert_eq!(p1["hits"]["total"]["value"], 4);
+    assert_eq!(p1["hits"]["hits"].as_array().unwrap().len(), 2);
+    assert_eq!(p1["hits"]["hits"][0]["_id"], "1");
+    assert_eq!(p1["hits"]["hits"][1]["_id"], "2");
+
+    // Mutate idx_a mid-scroll: add doc "2b" and delete doc "4" — pinned scroll snapshot must still yield "3" and "4"!
+    let (status, _, _) = send_json(
+        &app,
+        Method::PUT,
+        "/idx_a/_doc/2b?refresh=wait_for",
+        Some(json!({ "tag": "late", "body": "inserted mid scroll" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, _) = send_json(&app, Method::DELETE, "/idx_a/_doc/4?refresh=wait_for", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, p2, _) = send_json(
+        &app,
+        Method::POST,
+        "/_search/scroll",
+        Some(json!({ "scroll_id": scroll_id, "scroll": "1m" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "p2={p2}");
+    let p2_hits = p2["hits"]["hits"].as_array().unwrap();
+    assert_eq!(p2_hits.len(), 2);
+    assert_eq!(p2_hits[0]["_id"], "3");
+    assert_eq!(p2_hits[1]["_id"], "4");
+
+    // Page 3 is exhausted (0 hits)
+    let (status, p3, _) = send_json(
+        &app,
+        Method::POST,
+        "/_search/scroll",
+        Some(json!({ "scroll_id": scroll_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(p3["hits"]["hits"].as_array().unwrap().len(), 0);
+
+    // Clear scroll -> succeeded: true, num_freed: 1; reusing returns 404
+    let (status, clr, _) = send_json(&app, Method::DELETE, &format!("/_search/scroll/{scroll_id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(clr["succeeded"], true);
+    assert_eq!(clr["num_freed"], 1);
+
+    let (status, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/_search/scroll",
+        Some(json!({ "scroll_id": scroll_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 3. Multi-index aggregation merging + date_range + value_count + extended_bounds
+    let multi_agg = json!({
+        "size": 0,
+        "query": { "match_all": {} },
+        "aggs": {
+            "tags": { "terms": { "field": "tag", "size": 10 } },
+            "pub_count": { "value_count": { "field": "published" } },
+            "by_period": {
+                "date_range": {
+                    "field": "published",
+                    "ranges": [
+                        { "key": "before_2024", "to": "2024-01-01" },
+                        { "key": "in_2024", "from": "2024-01-01", "to": "2025-01-01" },
+                        { "key": "from_2025", "from": "2025-01-01" }
+                    ]
+                }
+            },
+            "by_year": {
+                "date_histogram": {
+                    "field": "published",
+                    "calendar_interval": "year",
+                    "min_doc_count": 1,
+                    "format": "yyyy"
+                }
+            }
+        }
+    });
+    let (status, ma, _) = send_json(&app, Method::POST, "/idx_a,idx_b/_search", Some(multi_agg)).await;
+    assert_eq!(status, StatusCode::OK, "ma={ma}");
+    // alpha appears twice in idx_a and once in idx_b -> merged count = 3
+    let tag_buckets = ma["aggregations"]["tags"]["buckets"].as_array().unwrap();
+    assert_eq!(tag_buckets[0]["key"], "alpha");
+    assert_eq!(tag_buckets[0]["doc_count"], 3);
+    // value_count on published: 3 in idx_a (docs 1,2,3; 2b has none, 4 deleted) + 1 in idx_b = 4
+    assert_eq!(ma["aggregations"]["pub_count"]["value"], 4);
+    // date_range merged across both indexes: before_2024=1 (doc 3), in_2024=2 (docs 1,2), from_2025=1 (doc 5)
+    let dr_buckets = ma["aggregations"]["by_period"]["buckets"].as_array().unwrap();
+    assert_eq!(dr_buckets.len(), 3);
+    assert_eq!(dr_buckets[0]["key"], "before_2024");
+    assert_eq!(dr_buckets[0]["doc_count"], 1);
+    assert_eq!(dr_buckets[1]["key"], "in_2024");
+    assert_eq!(dr_buckets[1]["doc_count"], 2);
+    assert_eq!(dr_buckets[2]["key"], "from_2025");
+    assert_eq!(dr_buckets[2]["doc_count"], 1);
+
+    // 4. /_metrics Prometheus exposition
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/_metrics")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(body.contains("tantivy_server_index_document_count{index=\"idx_a\"}"), "body={body}");
+    assert!(body.contains("tantivy_server_active_scrolls 0"), "body={body}");
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn es_compat_iana_dst_timezones_and_java_date_formats() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+
+    let mapping = json!({
+        "mappings": {
+            "properties": {
+                "ts": { "type": "date" }
+            }
+        }
+    });
+    let (status, _, _) = send_json(&app, Method::PUT, "/events", Some(mapping)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 2024-01-15T04:30:00Z is 2024-01-14 23:30 EST (-05:00)
+    // 2024-07-01T03:30:00Z is 2024-06-30 23:30 EDT (-04:00)
+    // 2024-07-01T04:30:00Z is 2024-07-01 00:30 EDT (-04:00)
+    let bulk = concat!(
+        r#"{"index":{"_id":"w1"}}"#, "\n",
+        r#"{"ts":"2024-01-15T04:30:00Z"}"#, "\n",
+        r#"{"index":{"_id":"s1"}}"#, "\n",
+        r#"{"ts":"2024-07-01T03:30:00Z"}"#, "\n",
+        r#"{"index":{"_id":"s2"}}"#, "\n",
+        r#"{"ts":"2024-07-01T04:30:00Z"}"#, "\n"
+    );
+    let (status, _) = send_raw(&app, Method::POST, "/events/_bulk?refresh=wait_for", bulk).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let req = json!({
+        "size": 0,
+        "query": { "match_all": {} },
+        "aggs": {
+            "by_day_ny": {
+                "date_histogram": {
+                    "field": "ts",
+                    "calendar_interval": "day",
+                    "time_zone": "America/New_York",
+                    "min_doc_count": 1,
+                    "format": "yyyy-MM-dd XXX"
+                }
+            },
+            "summer_range_ny": {
+                "date_range": {
+                    "field": "ts",
+                    "time_zone": "America/New_York",
+                    "ranges": [
+                        { "key": "before_jul", "to": "2024-07-01" },
+                        { "key": "from_jul", "from": "2024-07-01" }
+                    ]
+                }
+            }
+        }
+    });
+    let (status, res, _) = send_json(&app, Method::POST, "/events/_search", Some(req)).await;
+    assert_eq!(status, StatusCode::OK, "res={res}");
+
+    let days = res["aggregations"]["by_day_ny"]["buckets"].as_array().unwrap();
+    assert_eq!(days.len(), 3, "days={days:?}");
+    // EST (-05:00) in January, EDT (-04:00) in June/July!
+    assert_eq!(days[0]["key_as_string"], "2024-01-14 -05:00");
+    assert_eq!(days[0]["doc_count"], 1);
+    assert_eq!(days[1]["key_as_string"], "2024-06-30 -04:00");
+    assert_eq!(days[1]["doc_count"], 1);
+    assert_eq!(days[2]["key_as_string"], "2024-07-01 -04:00");
+    assert_eq!(days[2]["doc_count"], 1);
+
+    // Naive "2024-07-01" in America/New_York is 2024-07-01T00:00:00-04:00 (= 04:00Z),
+    // so s1 (03:30Z) falls in before_jul (count=2) and s2 (04:30Z) falls in from_jul (count=1)!
+    let dr = res["aggregations"]["summer_range_ny"]["buckets"].as_array().unwrap();
+    assert_eq!(dr[0]["key"], "before_jul");
+    assert_eq!(dr[0]["doc_count"], 2);
+    assert_eq!(dr[1]["key"], "from_jul");
+    assert_eq!(dr[1]["doc_count"], 1);
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn es_compat_snapshots_incremental_dedup_restore_retention_and_metrics() {
+    let data_tmp = TempDir::new().unwrap();
+    let backup_tmp = TempDir::new().unwrap();
+
+    let backup_cfg = BackupConfig {
+        store: format!("file://{}", backup_tmp.path().display()),
+        retention_count: 2,
+        ..Default::default()
+    };
+    let (app, engine) = test_app_with_backup(&data_tmp, Some(backup_cfg));
+
+    // Create index & ingest docs
+    let (status, _, _) = send_json(
+        &app,
+        Method::PUT,
+        "/docs",
+        Some(json!({ "mappings": { "properties": { "title": { "type": "text", "analyzer": "verbatim" } } } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let bulk = concat!(
+        r#"{"index":{"_id":"1"}}"#, "\n",
+        r#"{"title":"quarterly revenue report"}"#, "\n",
+        r#"{"index":{"_id":"2"}}"#, "\n",
+        r#"{"title":"annual supply chain filing"}"#, "\n"
+    );
+    let (status, _) = send_raw(&app, Method::POST, "/docs/_bulk?refresh=wait_for", bulk).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Helper to wait for snapshot completion
+    let wait_snapshot = |app: axum::Router, name: String| async move {
+        for _ in 0..100 {
+            let (st, body, _) =
+                send_json(&app, Method::GET, &format!("/_snapshot/{name}/_status"), None).await;
+            if st == StatusCode::OK && body["status"] == "completed" {
+                return body;
+            }
+            assert!(
+                st == StatusCode::OK && body["status"] == "running",
+                "unexpected snapshot status ({st}): {body}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("snapshot {name} timed out");
+    };
+
+    // 1. Trigger snap1 (202 Accepted)
+    let (status, acc, _) = send_json(&app, Method::POST, "/_snapshot/snap1", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(acc["accepted"], true);
+    assert_eq!(acc["status_url"], "/_snapshot/snap1/_status");
+
+    let s1 = wait_snapshot(app.clone(), "snap1".into()).await;
+    assert_eq!(s1["manifest"]["format_version"], 2);
+    assert_eq!(s1["manifest"]["indexes"][0]["document_count"], 2);
+    assert!(s1["manifest"]["indexes"][0]["bytes_uploaded"].as_u64().unwrap() > 0);
+
+    // 2. Trigger snap2 without changes -> immutable Tantivy segments must be deduplicated (bytes_reused > 0)!
+    let (status, _, _) = send_json(&app, Method::POST, "/_snapshot/snap2", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let s2 = wait_snapshot(app.clone(), "snap2".into()).await;
+    assert!(
+        s2["manifest"]["indexes"][0]["bytes_reused"].as_u64().unwrap() > 0,
+        "expected incremental segment dedup: {s2}"
+    );
+
+    // 3. Delete index completely, then restore from snap2
+    let (status, _, _) = send_json(&app, Method::DELETE, "/docs", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send_json(&app, Method::GET, "/docs/_count", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, restored, _) =
+        send_json(&app, Method::POST, "/_snapshot/snap2/_restore", None).await;
+    assert_eq!(status, StatusCode::OK, "restored={restored}");
+    assert_eq!(restored["accepted"], true);
+
+    let (status, cnt, _) = send_json(&app, Method::GET, "/docs/_count", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cnt["count"], 2);
+
+    let (status, sr, _) = send_json(
+        &app,
+        Method::POST,
+        "/docs/_search",
+        Some(json!({ "query": { "match": { "title": "supply chain" } } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sr["hits"]["total"]["value"], 1);
+    assert_eq!(sr["hits"]["hits"][0]["_id"], "2");
+
+    // 4. Trigger snap3 -> retention_count=2 prunes oldest snapshot (snap1)
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let (status, _, _) = send_json(&app, Method::POST, "/_snapshot/snap3", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let _ = wait_snapshot(app.clone(), "snap3".into()).await;
+
+    let (status, list, _) = send_json(&app, Method::GET, "/_snapshot", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let snaps = list["snapshots"].as_array().unwrap();
+    assert_eq!(snaps.len(), 2, "snaps={snaps:?}");
+
+    // 5. Verify full Prometheus metrics (HTTP requests, latency histograms, index ops, search, backups)
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/_metrics")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let prom = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(prom.contains("tantivy_server_http_requests_total{"), "prom={prom}");
+    assert!(prom.contains("tantivy_server_http_request_duration_seconds_bucket{"), "prom={prom}");
+    assert!(prom.contains("tantivy_server_index_operations_total{index=\"docs\""), "prom={prom}");
+    assert!(prom.contains("tantivy_server_search_total{index=\"docs\"}"), "prom={prom}");
+    assert!(prom.contains("tantivy_server_backup_runs_total{status=\"completed\"} 3"), "prom={prom}");
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_v1_api_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+
+    // Create & list index via /v1
+    let (status, created, _) = send_json(
+        &app,
+        Method::PUT,
+        "/v1/indexes/notes",
+        Some(json!({ "mappings": { "properties": { "body": { "type": "text", "analyzer": "verbatim" }, "tag": { "type": "keyword" } } } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["name"], "notes");
+
+    let (status, list, _) = send_json(&app, Method::GET, "/v1/indexes", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // Put, get, patch document
+    let (status, wr, _) = send_json(
+        &app,
+        Method::PUT,
+        "/v1/indexes/notes/documents/n1",
+        Some(json!({ "body": "initial draft", "tag": "v1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(wr["result"], "created");
+
+    let (status, up, _) = send_json(
+        &app,
+        Method::PATCH,
+        "/v1/indexes/notes/documents/n1",
+        Some(json!({ "doc": { "body": "revised final draft" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(up["result"], "updated");
+
+    let (status, got, _) = send_json(&app, Method::GET, "/v1/indexes/notes/documents/n1", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got["source"]["body"], "revised final draft");
+
+    // Bulk & /v1/search
+    let (status, br, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/bulk",
+        Some(json!({
+            "operations": [
+                { "action": "index", "index": "notes", "id": "n2", "document": { "body": "final summary", "tag": "v2" } }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(br["errors"], false);
+
+    let (status, sr, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/search",
+        Some(json!({ "indexes": ["notes"], "query": { "match": { "body": "final" } } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sr["total"], 2);
+
+    // Delete by query & delete index
+    let (status, dbq, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/indexes/notes/delete_by_query",
+        Some(json!({ "query": { "term": { "tag": "v2" } } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(dbq["deleted"], 1);
+
+    let (status, _, _) = send_json(&app, Method::DELETE, "/v1/indexes/notes", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn bulk_accepts_payloads_larger_than_axum_2mb_default_limit() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+
+    let (status, _, _) = send_json(
+        &app,
+        Method::PUT,
+        "/bigbulk",
+        Some(json!({ "mappings": { "properties": { "body": { "type": "text", "analyzer": "verbatim" } } } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Build a ~3 MiB NDJSON bulk payload (exceeds Axum's default 2 MiB DefaultBodyLimit)
+    let filler = "revenue ".repeat(8_000); // ~64 KiB per doc
+    let mut payload = String::with_capacity(3_500_000);
+    for i in 0..50 {
+        payload.push_str(&format!("{{\"index\":{{\"_id\":\"d{i}\"}}}}\n"));
+        payload.push_str(&format!("{{\"body\":\"{filler}\"}}\n"));
+    }
+    assert!(payload.len() > 2 * 1024 * 1024);
+
+    let (status, resp) = send_raw(&app, Method::POST, "/bigbulk/_bulk?refresh=wait_for", &payload).await;
+    assert_eq!(status, StatusCode::OK, "expected 200 not 413: {resp}");
+    assert_eq!(resp["errors"], false);
+    assert_eq!(resp["items"].as_array().unwrap().len(), 50);
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn doc_scoped_fast_field_sort_and_explicit_score_sort_parity() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+
+    let (status, _, _) = send_json(
+        &app,
+        Method::PUT,
+        "/filings_sort",
+        Some(json!({
+            "mappings": {
+                "properties": {
+                    "fid": { "type": "long", "doc_values": false },
+                    "document_id": {
+                        "type": "text",
+                        "index": false,
+                        "fields": { "keyword": { "type": "keyword", "doc_values": false } }
+                    },
+                    "filing_date": { "type": "date" },
+                    "start_idx": { "type": "long" },
+                    "title": { "type": "text", "index": false },
+                    "text_content": { "type": "text" }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Index multiple refreshed batches so Tantivy creates multiple segments.
+    for (batch_idx, fid) in [32019325000079i64, 32019325000080i64, 32019325000081i64]
+        .iter()
+        .enumerate()
+    {
+        let mut ndjson = String::new();
+        for (i, start_idx) in [400i64, 100, 300, 200].iter().enumerate() {
+            ndjson.push_str(&format!(
+                "{{\"index\":{{\"_id\":\"b{batch_idx}_d{i}\"}}}}\n"
+            ));
+            ndjson.push_str(&format!(
+                "{{\"fid\":{fid},\"document_id\":\"doc-{fid}\",\"filing_date\":\"2025-10-31\",\"start_idx\":{start_idx},\"title\":\"10-K Chunk {i}\",\"text_content\":\"Apple reported strong gross margin expansion in Q4\"}}\n"
+            ));
+        }
+        let (status, resp) = send_raw(
+            &app,
+            Method::POST,
+            "/filings_sort/_bulk?refresh=wait_for",
+            &ndjson,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "bulk failed: {resp}");
+        assert_eq!(resp["errors"], false);
+    }
+
+    // 1. Exact doc_scoped shape sorted by start_idx asc
+    let doc_scoped_req = json!({
+        "size": 30,
+        "from": 0,
+        "_source": ["fid", "document_id", "start_idx", "title"],
+        "sort": [{"start_idx": {"order": "asc"}}],
+        "query": {
+            "bool": {
+                "filter": [
+                    {"term": {"fid": 32019325000079i64}},
+                    {"range": {"filing_date": {"lte": "2099-01-02"}}}
+                ],
+                "must": [{"query_string": {"default_field": "text_content", "query": "\"gross margin\""}}]
+            }
+        }
+    });
+    let (status, res, _) = send_json(
+        &app,
+        Method::POST,
+        "/filings_sort/_search",
+        Some(doc_scoped_req.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(res["hits"]["total"]["value"], 4);
+    assert!(res["hits"]["max_score"].is_null());
+    let hits = res["hits"]["hits"].as_array().unwrap();
+    let idxs: Vec<i64> = hits
+        .iter()
+        .map(|h| h["_source"]["start_idx"].as_i64().unwrap())
+        .collect();
+    assert_eq!(idxs, vec![100, 200, 300, 400]);
+    let sort_vals: Vec<i64> = hits
+        .iter()
+        .map(|h| h["sort"][0].as_i64().unwrap())
+        .collect();
+    assert_eq!(sort_vals, vec![100, 200, 300, 400]);
+    assert!(hits[0]["_score"].is_null());
+
+    // 2. Explicit sort: [{"_score": {"order": "desc"}}] uses TopDocs fast path and still emits sort array
+    let mut score_sort_req = doc_scoped_req.clone();
+    score_sort_req["sort"] = json!([{"_score": {"order": "desc"}}]);
+    let (status, res_score, _) = send_json(
+        &app,
+        Method::POST,
+        "/filings_sort/_search",
+        Some(score_sort_req),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(res_score["hits"]["total"]["value"], 4);
+    assert!(res_score["hits"]["max_score"].as_f64().unwrap() > 0.0);
+    let score_hits = res_score["hits"]["hits"].as_array().unwrap();
+    assert_eq!(score_hits.len(), 4);
+    let s0 = score_hits[0]["_score"].as_f64().unwrap();
+    let sort0 = score_hits[0]["sort"][0].as_f64().unwrap();
+    assert!((s0 - sort0).abs() < 1e-6);
+
+    // 3. search_after with start_idx asc
+    let mut after_req = doc_scoped_req.clone();
+    after_req["size"] = json!(2);
+    after_req["search_after"] = json!([200]);
+    let (status, res_after, _) = send_json(
+        &app,
+        Method::POST,
+        "/filings_sort/_search",
+        Some(after_req),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(res_after["hits"]["total"]["value"], 4);
+    let after_idxs: Vec<i64> = res_after["hits"]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["_source"]["start_idx"].as_i64().unwrap())
+        .collect();
+    assert_eq!(after_idxs, vec![300, 400]);
+
+    engine.shutdown().await;
+}

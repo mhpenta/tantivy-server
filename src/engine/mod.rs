@@ -1,0 +1,974 @@
+pub mod agg;
+pub mod fast_field_cache;
+pub mod highlight;
+pub mod index;
+pub mod query;
+pub mod schema;
+pub mod scroll;
+pub mod search;
+pub mod tokenizer;
+pub mod tz;
+pub mod writer;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use tantivy::query::AllQuery;
+use tantivy::Index;
+use tokio::sync::RwLock;
+use uuid::Uuid;
+
+use crate::config::{DataConfig, WriterConfig};
+use crate::engine::agg::merge_multi_index_aggs;
+use crate::engine::highlight::HighlightRequest;
+use crate::engine::index::{
+    query_needs_scoring_for_filter, save_metadata, BulkAction, BulkItemResult, IndexInfo,
+    IndexMetadata, ManagedIndex, META_FILE_NAME,
+};
+use crate::engine::query::function_score::MinScoreQuery;
+use crate::engine::query::{compile_es_query_with_cache, CompiledQuery};
+use crate::engine::schema::{parse_es_duration, register_analyzers, CompiledSchema};
+use crate::engine::scroll::{PinnedScrollShard, ScrollManager};
+use crate::engine::search::{cmp_sort_keys, SearchHit, SortSpec, SourceFilter};
+use crate::engine::writer::RefreshPolicy;
+use crate::error::{AppError, Result};
+
+const STAGING_PREFIX: &str = ".creating-";
+const DELETING_PREFIX: &str = ".deleting-";
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct CreateIndexRequest {
+    #[serde(default)]
+    pub settings: Option<Value>,
+    #[serde(default)]
+    pub mappings: Option<Value>,
+    #[serde(default)]
+    pub aliases: Option<Map<String, Value>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AliasOp {
+    Add { index: String, alias: String },
+    Remove { index: String, alias: String },
+}
+
+pub struct Engine {
+    root_dir: PathBuf,
+    data_cfg: DataConfig,
+    writer_cfg: WriterConfig,
+    indexes: RwLock<BTreeMap<String, Arc<ManagedIndex>>>,
+    aliases: RwLock<BTreeMap<String, BTreeSet<String>>>,
+    scrolls: ScrollManager,
+}
+
+impl Engine {
+    pub fn open(data_cfg: DataConfig, writer_cfg: WriterConfig) -> Result<Self> {
+        let root_dir = PathBuf::from(&data_cfg.dir);
+        fs::create_dir_all(&root_dir)?;
+
+        let mut indexes = BTreeMap::new();
+        let mut aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+        for entry in fs::read_dir(&root_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if fname.starts_with(STAGING_PREFIX) || fname.starts_with(DELETING_PREFIX) {
+                let _ = fs::remove_dir_all(&path);
+                continue;
+            }
+            if !path.join(META_FILE_NAME).exists() {
+                continue;
+            }
+            let managed = ManagedIndex::load_from_dir(path, writer_cfg.clone())?;
+            let name = managed.name.clone();
+            // Collect aliases directly from persisted metadata on disk before async context.
+            let meta = crate::engine::index::load_metadata(&managed.dir)?;
+            for alias in meta.aliases {
+                aliases.entry(alias).or_default().insert(name.clone());
+            }
+            indexes.insert(name, Arc::new(managed));
+        }
+
+        Ok(Self {
+            root_dir,
+            data_cfg,
+            writer_cfg,
+            indexes: RwLock::new(indexes),
+            aliases: RwLock::new(aliases),
+            scrolls: ScrollManager::new(),
+        })
+    }
+
+    pub async fn shutdown(&self) {
+        self.scrolls.clear_all();
+        let handles: Vec<Arc<ManagedIndex>> = {
+            let guard = self.indexes.read().await;
+            guard.values().cloned().collect()
+        };
+        for idx in handles {
+            if let Err(e) = idx.shutdown().await {
+                tracing::error!(index = %idx.name, error = %e, "error shutting down index");
+            }
+        }
+    }
+
+    pub fn close_scrolls_for_index(&self, name: &str) {
+        self.scrolls.close_for_index(name);
+    }
+
+    pub fn active_scroll_count(&self) -> usize {
+        self.scrolls.active_count()
+    }
+
+    pub async fn continue_scroll(
+        &self,
+        scroll_id: &str,
+        ttl: Option<Duration>,
+    ) -> Result<Value> {
+        self.scrolls.continue_scroll(scroll_id, ttl).await
+    }
+
+    pub fn clear_scroll(&self, ids: &[String], all: bool) -> (usize, bool) {
+        self.scrolls.clear(ids, all)
+    }
+
+    pub async fn create_index(&self, name: &str, req: CreateIndexRequest) -> Result<IndexInfo> {
+        validate_index_name(name)?;
+
+        let mut indexes = self.indexes.write().await;
+        let mut aliases_map = self.aliases.write().await;
+
+        if indexes.contains_key(name) || aliases_map.contains_key(name) {
+            return Err(AppError::IndexExists(name.to_string()));
+        }
+
+        let compiled = Arc::new(CompiledSchema::from_es_definition(
+            req.settings.as_ref(),
+            req.mappings.as_ref(),
+        )?);
+
+        let target_dir = self.root_dir.join(name);
+        if target_dir.exists() {
+            return Err(AppError::IndexExists(name.to_string()));
+        }
+
+        // Atomic staged creation: create Tantivy index + metadata in temp dir, then rename.
+        let staging_dir = self
+            .root_dir
+            .join(format!("{STAGING_PREFIX}{}-{}", name, Uuid::new_v4()));
+        fs::create_dir_all(&staging_dir)?;
+
+        let init_res: Result<IndexMetadata> = (|| {
+            let idx = Index::create_in_dir(&staging_dir, compiled.tantivy_schema.clone())?;
+            register_analyzers(&idx);
+            drop(idx);
+
+            let initial_aliases: Vec<String> = req
+                .aliases
+                .as_ref()
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+
+            for a in &initial_aliases {
+                validate_index_name(a)?;
+                if indexes.contains_key(a) {
+                    return Err(AppError::Invalid(format!(
+                        "alias '{a}' conflicts with existing index"
+                    )));
+                }
+            }
+
+            let meta = IndexMetadata {
+                format_version: 1,
+                name: name.to_string(),
+                uuid: Uuid::new_v4().to_string(),
+                created_at: Utc::now(),
+                aliases: initial_aliases,
+                settings: req.settings.unwrap_or_else(|| json!({})),
+                mappings: req.mappings.unwrap_or_else(|| json!({})),
+                schema_spec: compiled.spec.clone(),
+                closed: false,
+            };
+            save_metadata(&staging_dir, &meta)?;
+            fs::rename(&staging_dir, &target_dir)?;
+            Ok(meta)
+        })();
+
+        let meta = match init_res {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(e);
+            }
+        };
+
+        let managed = Arc::new(ManagedIndex::from_created(
+            target_dir,
+            meta.clone(),
+            compiled,
+            self.writer_cfg.clone(),
+        )?);
+        for alias in &meta.aliases {
+            aliases_map
+                .entry(alias.clone())
+                .or_default()
+                .insert(name.to_string());
+        }
+        indexes.insert(name.to_string(), Arc::clone(&managed));
+
+        drop(aliases_map);
+        drop(indexes);
+        tracing::info!(index = %name, uuid = %meta.uuid, "index created");
+        Ok(managed.info().await)
+    }
+
+    pub async fn delete_index(&self, name: &str) -> Result<()> {
+        let mut indexes = self.indexes.write().await;
+        let mut aliases_map = self.aliases.write().await;
+
+        let Some(managed) = indexes.remove(name) else {
+            return Err(AppError::IndexNotFound(name.to_string()));
+        };
+
+        for targets in aliases_map.values_mut() {
+            targets.remove(name);
+        }
+        aliases_map.retain(|_, v| !v.is_empty());
+
+        drop(aliases_map);
+        drop(indexes);
+
+        self.scrolls.close_for_index(name);
+        managed.shutdown().await?;
+        let tombstone = self
+            .root_dir
+            .join(format!("{DELETING_PREFIX}{}-{}", name, Uuid::new_v4()));
+        if managed.dir.exists() {
+            fs::rename(&managed.dir, &tombstone)?;
+            let _ = fs::remove_dir_all(&tombstone);
+        }
+        tracing::info!(index = %name, "index deleted");
+        Ok(())
+    }
+
+    pub async fn get_index(&self, name: &str) -> Result<Arc<ManagedIndex>> {
+        let resolved = self.resolve_index_names(&[name.to_string()]).await?;
+        let target = resolved
+            .into_iter()
+            .next()
+            .ok_or_else(|| AppError::IndexNotFound(name.to_string()))?;
+        let indexes = self.indexes.read().await;
+        indexes
+            .get(&target)
+            .cloned()
+            .ok_or_else(|| AppError::IndexNotFound(name.to_string()))
+    }
+
+    pub async fn index_exists(&self, names: &[String]) -> bool {
+        self.resolve_index_names(names).await.is_ok()
+    }
+
+    pub async fn resolve_index_names(&self, names: &[String]) -> Result<Vec<String>> {
+        let indexes = self.indexes.read().await;
+        let aliases = self.aliases.read().await;
+
+        if names.is_empty() || (names.len() == 1 && (names[0] == "_all" || names[0] == "*")) {
+            return Ok(indexes.keys().cloned().collect());
+        }
+
+        let mut resolved = Vec::new();
+        let mut seen = BTreeSet::new();
+        for name in names {
+            if indexes.contains_key(name) {
+                if seen.insert(name.clone()) {
+                    resolved.push(name.clone());
+                }
+            } else if let Some(targets) = aliases.get(name) {
+                for t in targets {
+                    if indexes.contains_key(t) && seen.insert(t.clone()) {
+                        resolved.push(t.clone());
+                    }
+                }
+            } else {
+                return Err(AppError::IndexNotFound(name.clone()));
+            }
+        }
+        Ok(resolved)
+    }
+
+    pub async fn list_index_infos(&self) -> Vec<IndexInfo> {
+        let handles: Vec<Arc<ManagedIndex>> = {
+            let guard = self.indexes.read().await;
+            guard.values().cloned().collect()
+        };
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            out.push(h.info().await);
+        }
+        out
+    }
+
+    pub async fn snapshot_indexes(&self) -> Vec<IndexInfo> {
+        self.list_index_infos().await
+    }
+
+    pub async fn snapshot_copy(&self, name: &str, dest_dir: &Path) -> Result<IndexInfo> {
+        let managed = {
+            let guard = self.indexes.read().await;
+            guard
+                .get(name)
+                .cloned()
+                .ok_or_else(|| AppError::IndexNotFound(name.to_string()))?
+        };
+        managed.snapshot_copy(dest_dir).await
+    }
+
+    pub async fn restore_index(&self, name: &str, source_dir: &Path) -> Result<()> {
+        validate_index_name(name)?;
+        if !source_dir.join(META_FILE_NAME).exists() {
+            return Err(AppError::Invalid(format!(
+                "restored index '{name}' is missing {META_FILE_NAME}"
+            )));
+        }
+
+        // Stage onto the same filesystem as root_dir so final swap is an atomic rename.
+        let staged_dir = self
+            .root_dir
+            .join(format!("{STAGING_PREFIX}restore-{name}-{}", Uuid::new_v4()));
+        let src_owned = source_dir.to_path_buf();
+        let staged_clone = staged_dir.clone();
+        tokio::task::spawn_blocking(move || crate::engine::index::copy_index_dir(&src_owned, &staged_clone))
+            .await
+            .map_err(|e| AppError::Internal(format!("restore copy panicked: {e}")))??;
+
+        let mut meta = match crate::engine::index::load_metadata(&staged_dir) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staged_dir);
+                return Err(e);
+            }
+        };
+        meta.name = name.to_string();
+        if let Err(e) = save_metadata(&staged_dir, &meta) {
+            let _ = fs::remove_dir_all(&staged_dir);
+            return Err(e);
+        }
+
+        let mut indexes = self.indexes.write().await;
+        let mut aliases_map = self.aliases.write().await;
+        self.scrolls.close_for_index(name);
+
+        let target_dir = self.root_dir.join(name);
+        let rollback_dir = self
+            .root_dir
+            .join(format!("{DELETING_PREFIX}rollback-{name}-{}", Uuid::new_v4()));
+
+        let prev_managed = indexes.remove(name);
+        if let Some(prev) = &prev_managed {
+            let _ = prev.shutdown().await;
+        }
+        let had_existing_dir = target_dir.exists();
+        if had_existing_dir {
+            if let Err(e) = fs::rename(&target_dir, &rollback_dir) {
+                let _ = fs::remove_dir_all(&staged_dir);
+                if let Some(prev) = prev_managed {
+                    let _ = prev.open().await;
+                    indexes.insert(name.to_string(), prev);
+                }
+                return Err(AppError::from(e));
+            }
+        }
+
+        if let Err(e) = fs::rename(&staged_dir, &target_dir) {
+            let _ = fs::remove_dir_all(&staged_dir);
+            if had_existing_dir && rollback_dir.exists() {
+                let _ = fs::rename(&rollback_dir, &target_dir);
+            }
+            if let Some(prev) = prev_managed {
+                let _ = prev.open().await;
+                indexes.insert(name.to_string(), prev);
+            }
+            return Err(AppError::from(e));
+        }
+
+        match ManagedIndex::load_from_dir(target_dir.clone(), self.writer_cfg.clone()) {
+            Ok(loaded) => {
+                // Rebuild alias entries for this index.
+                for targets in aliases_map.values_mut() {
+                    targets.remove(name);
+                }
+                for a in &meta.aliases {
+                    if !indexes.contains_key(a) {
+                        aliases_map
+                            .entry(a.clone())
+                            .or_default()
+                            .insert(name.to_string());
+                    }
+                }
+                aliases_map.retain(|_, v| !v.is_empty());
+                indexes.insert(name.to_string(), Arc::new(loaded));
+                if rollback_dir.exists() {
+                    let _ = fs::remove_dir_all(&rollback_dir);
+                }
+                tracing::info!(index = %name, "index restored from snapshot");
+                Ok(())
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(&target_dir);
+                if had_existing_dir && rollback_dir.exists() {
+                    let _ = fs::rename(&rollback_dir, &target_dir);
+                    if let Ok(restored_old) =
+                        ManagedIndex::load_from_dir(target_dir, self.writer_cfg.clone())
+                    {
+                        indexes.insert(name.to_string(), Arc::new(restored_old));
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    pub async fn update_aliases(&self, ops: Vec<AliasOp>) -> Result<()> {
+        let indexes = self.indexes.read().await;
+        let mut aliases_map = self.aliases.write().await;
+
+        // Validate all ops first.
+        for op in &ops {
+            match op {
+                AliasOp::Add { index, alias } => {
+                    validate_index_name(alias)?;
+                    if !indexes.contains_key(index) {
+                        return Err(AppError::IndexNotFound(index.clone()));
+                    }
+                    if indexes.contains_key(alias) {
+                        return Err(AppError::Invalid(format!(
+                            "alias '{alias}' conflicts with existing index"
+                        )));
+                    }
+                }
+                AliasOp::Remove { index, .. } => {
+                    if !indexes.contains_key(index) {
+                        return Err(AppError::IndexNotFound(index.clone()));
+                    }
+                }
+            }
+        }
+
+        let mut touched_indexes = BTreeSet::new();
+        for op in ops {
+            match op {
+                AliasOp::Add { index, alias } => {
+                    aliases_map.entry(alias).or_default().insert(index.clone());
+                    touched_indexes.insert(index);
+                }
+                AliasOp::Remove { index, alias } => {
+                    if let Some(set) = aliases_map.get_mut(&alias) {
+                        set.remove(&index);
+                        if set.is_empty() {
+                            aliases_map.remove(&alias);
+                        }
+                    }
+                    touched_indexes.insert(index);
+                }
+            }
+        }
+
+        for idx_name in touched_indexes {
+            if let Some(handle) = indexes.get(&idx_name) {
+                let idx_aliases: Vec<String> = aliases_map
+                    .iter()
+                    .filter_map(|(a, set)| {
+                        if set.contains(&idx_name) {
+                            Some(a.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                handle.set_aliases(idx_aliases).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn get_aliases(
+        &self,
+        index_filter: Option<&[String]>,
+        alias_filter: Option<&[String]>,
+    ) -> Result<Map<String, Value>> {
+        let indexes = self.indexes.read().await;
+        let target_indexes: Vec<String> = match index_filter {
+            Some(f) if !f.is_empty() => self.resolve_index_names(f).await?,
+            _ => indexes.keys().cloned().collect(),
+        };
+
+        let mut out = Map::new();
+        for name in target_indexes {
+            if let Some(h) = indexes.get(&name) {
+                let mut alias_obj = Map::new();
+                for a in h.aliases().await {
+                    let include = match alias_filter {
+                        Some(af) if !af.is_empty() => af.iter().any(|x| x == "*" || x == &a),
+                        _ => true,
+                    };
+                    if include {
+                        alias_obj.insert(a, json!({}));
+                    }
+                }
+                if alias_filter.is_none() || !alias_obj.is_empty() {
+                    out.insert(name, json!({ "aliases": alias_obj }));
+                }
+            }
+        }
+
+        if alias_filter.is_some() && out.is_empty() {
+            return Err(AppError::NotFound("alias not found".into()));
+        }
+        Ok(out)
+    }
+
+    pub async fn bulk_multi(
+        &self,
+        grouped: Vec<(String, Vec<BulkAction>)>,
+        refresh: RefreshPolicy,
+    ) -> Result<Vec<BulkItemResult>> {
+        let mut all_results = Vec::new();
+        for (idx_name, actions) in grouped {
+            let managed = self.get_index(&idx_name).await?;
+            let res = managed.bulk(actions, refresh).await?;
+            all_results.extend(res);
+        }
+        Ok(all_results)
+    }
+
+    pub async fn search_es(&self, index_names: &[String], body: &Value) -> Result<Value> {
+        let req_timeout = match body
+            .as_object()
+            .and_then(|o| o.get("timeout"))
+            .filter(|v| !v.is_null())
+        {
+            Some(Value::String(s)) => Some(parse_es_duration(s)?),
+            Some(Value::Number(n)) => {
+                let ms = n
+                    .as_u64()
+                    .ok_or_else(|| AppError::Invalid("timeout must be a positive duration".into()))?;
+                Some(Duration::from_millis(ms))
+            }
+            Some(_) => return Err(AppError::Invalid("invalid timeout value".into())),
+            None => None,
+        };
+
+        if let Some(dur) = req_timeout {
+            if dur.is_zero() {
+                return Err(AppError::Invalid("timeout must be positive".into()));
+            }
+            match tokio::time::timeout(dur, self.search_es_inner(index_names, body)).await {
+                Ok(res) => res,
+                Err(_) => Err(AppError::Timeout),
+            }
+        } else {
+            self.search_es_inner(index_names, body).await
+        }
+    }
+
+    async fn search_es_inner(&self, index_names: &[String], body: &Value) -> Result<Value> {
+        let started = Instant::now();
+        let resolved_names = self.resolve_index_names(index_names).await?;
+
+        let obj = body
+            .as_object()
+            .ok_or_else(|| AppError::Invalid("search body must be a JSON object".into()))?;
+
+        let from = obj.get("from").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let size = obj.get("size").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+        if from.saturating_add(size) > 10_000 {
+            return Err(AppError::Invalid("from + size must not exceed 10000".into()));
+        }
+
+        let track_total_hits = match obj.get("track_total_hits") {
+            None => true,
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_u64().unwrap_or(0) > 0,
+            Some(_) => return Err(AppError::Invalid("invalid track_total_hits".into())),
+        };
+        let total_threshold = match obj.get("track_total_hits") {
+            Some(Value::Number(n)) => n.as_u64(),
+            _ => None,
+        };
+
+        let track_scores = match obj.get("track_scores") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(AppError::Invalid("track_scores must be a boolean".into())),
+        };
+
+        let min_score = match obj.get("min_score") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let ms = v
+                    .as_f64()
+                    .ok_or_else(|| AppError::Invalid("min_score must be a finite nonnegative number".into()))?;
+                if !ms.is_finite() || ms < 0.0 {
+                    return Err(AppError::Invalid(
+                        "min_score must be a finite nonnegative number".into(),
+                    ));
+                }
+                Some(ms)
+            }
+        };
+
+        let scroll_ttl: Option<Duration> = match obj.get("_scroll_ttl") {
+            Some(Value::String(s)) => Some(parse_es_duration(s)?),
+            _ => None,
+        };
+
+        let query_val = obj.get("query");
+        let sort_raw = obj.get("sort");
+        let search_after_raw: Option<Vec<Value>> = match obj.get("search_after") {
+            Some(Value::Array(arr)) => Some(arr.clone()),
+            Some(_) => return Err(AppError::Invalid("search_after must be an array".into())),
+            None => None,
+        };
+        let source_filter = SourceFilter::from_es(obj.get("_source"))?;
+        let hl_req = match obj.get("highlight") {
+            Some(v) => Some(HighlightRequest::from_es_value(v)?),
+            None => None,
+        };
+        let collapse_raw = obj.get("collapse").filter(|v| !v.is_null());
+        let aggs_raw = obj
+            .get("aggs")
+            .or_else(|| obj.get("aggregations"))
+            .and_then(|v| v.as_object());
+
+        let handles: Vec<Arc<ManagedIndex>> = {
+            let guard = self.indexes.read().await;
+            let mut v = Vec::with_capacity(resolved_names.len());
+            for name in &resolved_names {
+                if let Some(h) = guard.get(name) {
+                    v.push(Arc::clone(h));
+                }
+            }
+            v
+        };
+
+        // Scroll search mode
+        if let Some(ttl) = scroll_ttl {
+            ScrollManager::validate_ttl(ttl)?;
+            if from > 0 {
+                return Err(AppError::Invalid(
+                    "scroll cannot be combined with from > 0".into(),
+                ));
+            }
+            if search_after_raw.is_some() {
+                return Err(AppError::Invalid(
+                    "scroll cannot be combined with search_after".into(),
+                ));
+            }
+            if collapse_raw.is_some() {
+                return Err(AppError::Invalid(
+                    "scroll cannot be combined with collapse".into(),
+                ));
+            }
+            if aggs_raw.map_or(false, |a| !a.is_empty()) {
+                return Err(AppError::Invalid(
+                    "scroll cannot be combined with aggregations".into(),
+                ));
+            }
+            if handles.is_empty() {
+                return Ok(format_search_response(
+                    started.elapsed().as_millis() as u64,
+                    Vec::new(),
+                    0,
+                    true,
+                    None,
+                    None,
+                    None,
+                    0,
+                ));
+            }
+
+            let has_explicit_sort = sort_raw.is_some();
+            let force_scoring =
+                min_score.is_some() || query_needs_scoring_for_filter(query_val);
+            let mut pinned_shards = Vec::with_capacity(handles.len());
+            for h in &handles {
+                let (searcher, index, fast_field_cache) = h.searcher_index_and_cache().await?;
+                let compiled = match query_val {
+                    Some(q) => compile_es_query_with_cache(
+                        q,
+                        &h.schema,
+                        &index,
+                        Some(Arc::clone(&fast_field_cache)),
+                    )?,
+                    None => CompiledQuery {
+                        query: Box::new(AllQuery),
+                        highlight: Default::default(),
+                        runtime_error: Default::default(),
+                    },
+                };
+                let effective_query: Box<dyn tantivy::query::Query> = match min_score {
+                    Some(ms) => Box::new(MinScoreQuery::new(compiled.query, ms)),
+                    None => compiled.query,
+                };
+                let sort_specs = match sort_raw {
+                    Some(s) => SortSpec::parse_es_sort(s, &h.schema)?,
+                    None => vec![SortSpec::Score { desc: true }],
+                };
+                pinned_shards.push(PinnedScrollShard {
+                    index_name: h.name.clone(),
+                    searcher,
+                    schema: Arc::clone(&h.schema),
+                    fast_field_cache,
+                    query: effective_query,
+                    runtime_error: compiled.runtime_error,
+                    sort_specs,
+                    hl_spec: compiled.highlight,
+                });
+            }
+
+            return self
+                .scrolls
+                .start(
+                    pinned_shards,
+                    size,
+                    track_scores,
+                    force_scoring,
+                    has_explicit_sort,
+                    source_filter,
+                    hl_req,
+                    ttl,
+                )
+                .await;
+        }
+
+        if handles.is_empty() {
+            return Ok(format_search_response(
+                started.elapsed().as_millis() as u64,
+                Vec::new(),
+                0,
+                track_total_hits,
+                total_threshold,
+                None,
+                None,
+                0,
+            ));
+        }
+
+        if handles.len() == 1 {
+            let (hits, total, max_score, aggs, _) = handles[0]
+                .search_raw(
+                    query_val,
+                    from,
+                    size,
+                    track_total_hits,
+                    track_scores,
+                    min_score,
+                    sort_raw,
+                    search_after_raw.as_deref(),
+                    &source_filter,
+                    hl_req.as_ref(),
+                    collapse_raw,
+                    aggs_raw,
+                )
+                .await?;
+            return Ok(format_search_response(
+                started.elapsed().as_millis() as u64,
+                hits,
+                total,
+                track_total_hits,
+                total_threshold,
+                max_score,
+                aggs,
+                1,
+            ));
+        }
+
+        // Multi-index fan-out and merge.
+        let mut all_hits: Vec<SearchHit> = Vec::new();
+        let mut total_all = 0u64;
+        let mut max_score_all: Option<f64> = None;
+        let mut last_sort_specs: Vec<SortSpec> = vec![SortSpec::Score { desc: true }];
+        let mut per_index_aggs: Vec<Map<String, Value>> = Vec::new();
+
+        for h in &handles {
+            let (hits, total, max_score, aggs, specs) = h
+                .search_raw(
+                    query_val,
+                    0,
+                    from + size,
+                    track_total_hits,
+                    track_scores,
+                    min_score,
+                    sort_raw,
+                    search_after_raw.as_deref(),
+                    &source_filter,
+                    hl_req.as_ref(),
+                    collapse_raw,
+                    aggs_raw,
+                )
+                .await?;
+            total_all += total;
+            if let Some(ms) = max_score {
+                max_score_all = Some(max_score_all.map_or(ms, |cur| cur.max(ms)));
+            }
+            all_hits.extend(hits);
+            last_sort_specs = specs;
+            if let Some(a) = aggs {
+                per_index_aggs.push(a);
+            }
+        }
+
+        all_hits.sort_by(|a, b| match (&a.sort, &b.sort) {
+            (Some(sa), Some(sb)) => cmp_sort_keys(sa, sb, &last_sort_specs),
+            _ => {
+                let sa = a.score.unwrap_or(0.0);
+                let sb = b.score.unwrap_or(0.0);
+                sb.total_cmp(&sa).then_with(|| a.id.cmp(&b.id))
+            }
+        });
+
+        // Deduplicate collapsed groups across multiple indexes by collapse field value.
+        if let Some(col_field) = collapse_raw
+            .and_then(|c| c.get("field"))
+            .and_then(|v| v.as_str())
+        {
+            let mut seen_groups: HashSet<String> = HashSet::new();
+            all_hits.retain(|hit| {
+                let key = hit
+                    .fields
+                    .as_ref()
+                    .and_then(|f| f.get(col_field))
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "__missing__".into());
+                seen_groups.insert(key)
+            });
+        }
+
+        let page: Vec<SearchHit> = all_hits.into_iter().skip(from).take(size).collect();
+        let merged_aggs = match aggs_raw {
+            Some(raw) if !per_index_aggs.is_empty() => {
+                Some(merge_multi_index_aggs(per_index_aggs, raw))
+            }
+            _ => None,
+        };
+
+        Ok(format_search_response(
+            started.elapsed().as_millis() as u64,
+            page,
+            total_all,
+            track_total_hits,
+            total_threshold,
+            max_score_all,
+            merged_aggs,
+            handles.len(),
+        ))
+    }
+
+    pub async fn health(&self) -> (bool, Value) {
+        let mut ready = true;
+        let mut issues = Vec::new();
+
+        if !self.data_cfg.required_file.is_empty()
+            && !Path::new(&self.data_cfg.required_file).exists()
+        {
+            ready = false;
+            issues.push(format!(
+                "required_file missing: {}",
+                self.data_cfg.required_file
+            ));
+        }
+
+        let infos = self.list_index_infos().await;
+        for expected in &self.data_cfg.expected_indexes {
+            let ok = infos
+                .iter()
+                .any(|i| &i.name == expected && i.state == "open");
+            if !ok {
+                ready = false;
+                issues.push(format!("expected index '{expected}' missing or closed"));
+            }
+        }
+
+        let status = if ready { "green" } else { "red" };
+        let body = json!({
+            "status": status,
+            "ready": ready,
+            "index_count": infos.len(),
+            "issues": issues,
+        });
+        (ready, body)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_search_response(
+    took_ms: u64,
+    hits: Vec<SearchHit>,
+    total: u64,
+    track_total_hits: bool,
+    total_threshold: Option<u64>,
+    max_score: Option<f64>,
+    aggs: Option<Map<String, Value>>,
+    shards: usize,
+) -> Value {
+    let hits_json: Vec<Value> = hits.into_iter().map(|h| h.to_es_json()).collect();
+    let mut hits_obj = Map::new();
+    if track_total_hits {
+        let (val, rel) = match total_threshold {
+            Some(th) if total > th => (th, "gte"),
+            _ => (total, "eq"),
+        };
+        hits_obj.insert("total".into(), json!({ "value": val, "relation": rel }));
+    }
+    hits_obj.insert(
+        "max_score".into(),
+        max_score.map(|s| json!(s)).unwrap_or(Value::Null),
+    );
+    hits_obj.insert("hits".into(), Value::Array(hits_json));
+
+    let mut resp = Map::new();
+    resp.insert("took".into(), json!(took_ms));
+    resp.insert("timed_out".into(), json!(false));
+    resp.insert(
+        "_shards".into(),
+        json!({
+            "total": shards,
+            "successful": shards,
+            "skipped": 0,
+            "failed": 0
+        }),
+    );
+    resp.insert("hits".into(), Value::Object(hits_obj));
+    if let Some(a) = aggs {
+        resp.insert("aggregations".into(), Value::Object(a));
+    }
+    Value::Object(resp)
+}
+
+pub fn validate_index_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 255 {
+        return Err(AppError::Invalid("index name length must be 1..255".into()));
+    }
+    if name == "v1" || name.starts_with('_') || name.starts_with('.') || name.starts_with('-') {
+        return Err(AppError::Invalid(format!("invalid index name '{name}'")));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
+    {
+        return Err(AppError::Invalid(format!(
+            "index name '{name}' must contain only lowercase ASCII letters, digits, '-', or '_'"
+        )));
+    }
+    Ok(())
+}

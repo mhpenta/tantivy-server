@@ -1,0 +1,40 @@
+[package]
+name = "tantivy-server"
+version = "0.1.0"
+edition = "2021"
+description = "Single-binary, single-node Elasticsearch-compatible search server built on Tantivy"
+license = "Apache-2.0"
+repository = "https://github.com/mhpenta/tantivy-server"
+
+[[bin]]
+name = "tantivy-server"
+path = "src/main.rs"
+
+[dependencies]
+tantivy = "0.27"
+axum = { version = "0.8", features = ["macros"] }
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util", "timeout"] }
+tower-http = { version = "0.6", features = ["cors", "compression-gzip", "decompression-gzip", "limit", "timeout", "trace"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+http = "1"
+percent-encoding = "2"
+unicode-segmentation = "1"
+
+[dev-dependencies]
+tempfile = "3"
+http-body-util = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

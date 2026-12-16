@@ -1,0 +1,243 @@
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use crate::engine::index::IndexInfo;
+
+const HTTP_BUCKETS: [f64; 11] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+const BACKUP_BUCKETS: [f64; 11] = [
+    1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0,
+];
+
+#[derive(Debug, Default)]
+struct HistogramData {
+    buckets: Vec<u64>,
+    sum: f64,
+    count: u64,
+}
+
+impl HistogramData {
+    fn new(num_buckets: usize) -> Self {
+        Self {
+            buckets: vec![0; num_buckets],
+            sum: 0.0,
+            count: 0,
+        }
+    }
+
+    fn observe(&mut self, value: f64, bounds: &[f64]) {
+        self.sum += value;
+        self.count += 1;
+        for (i, &b) in bounds.iter().enumerate() {
+            if value <= b {
+                self.buckets[i] += 1;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct MetricsInner {
+    http_requests: BTreeMap<(String, String, u16), u64>,
+    http_latency: BTreeMap<(String, String), HistogramData>,
+    index_ops: BTreeMap<(String, String), u64>,
+    searches: BTreeMap<String, u64>,
+    backup_runs: BTreeMap<String, u64>,
+    backup_latency: BTreeMap<String, HistogramData>,
+}
+
+/// Prometheus metrics collector for HTTP, index, search, and backup telemetry.
+#[derive(Debug, Default)]
+pub struct Metrics {
+    inner: Mutex<MetricsInner>,
+}
+
+impl Metrics {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn observe_request(&self, method: &str, route: &str, status: u16, duration: Duration) {
+        let method = normalize_method(method).to_string();
+        let route_str = route.to_string();
+        let secs = duration.as_secs_f64();
+        let mut g = self.inner.lock().unwrap();
+        *g.http_requests
+            .entry((method.clone(), route_str.clone(), status))
+            .or_insert(0) += 1;
+        g.http_latency
+            .entry((method, route_str))
+            .or_insert_with(|| HistogramData::new(HTTP_BUCKETS.len()))
+            .observe(secs, &HTTP_BUCKETS);
+    }
+
+    pub fn record_index_operation(&self, index: &str, operation: &str) {
+        let mut g = self.inner.lock().unwrap();
+        *g.index_ops
+            .entry((index.to_string(), operation.to_string()))
+            .or_insert(0) += 1;
+    }
+
+    pub fn record_search(&self, indexes: &[String]) {
+        let mut g = self.inner.lock().unwrap();
+        if indexes.is_empty() {
+            *g.searches.entry("_all".to_string()).or_insert(0) += 1;
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for idx in indexes {
+            if seen.insert(idx.as_str()) {
+                *g.searches.entry(idx.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    pub fn record_backup(&self, status: &str, duration: Duration) {
+        let secs = duration.as_secs_f64();
+        let mut g = self.inner.lock().unwrap();
+        *g.backup_runs.entry(status.to_string()).or_insert(0) += 1;
+        g.backup_latency
+            .entry(status.to_string())
+            .or_insert_with(|| HistogramData::new(BACKUP_BUCKETS.len()))
+            .observe(secs, &BACKUP_BUCKETS);
+    }
+
+    /// Render Prometheus text exposition format (version 0.0.4).
+    pub fn render_prometheus(&self, index_infos: &[IndexInfo], active_scrolls: usize) -> String {
+        let g = self.inner.lock().unwrap();
+        let mut out = String::with_capacity(2048);
+
+        out.push_str("# HELP tantivy_server_http_requests_total Total number of HTTP requests.\n");
+        out.push_str("# TYPE tantivy_server_http_requests_total counter\n");
+        for ((m, r, s), cnt) in &g.http_requests {
+            out.push_str(&format!(
+                "tantivy_server_http_requests_total{{method=\"{}\",route=\"{}\",status=\"{}\"}} {}\n",
+                esc(m),
+                esc(r),
+                s,
+                cnt
+            ));
+        }
+
+        out.push_str("# HELP tantivy_server_http_request_duration_seconds HTTP request duration by route.\n");
+        out.push_str("# TYPE tantivy_server_http_request_duration_seconds histogram\n");
+        for ((m, r), h) in &g.http_latency {
+            let em = esc(m);
+            let er = esc(r);
+            for (i, &b) in HTTP_BUCKETS.iter().enumerate() {
+                out.push_str(&format!(
+                    "tantivy_server_http_request_duration_seconds_bucket{{method=\"{em}\",route=\"{er}\",le=\"{b}\"}} {}\n",
+                    h.buckets[i]
+                ));
+            }
+            out.push_str(&format!(
+                "tantivy_server_http_request_duration_seconds_bucket{{method=\"{em}\",route=\"{er}\",le=\"+Inf\"}} {}\n",
+                h.count
+            ));
+            out.push_str(&format!(
+                "tantivy_server_http_request_duration_seconds_sum{{method=\"{em}\",route=\"{er}\"}} {}\n",
+                h.sum
+            ));
+            out.push_str(&format!(
+                "tantivy_server_http_request_duration_seconds_count{{method=\"{em}\",route=\"{er}\"}} {}\n",
+                h.count
+            ));
+        }
+
+        out.push_str("# HELP tantivy_server_index_operations_total Index operation counts by index and operation.\n");
+        out.push_str("# TYPE tantivy_server_index_operations_total counter\n");
+        for ((idx, op), cnt) in &g.index_ops {
+            out.push_str(&format!(
+                "tantivy_server_index_operations_total{{index=\"{}\",operation=\"{}\"}} {}\n",
+                esc(idx),
+                esc(op),
+                cnt
+            ));
+        }
+
+        out.push_str("# HELP tantivy_server_search_total Successful search requests per searched index (_all for all open indexes).\n");
+        out.push_str("# TYPE tantivy_server_search_total counter\n");
+        for (idx, cnt) in &g.searches {
+            out.push_str(&format!(
+                "tantivy_server_search_total{{index=\"{}\"}} {}\n",
+                esc(idx),
+                cnt
+            ));
+        }
+
+        out.push_str("# HELP tantivy_server_index_document_count Document count per index.\n");
+        out.push_str("# TYPE tantivy_server_index_document_count gauge\n");
+        for info in index_infos {
+            out.push_str(&format!(
+                "tantivy_server_index_document_count{{index=\"{}\"}} {}\n",
+                esc(&info.name),
+                info.doc_count
+            ));
+        }
+
+        out.push_str("# HELP tantivy_server_index_disk_size_bytes Disk size per index.\n");
+        out.push_str("# TYPE tantivy_server_index_disk_size_bytes gauge\n");
+        for info in index_infos {
+            out.push_str(&format!(
+                "tantivy_server_index_disk_size_bytes{{index=\"{}\"}} {}\n",
+                esc(&info.name),
+                info.disk_size_bytes
+            ));
+        }
+
+        out.push_str("# HELP tantivy_server_active_scrolls Currently active scroll contexts.\n");
+        out.push_str("# TYPE tantivy_server_active_scrolls gauge\n");
+        out.push_str(&format!("tantivy_server_active_scrolls {active_scrolls}\n"));
+
+        out.push_str("# HELP tantivy_server_backup_runs_total Backup runs by status.\n");
+        out.push_str("# TYPE tantivy_server_backup_runs_total counter\n");
+        for (st, cnt) in &g.backup_runs {
+            out.push_str(&format!(
+                "tantivy_server_backup_runs_total{{status=\"{}\"}} {}\n",
+                esc(st),
+                cnt
+            ));
+        }
+
+        out.push_str("# HELP tantivy_server_backup_duration_seconds Backup duration by status.\n");
+        out.push_str("# TYPE tantivy_server_backup_duration_seconds histogram\n");
+        for (st, h) in &g.backup_latency {
+            let es = esc(st);
+            for (i, &b) in BACKUP_BUCKETS.iter().enumerate() {
+                out.push_str(&format!(
+                    "tantivy_server_backup_duration_seconds_bucket{{status=\"{es}\",le=\"{b}\"}} {}\n",
+                    h.buckets[i]
+                ));
+            }
+            out.push_str(&format!(
+                "tantivy_server_backup_duration_seconds_bucket{{status=\"{es}\",le=\"+Inf\"}} {}\n",
+                h.count
+            ));
+            out.push_str(&format!(
+                "tantivy_server_backup_duration_seconds_sum{{status=\"{es}\"}} {}\n",
+                h.sum
+            ));
+            out.push_str(&format!(
+                "tantivy_server_backup_duration_seconds_count{{status=\"{es}\"}} {}\n",
+                h.count
+            ));
+        }
+
+        out
+    }
+}
+
+fn normalize_method(m: &str) -> &str {
+    match m {
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "CONNECT" | "TRACE" => m,
+        _ => "OTHER",
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
