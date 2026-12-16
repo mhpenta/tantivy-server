@@ -22,6 +22,7 @@
 | Module | Responsibility |
 |---|---|
 | `src/config.rs` | YAML config + `TANTIVY_SERVER_<SECTION>_<KEY>` environment overrides |
+| `src/logging.rs` | Flat structured JSON / text `tracing` initialization, panic hook, and HTTP log helpers |
 | `src/error.rs` | Typed `AppError` mapped to ES HTTP statuses and error types |
 | `src/engine/schema.rs` | ES mapping JSON -> Tantivy `Schema`, analyzers (`verbatim`, `standard`, `en`, `keyword_lowercase`), document flattening |
 | `src/engine/writer.rs` | Async group-commit `IndexWriter` actor per index |

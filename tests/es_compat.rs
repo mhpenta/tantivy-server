@@ -1516,3 +1516,65 @@ async fn doc_scoped_fast_field_sort_and_explicit_score_sort_parity() {
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn structured_json_http_request_logging_is_flat_and_correlated() {
+    use std::io;
+    use std::sync::{Arc, Mutex};
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::fmt::writer::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for Capture {
+        type Writer = Capture;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+
+    let capture = Capture::default();
+    let subscriber = tantivy_server::logging::build_subscriber("info", "json", capture.clone());
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/_cluster/health")
+        .header("x-request-id", "trace-req-42")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).with_subscriber(subscriber).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get("x-request-id").unwrap(), "trace-req-42");
+
+    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let http_line = output
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["message"] == "http request")
+        .unwrap_or_else(|| panic!("expected http request log line, got:\n{output}"));
+
+    assert_eq!(http_line["level"], "INFO");
+    assert_eq!(http_line["request_id"], "trace-req-42");
+    assert_eq!(http_line["method"], "GET");
+    assert_eq!(http_line["route"], "/_cluster/health");
+    assert_eq!(http_line["path"], "/_cluster/health");
+    assert_eq!(http_line["status"], 200);
+    assert!(http_line.get("duration_ms").and_then(Value::as_u64).is_some());
+    assert!(http_line.get("fields").is_none());
+
+    engine.shutdown().await;
+}

@@ -181,8 +181,12 @@ impl AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, error_type, index, is_internal) = self.status_and_type();
+        let internal_detail = if is_internal {
+            Some(self.to_string())
+        } else {
+            None
+        };
         let reason = if is_internal {
-            tracing::error!(error = %self, "internal server error");
             #[cfg(debug_assertions)]
             {
                 self.to_string()
@@ -202,6 +206,11 @@ impl IntoResponse for AppError {
             },
             status: status.as_u16(),
         };
-        (status, Json(body)).into_response()
+        let mut resp = (status, Json(body)).into_response();
+        if let Some(detail) = internal_detail {
+            resp.extensions_mut()
+                .insert(crate::logging::LoggedError(detail));
+        }
+        resp
     }
 }

@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use clap::Parser;
 use tokio::net::TcpListener;
-use tracing_subscriber::EnvFilter;
 
 use tantivy_server::api::{build_router, AppState};
 use tantivy_server::backup::cron::BackupScheduler;
@@ -36,7 +35,8 @@ async fn main() {
         }
     };
 
-    init_logging(&cfg.logging.level, &cfg.logging.format);
+    tantivy_server::logging::init(&cfg.logging.level, &cfg.logging.format);
+    tantivy_server::logging::install_panic_hook();
 
     let metrics = Arc::new(Metrics::new());
 
@@ -117,18 +117,6 @@ async fn main() {
     tracing::info!("shutting down search engine...");
     engine.shutdown().await;
     tracing::info!("shutdown complete");
-}
-
-fn init_logging(level: &str, format: &str) {
-    let filter = EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info"));
-    if format == "text" {
-        tracing_subscriber::fmt().with_env_filter(filter).init();
-    } else {
-        tracing_subscriber::fmt()
-            .json()
-            .with_env_filter(filter)
-            .init();
-    }
 }
 
 async fn shutdown_signal() {

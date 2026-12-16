@@ -8,12 +8,14 @@ pub mod v1;
 use std::sync::Arc;
 use std::time::Instant;
 
+use axum::body::HttpBody;
 use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
 use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
+use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::decompression::RequestDecompressionLayer;
@@ -25,6 +27,7 @@ use crate::backup::BackupManager;
 use crate::config::Config;
 use crate::engine::Engine;
 use crate::error::AppError;
+use crate::logging::{extract_index_name, is_quiet_path, LoggedError, RequestId};
 use crate::metrics::Metrics;
 
 #[derive(Clone)]
@@ -175,11 +178,12 @@ pub fn build_router(state: AppState) -> Router {
             post(snapshot::restore_snapshot),
         )
         .merge(timed_routes)
-        // Middleware stack (outermost runs first)
+        // Middleware stack (bottom layers run outermost / first on incoming requests)
+        .layer(CatchPanicLayer::custom(handle_panic))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            metrics_middleware,
+            request_observability_middleware,
         ))
         .layer(middleware::from_fn(es_headers_and_request_id))
         .layer(CompressionLayer::new())
@@ -213,26 +217,122 @@ fn build_cors(origins: &[String]) -> CorsLayer {
     }
 }
 
-async fn metrics_middleware(
+fn handle_panic(err: Box<dyn std::any::Any + Send + 'static>) -> Response {
+    let detail = if let Some(s) = err.downcast_ref::<&str>() {
+        format!("panic: {s}")
+    } else if let Some(s) = err.downcast_ref::<String>() {
+        format!("panic: {s}")
+    } else {
+        "panic: unknown payload".to_string()
+    };
+    AppError::Internal(detail).into_response()
+}
+
+async fn request_observability_middleware(
     State(state): State<AppState>,
     req: Request,
     next: Next,
 ) -> Response {
     let started = Instant::now();
     let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
     let route = req
         .extensions()
         .get::<MatchedPath>()
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| "unmatched".to_string());
+    let request_id = req
+        .extensions()
+        .get::<RequestId>()
+        .map(|r| r.0.clone())
+        .unwrap_or_default();
+    let request_bytes = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+
     let resp = next.run(req).await;
+    let duration = started.elapsed();
+    let status = resp.status().as_u16();
+    let response_bytes = resp
+        .body()
+        .size_hint()
+        .exact()
+        .or_else(|| {
+            resp.headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    let duration_ms = duration.as_millis() as u64;
+    let index = extract_index_name(&path);
+
     state
         .metrics
-        .observe_request(&method, &route, resp.status().as_u16(), started.elapsed());
+        .observe_request(&method, &route, status, duration);
+
+    let err_detail: Option<&str> = resp
+        .extensions()
+        .get::<LoggedError>()
+        .map(|e| e.0.as_str())
+        .or_else(|| {
+            if status == StatusCode::GATEWAY_TIMEOUT.as_u16() {
+                Some("request timed out")
+            } else {
+                None
+            }
+        });
+
+    if status >= 500 {
+        let error = err_detail.unwrap_or("internal server error");
+        tracing::error!(
+            request_id = %request_id,
+            method = %method,
+            route = %route,
+            path = %path,
+            status,
+            duration_ms,
+            request_bytes,
+            response_bytes,
+            index = %index,
+            error = %error,
+            "http request"
+        );
+    } else if is_quiet_path(&path) && status < 400 {
+        tracing::debug!(
+            request_id = %request_id,
+            method = %method,
+            route = %route,
+            path = %path,
+            status,
+            duration_ms,
+            request_bytes,
+            response_bytes,
+            index = %index,
+            "http request"
+        );
+    } else {
+        tracing::info!(
+            request_id = %request_id,
+            method = %method,
+            route = %route,
+            path = %path,
+            status,
+            duration_ms,
+            request_bytes,
+            response_bytes,
+            index = %index,
+            "http request"
+        );
+    }
+
     resp
 }
 
-async fn es_headers_and_request_id(req: Request, next: Next) -> Response {
+async fn es_headers_and_request_id(mut req: Request, next: Next) -> Response {
     let req_id_header = HeaderName::from_static("x-request-id");
     let req_id = req
         .headers()
@@ -241,6 +341,8 @@ async fn es_headers_and_request_id(req: Request, next: Next) -> Response {
         .filter(|s| !s.is_empty() && s.len() <= 128)
         .map(|s| s.to_string())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    req.extensions_mut().insert(RequestId(req_id.clone()));
 
     let mut resp = next.run(req).await;
     resp.headers_mut().insert(
