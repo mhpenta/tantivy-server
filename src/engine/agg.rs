@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -10,16 +10,20 @@ use tantivy::aggregation::agg_result::{
 };
 use tantivy::aggregation::AggregationCollector;
 use tantivy::collector::{Collector, Count, SegmentCollector};
-use tantivy::columnar::Column;
-use tantivy::query::{BooleanQuery, Occur, Query, RangeQuery};
+use tantivy::columnar::{Cardinality, Column, StrColumn};
+use tantivy::query::{BooleanQuery, Occur, Query, RangeQuery, TermQuery};
+use tantivy::schema::IndexRecordOption;
 use tantivy::{
-    DateTime, DocId, Index, Score, Searcher, SegmentOrdinal, SegmentReader, TantivyError,
+    DateTime, DocAddress, DocId, Index, Score, Searcher, SegmentOrdinal, SegmentReader,
+    TantivyDocument, TantivyError, Term,
 };
 
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::highlight::HighlightRequest;
 use crate::engine::query::{compile_es_query_with_cache, HighlightSpec};
-use crate::engine::schema::{datetime_from_millis_clamped, CompiledSchema, FieldKind};
+use crate::engine::schema::{
+    datetime_from_millis_clamped, value_as_f64, CompiledSchema, FieldKind,
+};
 use crate::engine::search::{
     execute_single_index_hits, ScoringCollector, SortSpec, SourceFilter,
 };
@@ -28,6 +32,7 @@ use crate::error::{AppError, Result};
 
 const MAX_DATE_BUCKETS: usize = 10_000;
 const MAX_DATE_RANGES: usize = 100;
+const MAX_STORED_AGG_DOCS: usize = 500_000;
 
 /// Execute ES-style `aggs` / `aggregations` on a single index and return ES-formatted JSON map.
 #[allow(clippy::too_many_arguments)]
@@ -42,6 +47,75 @@ pub fn execute_aggregations(
     force_scoring: bool,
     fast_field_cache: Option<&Arc<FastFieldCache>>,
 ) -> Result<Map<String, Value>> {
+    let (out, _) = execute_aggregations_inner(
+        aggs_raw,
+        base_query,
+        searcher,
+        schema,
+        index,
+        index_name,
+        hl_spec,
+        force_scoring,
+        fast_field_cache,
+        false,
+    )?;
+    Ok(out)
+}
+
+/// Execute aggregations AND return the total document count for `base_query` in a single
+/// search pass whenever possible (used when `size == 0` and `track_total_hits == true`).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_aggregations_with_count(
+    aggs_raw: &Map<String, Value>,
+    base_query: &dyn Query,
+    searcher: &Searcher,
+    schema: &CompiledSchema,
+    index: &Index,
+    index_name: &str,
+    hl_spec: Option<&HighlightSpec>,
+    force_scoring: bool,
+    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    track_total_hits: bool,
+) -> Result<(Map<String, Value>, u64)> {
+    let (out, counted) = execute_aggregations_inner(
+        aggs_raw,
+        base_query,
+        searcher,
+        schema,
+        index,
+        index_name,
+        hl_spec,
+        force_scoring,
+        fast_field_cache,
+        track_total_hits,
+    )?;
+    let total = if !track_total_hits {
+        0
+    } else if let Some(c) = counted {
+        c
+    } else if force_scoring {
+        searcher.search(base_query, &ScoringCollector(Count))? as u64
+    } else {
+        searcher.search(base_query, &Count)? as u64
+    };
+    Ok((out, total))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_aggregations_inner(
+    aggs_raw: &Map<String, Value>,
+    base_query: &dyn Query,
+    searcher: &Searcher,
+    schema: &CompiledSchema,
+    index: &Index,
+    index_name: &str,
+    hl_spec: Option<&HighlightSpec>,
+    force_scoring: bool,
+    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    need_count: bool,
+) -> Result<(Map<String, Value>, Option<u64>)> {
+    let mut fast_terms_aggs: Vec<(&String, &Value)> = Vec::new();
+    let mut stored_fallback_aggs: Vec<(&String, &Value)> = Vec::new();
     let mut native_aggs_json = Map::new();
     let mut custom_aggs: Vec<(&String, &Value)> = Vec::new();
 
@@ -55,6 +129,10 @@ pub fn execute_aggregations(
             || is_calendar_date_histogram(obj)
         {
             custom_aggs.push((name, def));
+        } else if can_use_fast_terms_collector(obj, schema) {
+            fast_terms_aggs.push((name, def));
+        } else if needs_stored_fallback(obj, schema) {
+            stored_fallback_aggs.push((name, def));
         } else if is_native_agg_object(obj) {
             native_aggs_json.insert(name.clone(), normalize_native_agg(def)?);
         } else {
@@ -65,31 +143,12 @@ pub fn execute_aggregations(
     }
 
     let mut out = Map::new();
+    let mut counted_total: Option<u64> = None;
 
-    // 1. Run native Tantivy aggregations in a single fast-field pass!
-    if !native_aggs_json.is_empty() {
-        let tantivy_aggs: Aggregations =
-            serde_json::from_value(Value::Object(native_aggs_json)).map_err(|e| {
-                AppError::Invalid(format!("invalid aggregation definition: {e}"))
-            })?;
-        let collector = AggregationCollector::from_aggs(tantivy_aggs, Default::default());
-        let agg_res = if force_scoring {
-            searcher.search(base_query, &ScoringCollector(collector))
-        } else {
-            searcher.search(base_query, &collector)
-        }
-        .map_err(|e| match e {
-            TantivyError::InvalidArgument(msg) => AppError::Invalid(msg),
-            other => AppError::from(other),
-        })?;
-        for (name, res) in agg_res.0 {
-            out.insert(name, format_tantivy_agg_result(res));
-        }
-    }
-
-    // 2. Run custom aggregations (`filter`, `top_hits`, calendar `date_histogram`, `date_range`).
-    for (name, def) in custom_aggs {
-        let val = execute_custom_agg(
+    // 1. Run cached fast-field `terms` aggregations (avoids Tantivy's uncached column opens
+    //    and counts `total_matches` in the same pass).
+    for (name, def) in fast_terms_aggs {
+        let (val, total) = execute_fast_terms_agg(
             def,
             base_query,
             searcher,
@@ -100,10 +159,199 @@ pub fn execute_aggregations(
             force_scoring,
             fast_field_cache,
         )?;
+        counted_total.get_or_insert(total);
         out.insert(name.clone(), val);
     }
 
-    Ok(out)
+    // 2. Run native Tantivy aggregations in a single fast-field pass (combined with Count if needed).
+    if !native_aggs_json.is_empty() {
+        let tantivy_aggs: Aggregations =
+            serde_json::from_value(Value::Object(native_aggs_json)).map_err(|e| {
+                AppError::Invalid(format!("invalid aggregation definition: {e}"))
+            })?;
+        let collector = AggregationCollector::from_aggs(tantivy_aggs, Default::default());
+        let agg_res = if need_count && counted_total.is_none() {
+            let (cnt, res) = if force_scoring {
+                searcher.search(base_query, &ScoringCollector((Count, collector)))
+            } else {
+                searcher.search(base_query, &(Count, collector))
+            }
+            .map_err(|e| match e {
+                TantivyError::InvalidArgument(msg) => AppError::Invalid(msg),
+                other => AppError::from(other),
+            })?;
+            counted_total = Some(cnt as u64);
+            res
+        } else {
+            if force_scoring {
+                searcher.search(base_query, &ScoringCollector(collector))
+            } else {
+                searcher.search(base_query, &collector)
+            }
+            .map_err(|e| match e {
+                TantivyError::InvalidArgument(msg) => AppError::Invalid(msg),
+                other => AppError::from(other),
+            })?
+        };
+        for (name, res) in agg_res.0 {
+            out.insert(name, format_tantivy_agg_result(res));
+        }
+    }
+
+    // 3. Run stored-`_source` fallback aggregations for fields without fast fields (e.g. `fid`
+    //    with `doc_values: false`) in a single stored-doc pass.
+    if !stored_fallback_aggs.is_empty() {
+        let (fallback_out, total) = execute_stored_fallback_aggs(
+            &stored_fallback_aggs,
+            base_query,
+            searcher,
+            schema,
+            index,
+            index_name,
+            hl_spec,
+            force_scoring,
+            fast_field_cache,
+        )?;
+        counted_total.get_or_insert(total);
+        for (k, v) in fallback_out {
+            out.insert(k, v);
+        }
+    }
+
+    // 4. Run custom aggregations (`filter`, `top_hits`, calendar `date_histogram`, `date_range`).
+    for (name, def) in custom_aggs {
+        let (val, maybe_total) = execute_custom_agg(
+            def,
+            base_query,
+            searcher,
+            schema,
+            index,
+            index_name,
+            hl_spec,
+            force_scoring,
+            fast_field_cache,
+        )?;
+        if let Some(t) = maybe_total {
+            counted_total.get_or_insert(t);
+        }
+        out.insert(name.clone(), val);
+    }
+
+    Ok((out, counted_total))
+}
+
+fn is_tantivy_fast_field(schema: &CompiledSchema, field: &str) -> bool {
+    let Some(handle) = schema.field_handle(field) else {
+        return false;
+    };
+    schema.tantivy_schema.get_field_entry(handle).is_fast()
+}
+
+fn agg_target_field(obj: &Map<String, Value>) -> Option<(&'static str, &str)> {
+    for kind in [
+        "terms",
+        "cardinality",
+        "value_count",
+        "min",
+        "max",
+        "avg",
+        "sum",
+        "stats",
+        "extended_stats",
+        "percentiles",
+        "range",
+        "histogram",
+    ] {
+        if let Some(f) = obj
+            .get(kind)
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.get("field"))
+            .and_then(|v| v.as_str())
+        {
+            return Some((kind, f));
+        }
+    }
+    None
+}
+
+fn sub_aggs_require_custom_execution(obj: &Map<String, Value>, schema: &CompiledSchema) -> bool {
+    let Some(subs) = obj
+        .get("aggs")
+        .or_else(|| obj.get("aggregations"))
+        .and_then(|v| v.as_object())
+    else {
+        return false;
+    };
+    for def in subs.values() {
+        let Some(sub_obj) = def.as_object() else {
+            continue;
+        };
+        if sub_obj.contains_key("filter")
+            || sub_obj.contains_key("top_hits")
+            || sub_obj.contains_key("date_range")
+            || is_calendar_date_histogram(sub_obj)
+            || needs_stored_fallback(sub_obj, schema)
+            || sub_aggs_require_custom_execution(sub_obj, schema)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn can_use_fast_terms_collector(obj: &Map<String, Value>, schema: &CompiledSchema) -> bool {
+    let Some(terms_obj) = obj.get("terms").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    let Some(field) = terms_obj.get("field").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if !is_tantivy_fast_field(schema, field) {
+        return false;
+    }
+    let Some(spec) = schema.field_spec(field) else {
+        return false;
+    };
+    if !matches!(spec.kind, FieldKind::I64 | FieldKind::Keyword) {
+        return false;
+    }
+    // Defer exotic ES terms options to Tantivy's native collector unless sub-aggs require custom execution.
+    for k in terms_obj.keys() {
+        if !matches!(k.as_str(), "field" | "size" | "min_doc_count" | "order") {
+            return false;
+        }
+    }
+    if let Some(order_obj) = terms_obj.get("order").and_then(|v| v.as_object()) {
+        if order_obj.len() != 1
+            || !order_obj
+                .keys()
+                .all(|k| k == "_count" || k == "_key")
+        {
+            return false;
+        }
+    }
+    // If there are sub-aggs that are ALL pure native fast-field aggs, Tantivy's native
+    // collector handles them in one pass; if there are NO sub-aggs OR sub-aggs need
+    // custom/non-fast execution, our FastTermsCollector is both faster and more capable.
+    let has_subs = obj
+        .get("aggs")
+        .or_else(|| obj.get("aggregations"))
+        .and_then(|v| v.as_object())
+        .map_or(false, |m| !m.is_empty());
+    !has_subs || sub_aggs_require_custom_execution(obj, schema)
+}
+
+fn needs_stored_fallback(obj: &Map<String, Value>, schema: &CompiledSchema) -> bool {
+    let Some((kind, field)) = agg_target_field(obj) else {
+        return false;
+    };
+    if !matches!(
+        kind,
+        "terms" | "cardinality" | "value_count" | "min" | "max" | "avg" | "sum" | "stats"
+    ) {
+        return false;
+    }
+    !is_tantivy_fast_field(schema, field)
 }
 
 fn is_native_agg_object(obj: &Map<String, Value>) -> bool {
@@ -140,7 +388,7 @@ fn execute_custom_agg(
     hl_spec: Option<&HighlightSpec>,
     force_scoring: bool,
     fast_field_cache: Option<&Arc<FastFieldCache>>,
-) -> Result<Value> {
+) -> Result<(Value, Option<u64>)> {
     let obj = def
         .as_object()
         .ok_or_else(|| AppError::Invalid("aggregation must be an object".into()))?;
@@ -210,7 +458,7 @@ fn execute_custom_agg(
                 bucket.insert(k, v);
             }
         }
-        return Ok(Value::Object(bucket));
+        return Ok((Value::Object(bucket), None));
     }
 
     if let Some(th) = obj.get("top_hits").and_then(|v| v.as_object()) {
@@ -251,13 +499,16 @@ fn execute_custom_agg(
         )?;
 
         let hits_json: Vec<Value> = hits.into_iter().map(|h| h.to_es_json()).collect();
-        return Ok(json!({
-            "hits": {
-                "total": { "value": total, "relation": "eq" },
-                "max_score": max_score,
-                "hits": hits_json
-            }
-        }));
+        return Ok((
+            json!({
+                "hits": {
+                    "total": { "value": total, "relation": "eq" },
+                    "max_score": max_score,
+                    "hits": hits_json
+                }
+            }),
+            Some(total),
+        ));
     }
 
     Err(AppError::Invalid("unsupported custom aggregation".into()))
@@ -383,11 +634,12 @@ struct CalendarDateHistogramSegmentCollector {
     interval: CalendarInterval,
     tz: Arc<TimeZone>,
     counts: BTreeMap<i64, u64>,
+    total_matches: u64,
     doc_seen: Vec<i64>,
 }
 
 impl Collector for CalendarDateHistogramCollector {
-    type Fruit = BTreeMap<i64, u64>;
+    type Fruit = (BTreeMap<i64, u64>, u64);
     type Child = CalendarDateHistogramSegmentCollector;
 
     fn for_segment(
@@ -403,6 +655,7 @@ impl Collector for CalendarDateHistogramCollector {
             interval: self.interval,
             tz: Arc::clone(&self.tz),
             counts: BTreeMap::new(),
+            total_matches: 0,
             doc_seen: Vec::with_capacity(4),
         })
     }
@@ -413,19 +666,22 @@ impl Collector for CalendarDateHistogramCollector {
 
     fn merge_fruits(&self, segment_fruits: Vec<Self::Fruit>) -> tantivy::Result<Self::Fruit> {
         let mut merged = BTreeMap::new();
-        for fruit in segment_fruits {
+        let mut total = 0u64;
+        for (fruit, seg_total) in segment_fruits {
+            total += seg_total;
             for (k, v) in fruit {
                 *merged.entry(k).or_insert(0) += v;
             }
         }
-        Ok(merged)
+        Ok((merged, total))
     }
 }
 
 impl SegmentCollector for CalendarDateHistogramSegmentCollector {
-    type Fruit = BTreeMap<i64, u64>;
+    type Fruit = (BTreeMap<i64, u64>, u64);
 
     fn collect(&mut self, doc: DocId, _score: Score) {
+        self.total_matches += 1;
         let col_opt = self.col.get_or_insert_with(|| match &self.fast_field_cache {
             Some(c) => c.get_date(&self.seg_reader, &self.field),
             None => self.seg_reader.fast_fields().date(&self.field).ok(),
@@ -448,7 +704,7 @@ impl SegmentCollector for CalendarDateHistogramSegmentCollector {
     }
 
     fn harvest(self) -> Self::Fruit {
-        self.counts
+        (self.counts, self.total_matches)
     }
 }
 
@@ -464,7 +720,7 @@ fn execute_calendar_date_histogram(
     hl_spec: Option<&HighlightSpec>,
     force_scoring: bool,
     fast_field_cache: Option<&Arc<FastFieldCache>>,
-) -> Result<Value> {
+) -> Result<(Value, Option<u64>)> {
     let field = dh
         .get("field")
         .and_then(|v| v.as_str())
@@ -523,7 +779,7 @@ fn execute_calendar_date_histogram(
         force_scoring,
         fast_field_cache: fast_field_cache.cloned(),
     };
-    let counts = searcher.search(base_query, &collector)?;
+    let (counts, total_matches) = searcher.search(base_query, &collector)?;
 
     let mut bucket_entries: Vec<(i64, u64)> = Vec::new();
     if min_doc_count == 0 {
@@ -645,7 +901,7 @@ fn execute_calendar_date_histogram(
         out_buckets.push(Value::Object(b));
     }
 
-    Ok(json!({ "buckets": out_buckets }))
+    Ok((json!({ "buckets": out_buckets }), Some(total_matches)))
 }
 
 // --- Custom date_range ---
@@ -671,11 +927,12 @@ struct DateRangeSegmentCollector {
     col: Option<Option<Column<DateTime>>>,
     ranges: Vec<DateRangeBound>,
     counts: Vec<u64>,
+    total_matches: u64,
     matched: Vec<bool>,
 }
 
 impl Collector for DateRangeCollector {
-    type Fruit = Vec<u64>;
+    type Fruit = (Vec<u64>, u64);
     type Child = DateRangeSegmentCollector;
 
     fn for_segment(
@@ -691,6 +948,7 @@ impl Collector for DateRangeCollector {
             col: None,
             ranges: self.ranges.clone(),
             counts: vec![0; n],
+            total_matches: 0,
             matched: vec![false; n],
         })
     }
@@ -701,19 +959,22 @@ impl Collector for DateRangeCollector {
 
     fn merge_fruits(&self, segment_fruits: Vec<Self::Fruit>) -> tantivy::Result<Self::Fruit> {
         let mut merged = vec![0u64; self.ranges.len()];
-        for fruit in segment_fruits {
+        let mut total = 0u64;
+        for (fruit, seg_total) in segment_fruits {
+            total += seg_total;
             for (i, c) in fruit.into_iter().enumerate() {
                 merged[i] += c;
             }
         }
-        Ok(merged)
+        Ok((merged, total))
     }
 }
 
 impl SegmentCollector for DateRangeSegmentCollector {
-    type Fruit = Vec<u64>;
+    type Fruit = (Vec<u64>, u64);
 
     fn collect(&mut self, doc: DocId, _score: Score) {
+        self.total_matches += 1;
         let col_opt = self.col.get_or_insert_with(|| match &self.fast_field_cache {
             Some(c) => c.get_date(&self.seg_reader, &self.field),
             None => self.seg_reader.fast_fields().date(&self.field).ok(),
@@ -741,7 +1002,7 @@ impl SegmentCollector for DateRangeSegmentCollector {
     }
 
     fn harvest(self) -> Self::Fruit {
-        self.counts
+        (self.counts, self.total_matches)
     }
 }
 
@@ -757,7 +1018,7 @@ fn execute_date_range(
     hl_spec: Option<&HighlightSpec>,
     force_scoring: bool,
     fast_field_cache: Option<&Arc<FastFieldCache>>,
-) -> Result<Value> {
+) -> Result<(Value, Option<u64>)> {
     let field = dr
         .get("field")
         .and_then(|v| v.as_str())
@@ -825,7 +1086,7 @@ fn execute_date_range(
         });
     }
 
-    // Sort ranges like ES: by `from` (None = -inf first), then `to` (None = +inf last).
+    // Sort ranges like ES/blevecloud: by `from` (None = -inf first), then `to` (None = +inf last).
     ranges.sort_by(|a, b| {
         let cmp_from = match (a.from_ms, b.from_ms) {
             (None, None) => std::cmp::Ordering::Equal,
@@ -847,7 +1108,7 @@ fn execute_date_range(
         force_scoring,
         fast_field_cache: fast_field_cache.cloned(),
     };
-    let counts = searcher.search(base_query, &collector)?;
+    let (counts, total_matches) = searcher.search(base_query, &collector)?;
 
     let sub_aggs = outer
         .get("aggs")
@@ -916,7 +1177,880 @@ fn execute_date_range(
         out_buckets.push(Value::Object(b));
     }
 
-    Ok(json!({ "buckets": out_buckets }))
+    Ok((json!({ "buckets": out_buckets }), Some(total_matches)))
+}
+
+// --- Cached Fast-Field `terms` Collectors (`I64` & `Keyword`) ---
+
+struct FastTermsI64Collector {
+    field: String,
+    force_scoring: bool,
+    fast_field_cache: Option<Arc<FastFieldCache>>,
+}
+
+struct FastTermsI64SegmentCollector {
+    seg_reader: SegmentReader,
+    field: String,
+    fast_field_cache: Option<Arc<FastFieldCache>>,
+    col: Option<Option<Column<i64>>>,
+    is_full: bool,
+    counts: HashMap<i64, u64>,
+    total_matches: u64,
+    val_buf: Vec<Option<i64>>,
+    doc_seen: Vec<i64>,
+}
+
+impl FastTermsI64SegmentCollector {
+    #[inline]
+    fn ensure_col(&mut self) -> Option<&Column<i64>> {
+        if self.col.is_none() {
+            let opened = match &self.fast_field_cache {
+                Some(c) => c.get_i64(&self.seg_reader, &self.field),
+                None => self.seg_reader.fast_fields().i64(&self.field).ok(),
+            };
+            self.is_full = opened
+                .as_ref()
+                .map_or(false, |c| c.get_cardinality() == Cardinality::Full);
+            self.col = Some(opened);
+        }
+        self.col.as_ref().unwrap().as_ref()
+    }
+}
+
+impl Collector for FastTermsI64Collector {
+    type Fruit = (HashMap<i64, u64>, u64);
+    type Child = FastTermsI64SegmentCollector;
+
+    fn for_segment(
+        &self,
+        _segment_local_id: SegmentOrdinal,
+        segment_reader: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        Ok(FastTermsI64SegmentCollector {
+            seg_reader: segment_reader.clone(),
+            field: self.field.clone(),
+            fast_field_cache: self.fast_field_cache.clone(),
+            col: None,
+            is_full: false,
+            counts: HashMap::new(),
+            total_matches: 0,
+            val_buf: Vec::with_capacity(64),
+            doc_seen: Vec::with_capacity(4),
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        self.force_scoring
+    }
+
+    fn merge_fruits(&self, segment_fruits: Vec<Self::Fruit>) -> tantivy::Result<Self::Fruit> {
+        let mut merged: HashMap<i64, u64> = HashMap::new();
+        let mut total = 0u64;
+        for (seg_counts, seg_total) in segment_fruits {
+            total += seg_total;
+            for (k, c) in seg_counts {
+                *merged.entry(k).or_insert(0) += c;
+            }
+        }
+        Ok((merged, total))
+    }
+}
+
+impl SegmentCollector for FastTermsI64SegmentCollector {
+    type Fruit = (HashMap<i64, u64>, u64);
+
+    #[inline]
+    fn collect(&mut self, doc: DocId, _score: Score) {
+        self.total_matches += 1;
+        if self.col.is_none() {
+            let _ = self.ensure_col();
+        }
+        let Some(col) = self.col.as_ref().and_then(|o| o.as_ref()) else {
+            return;
+        };
+        if self.is_full {
+            if let Some(v) = col.first(doc) {
+                *self.counts.entry(v).or_insert(0) += 1;
+            }
+            return;
+        }
+        self.doc_seen.clear();
+        for v in col.values_for_doc(doc) {
+            if !self.doc_seen.contains(&v) {
+                self.doc_seen.push(v);
+                *self.counts.entry(v).or_insert(0) += 1;
+            }
+        }
+    }
+
+    fn collect_block(&mut self, docs: &[DocId]) {
+        if docs.is_empty() {
+            return;
+        }
+        self.total_matches += docs.len() as u64;
+        if self.col.is_none() {
+            let _ = self.ensure_col();
+        }
+        let Some(col) = self.col.as_ref().and_then(|o| o.as_ref()) else {
+            return;
+        };
+        if self.is_full {
+            self.val_buf.resize(docs.len(), None);
+            col.first_vals(docs, &mut self.val_buf);
+            for opt in &self.val_buf {
+                if let Some(v) = *opt {
+                    *self.counts.entry(v).or_insert(0) += 1;
+                }
+            }
+            return;
+        }
+        for &doc in docs {
+            self.doc_seen.clear();
+            for v in col.values_for_doc(doc) {
+                if !self.doc_seen.contains(&v) {
+                    self.doc_seen.push(v);
+                    *self.counts.entry(v).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    fn harvest(self) -> Self::Fruit {
+        (self.counts, self.total_matches)
+    }
+}
+
+struct FastTermsStrCollector {
+    field: String,
+    force_scoring: bool,
+    fast_field_cache: Option<Arc<FastFieldCache>>,
+}
+
+struct FastTermsStrSegmentCollector {
+    seg_reader: SegmentReader,
+    field: String,
+    fast_field_cache: Option<Arc<FastFieldCache>>,
+    col: Option<Option<StrColumn>>,
+    ord_counts: HashMap<u64, u64>,
+    total_matches: u64,
+    doc_seen: Vec<u64>,
+}
+
+impl FastTermsStrSegmentCollector {
+    #[inline]
+    fn ensure_col(&mut self) -> Option<&StrColumn> {
+        if self.col.is_none() {
+            let opened = match &self.fast_field_cache {
+                Some(c) => c.get_str(&self.seg_reader, &self.field).ok().flatten(),
+                None => self.seg_reader.fast_fields().str(&self.field).ok().flatten(),
+            };
+            self.col = Some(opened);
+        }
+        self.col.as_ref().unwrap().as_ref()
+    }
+}
+
+impl Collector for FastTermsStrCollector {
+    type Fruit = (HashMap<String, u64>, u64);
+    type Child = FastTermsStrSegmentCollector;
+
+    fn for_segment(
+        &self,
+        _segment_local_id: SegmentOrdinal,
+        segment_reader: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        Ok(FastTermsStrSegmentCollector {
+            seg_reader: segment_reader.clone(),
+            field: self.field.clone(),
+            fast_field_cache: self.fast_field_cache.clone(),
+            col: None,
+            ord_counts: HashMap::new(),
+            total_matches: 0,
+            doc_seen: Vec::with_capacity(4),
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        self.force_scoring
+    }
+
+    fn merge_fruits(&self, segment_fruits: Vec<Self::Fruit>) -> tantivy::Result<Self::Fruit> {
+        let mut merged: HashMap<String, u64> = HashMap::new();
+        let mut total = 0u64;
+        for (seg_counts, seg_total) in segment_fruits {
+            total += seg_total;
+            for (k, c) in seg_counts {
+                *merged.entry(k).or_insert(0) += c;
+            }
+        }
+        Ok((merged, total))
+    }
+}
+
+impl SegmentCollector for FastTermsStrSegmentCollector {
+    type Fruit = (HashMap<String, u64>, u64);
+
+    #[inline]
+    fn collect(&mut self, doc: DocId, _score: Score) {
+        self.total_matches += 1;
+        if self.col.is_none() {
+            let _ = self.ensure_col();
+        }
+        let Some(col) = self.col.as_ref().and_then(|o| o.as_ref()) else {
+            return;
+        };
+        self.doc_seen.clear();
+        for ord in col.term_ords(doc) {
+            if !self.doc_seen.contains(&ord) {
+                self.doc_seen.push(ord);
+                *self.ord_counts.entry(ord).or_insert(0) += 1;
+            }
+        }
+    }
+
+    fn collect_block(&mut self, docs: &[DocId]) {
+        if docs.is_empty() {
+            return;
+        }
+        self.total_matches += docs.len() as u64;
+        if self.col.is_none() {
+            let _ = self.ensure_col();
+        }
+        let Some(col) = self.col.as_ref().and_then(|o| o.as_ref()) else {
+            return;
+        };
+        for &doc in docs {
+            self.doc_seen.clear();
+            for ord in col.term_ords(doc) {
+                if !self.doc_seen.contains(&ord) {
+                    self.doc_seen.push(ord);
+                    *self.ord_counts.entry(ord).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    fn harvest(self) -> Self::Fruit {
+        let mut str_counts = HashMap::with_capacity(self.ord_counts.len());
+        if let Some(Some(col)) = self.col {
+            let mut buf = String::new();
+            for (ord, cnt) in self.ord_counts {
+                buf.clear();
+                if col.ord_to_str(ord, &mut buf).is_ok() {
+                    str_counts.insert(buf.clone(), cnt);
+                }
+            }
+        }
+        (str_counts, self.total_matches)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_fast_terms_agg(
+    def: &Value,
+    base_query: &dyn Query,
+    searcher: &Searcher,
+    schema: &CompiledSchema,
+    index: &Index,
+    index_name: &str,
+    hl_spec: Option<&HighlightSpec>,
+    force_scoring: bool,
+    fast_field_cache: Option<&Arc<FastFieldCache>>,
+) -> Result<(Value, u64)> {
+    let obj = def
+        .as_object()
+        .ok_or_else(|| AppError::Invalid("terms aggregation must be an object".into()))?;
+    let terms_obj = obj
+        .get("terms")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| AppError::Invalid("terms definition must be an object".into()))?;
+    let field = terms_obj
+        .get("field")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AppError::Invalid("terms requires 'field'".into()))?;
+    let size = terms_obj
+        .get("size")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10) as usize;
+    let min_doc_count = terms_obj
+        .get("min_doc_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1);
+    let (order_by_key, order_desc) = parse_terms_order(terms_obj.get("order"));
+    let spec = schema
+        .field_spec(field)
+        .ok_or_else(|| AppError::Invalid(format!("unknown field '{field}'")))?;
+    let sub_aggs = obj
+        .get("aggs")
+        .or_else(|| obj.get("aggregations"))
+        .and_then(|v| v.as_object())
+        .filter(|m| !m.is_empty());
+
+    match spec.kind {
+        FieldKind::I64 => {
+            let collector = FastTermsI64Collector {
+                field: field.to_string(),
+                force_scoring,
+                fast_field_cache: fast_field_cache.cloned(),
+            };
+            let (counts, total_matches) = searcher.search(base_query, &collector)?;
+            let mut entries: Vec<(i64, u64)> = counts
+                .into_iter()
+                .filter(|(_, c)| *c >= min_doc_count)
+                .collect();
+            entries.sort_by(|a, b| {
+                if order_by_key {
+                    let ord = a.0.cmp(&b.0);
+                    if order_desc { ord.reverse() } else { ord }
+                } else {
+                    let ord = a.1.cmp(&b.1);
+                    let ord = if order_desc { ord.reverse() } else { ord };
+                    ord.then_with(|| a.0.cmp(&b.0))
+                }
+            });
+            let mut sum_other = 0u64;
+            if entries.len() > size {
+                for (_, c) in &entries[size..] {
+                    sum_other += *c;
+                }
+                entries.truncate(size);
+            }
+            let handle = schema.field_handle(field);
+            let mut buckets = Vec::with_capacity(entries.len());
+            for (k, c) in entries {
+                let mut b = Map::new();
+                b.insert("key".into(), json!(k));
+                b.insert("doc_count".into(), json!(c));
+                if let (Some(subs), Some(h)) = (sub_aggs, handle) {
+                    let term_q = TermQuery::new(Term::from_field_i64(h, k), IndexRecordOption::Basic);
+                    let combined = BooleanQuery::new(vec![
+                        (Occur::Must, base_query.box_clone()),
+                        (Occur::Must, Box::new(term_q)),
+                    ]);
+                    let sub_out = execute_aggregations(
+                        subs,
+                        &combined,
+                        searcher,
+                        schema,
+                        index,
+                        index_name,
+                        hl_spec,
+                        force_scoring,
+                        fast_field_cache,
+                    )?;
+                    for (sk, sv) in sub_out {
+                        b.insert(sk, sv);
+                    }
+                }
+                buckets.push(Value::Object(b));
+            }
+            Ok((
+                json!({
+                    "doc_count_error_upper_bound": 0,
+                    "sum_other_doc_count": sum_other,
+                    "buckets": buckets
+                }),
+                total_matches,
+            ))
+        }
+        FieldKind::Keyword => {
+            let collector = FastTermsStrCollector {
+                field: field.to_string(),
+                force_scoring,
+                fast_field_cache: fast_field_cache.cloned(),
+            };
+            let (counts, total_matches) = searcher.search(base_query, &collector)?;
+            let mut entries: Vec<(String, u64)> = counts
+                .into_iter()
+                .filter(|(_, c)| *c >= min_doc_count)
+                .collect();
+            entries.sort_by(|a, b| {
+                if order_by_key {
+                    let ord = a.0.cmp(&b.0);
+                    if order_desc { ord.reverse() } else { ord }
+                } else {
+                    let ord = a.1.cmp(&b.1);
+                    let ord = if order_desc { ord.reverse() } else { ord };
+                    ord.then_with(|| a.0.cmp(&b.0))
+                }
+            });
+            let mut sum_other = 0u64;
+            if entries.len() > size {
+                for (_, c) in &entries[size..] {
+                    sum_other += *c;
+                }
+                entries.truncate(size);
+            }
+            let handle = schema.field_handle(field);
+            let mut buckets = Vec::with_capacity(entries.len());
+            for (k, c) in entries {
+                let mut b = Map::new();
+                b.insert("key".into(), Value::String(k.clone()));
+                b.insert("doc_count".into(), json!(c));
+                if let (Some(subs), Some(h)) = (sub_aggs, handle) {
+                    let term_q =
+                        TermQuery::new(Term::from_field_text(h, &k), IndexRecordOption::Basic);
+                    let combined = BooleanQuery::new(vec![
+                        (Occur::Must, base_query.box_clone()),
+                        (Occur::Must, Box::new(term_q)),
+                    ]);
+                    let sub_out = execute_aggregations(
+                        subs,
+                        &combined,
+                        searcher,
+                        schema,
+                        index,
+                        index_name,
+                        hl_spec,
+                        force_scoring,
+                        fast_field_cache,
+                    )?;
+                    for (sk, sv) in sub_out {
+                        b.insert(sk, sv);
+                    }
+                }
+                buckets.push(Value::Object(b));
+            }
+            Ok((
+                json!({
+                    "doc_count_error_upper_bound": 0,
+                    "sum_other_doc_count": sum_other,
+                    "buckets": buckets
+                }),
+                total_matches,
+            ))
+        }
+        _ => Err(AppError::Invalid(format!(
+            "fast terms collector does not support field '{field}'"
+        ))),
+    }
+}
+
+fn parse_terms_order(raw: Option<&Value>) -> (bool, bool) {
+    let Some(obj) = raw.and_then(|v| v.as_object()) else {
+        return (false, true);
+    };
+    let Some((k, v)) = obj.iter().next() else {
+        return (false, true);
+    };
+    let by_key = k == "_key";
+    let desc = v
+        .as_str()
+        .map(|s| s.eq_ignore_ascii_case("desc"))
+        .unwrap_or(!by_key);
+    (by_key, desc)
+}
+
+// --- Stored `_source` fallback for non-fast fields (e.g. `fid` with `doc_values: false`) ---
+
+struct DocAddressCollector {
+    force_scoring: bool,
+    max_docs: usize,
+}
+
+struct DocAddressSegmentCollector {
+    seg_ord: SegmentOrdinal,
+    addrs: Vec<DocAddress>,
+    total: u64,
+    max_docs: usize,
+}
+
+impl Collector for DocAddressCollector {
+    type Fruit = (Vec<DocAddress>, u64);
+    type Child = DocAddressSegmentCollector;
+
+    fn for_segment(
+        &self,
+        segment_local_id: SegmentOrdinal,
+        _segment_reader: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        Ok(DocAddressSegmentCollector {
+            seg_ord: segment_local_id,
+            addrs: Vec::new(),
+            total: 0,
+            max_docs: self.max_docs,
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        self.force_scoring
+    }
+
+    fn merge_fruits(&self, segment_fruits: Vec<Self::Fruit>) -> tantivy::Result<Self::Fruit> {
+        let mut all = Vec::new();
+        let mut total = 0u64;
+        for (seg_addrs, seg_total) in segment_fruits {
+            total += seg_total;
+            if all.len() + seg_addrs.len() <= self.max_docs {
+                all.extend(seg_addrs);
+            }
+        }
+        Ok((all, total))
+    }
+}
+
+impl SegmentCollector for DocAddressSegmentCollector {
+    type Fruit = (Vec<DocAddress>, u64);
+
+    fn collect(&mut self, doc: DocId, _score: Score) {
+        self.total += 1;
+        if self.addrs.len() < self.max_docs {
+            self.addrs.push(DocAddress::new(self.seg_ord, doc));
+        }
+    }
+
+    fn collect_block(&mut self, docs: &[DocId]) {
+        self.total += docs.len() as u64;
+        let rem = self.max_docs.saturating_sub(self.addrs.len());
+        if rem > 0 {
+            for &doc in docs.iter().take(rem) {
+                self.addrs.push(DocAddress::new(self.seg_ord, doc));
+            }
+        }
+    }
+
+    fn harvest(self) -> Self::Fruit {
+        (self.addrs, self.total)
+    }
+}
+
+enum StoredAggAcc<'a> {
+    Cardinality {
+        source_path: String,
+        seen: HashSet<String>,
+    },
+    ValueCount {
+        source_path: String,
+        count: u64,
+    },
+    Terms {
+        field: String,
+        source_path: String,
+        size: usize,
+        min_doc_count: u64,
+        order_by_key: bool,
+        order_desc: bool,
+        counts: HashMap<String, (Value, u64)>,
+        sub_aggs: Option<&'a Map<String, Value>>,
+    },
+    NumericMetric {
+        kind: &'static str,
+        source_path: String,
+        count: u64,
+        sum: f64,
+        min: Option<f64>,
+        max: Option<f64>,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_stored_fallback_aggs(
+    aggs: &[(&String, &Value)],
+    base_query: &dyn Query,
+    searcher: &Searcher,
+    schema: &CompiledSchema,
+    index: &Index,
+    index_name: &str,
+    hl_spec: Option<&HighlightSpec>,
+    force_scoring: bool,
+    fast_field_cache: Option<&Arc<FastFieldCache>>,
+) -> Result<(Map<String, Value>, u64)> {
+    let collector = DocAddressCollector {
+        force_scoring,
+        max_docs: MAX_STORED_AGG_DOCS,
+    };
+    let (addrs, total_matches) = searcher.search(base_query, &collector)?;
+    if total_matches as usize > MAX_STORED_AGG_DOCS {
+        return Err(AppError::Invalid(format!(
+            "stored-field aggregation exceeded {MAX_STORED_AGG_DOCS} matching documents; enable doc_values on the target field"
+        )));
+    }
+
+    let mut accs: Vec<(&String, StoredAggAcc<'_>)> = Vec::with_capacity(aggs.len());
+    for (name, def) in aggs {
+        let obj = def.as_object().unwrap();
+        let (kind, field) = agg_target_field(obj).unwrap();
+        let source_path = schema
+            .field_spec(field)
+            .map(|s| s.source_path.clone())
+            .unwrap_or_else(|| field.strip_suffix(".keyword").unwrap_or(field).to_string());
+        let acc = match kind {
+            "cardinality" => StoredAggAcc::Cardinality {
+                source_path,
+                seen: HashSet::new(),
+            },
+            "value_count" => StoredAggAcc::ValueCount {
+                source_path,
+                count: 0,
+            },
+            "terms" => {
+                let tobj = obj.get("terms").and_then(|v| v.as_object()).unwrap();
+                let size = tobj.get("size").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+                let min_doc_count = tobj.get("min_doc_count").and_then(|v| v.as_u64()).unwrap_or(1);
+                let (order_by_key, order_desc) = parse_terms_order(tobj.get("order"));
+                let sub_aggs = obj
+                    .get("aggs")
+                    .or_else(|| obj.get("aggregations"))
+                    .and_then(|v| v.as_object())
+                    .filter(|m| !m.is_empty());
+                StoredAggAcc::Terms {
+                    field: field.to_string(),
+                    source_path,
+                    size,
+                    min_doc_count,
+                    order_by_key,
+                    order_desc,
+                    counts: HashMap::new(),
+                    sub_aggs,
+                }
+            }
+            num_kind => StoredAggAcc::NumericMetric {
+                kind: num_kind,
+                source_path,
+                count: 0,
+                sum: 0.0,
+                min: None,
+                max: None,
+            },
+        };
+        accs.push((name, acc));
+    }
+
+    let mut doc_keys: HashSet<String> = HashSet::new();
+
+    for addr in addrs {
+        let doc: TantivyDocument = searcher.doc(addr)?;
+        let Some(raw) = doc
+            .get_first(schema.source_field)
+            .and_then(|v| tantivy::schema::Value::as_str(&v))
+        else {
+            continue;
+        };
+        let Ok(source) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        let mut vals_buf: Vec<&Value> = Vec::with_capacity(4);
+
+        for (_, acc) in &mut accs {
+            vals_buf.clear();
+            match acc {
+                StoredAggAcc::Cardinality { source_path, seen } => {
+                    extract_json_leaf_values(&source, source_path, &mut vals_buf);
+                    for v in &vals_buf {
+                        if let Some((canon, _)) = canonical_agg_key(v) {
+                            seen.insert(canon);
+                        }
+                    }
+                }
+                StoredAggAcc::ValueCount { source_path, count } => {
+                    extract_json_leaf_values(&source, source_path, &mut vals_buf);
+                    *count += vals_buf.len() as u64;
+                }
+                StoredAggAcc::Terms {
+                    source_path,
+                    counts,
+                    ..
+                } => {
+                    extract_json_leaf_values(&source, source_path, &mut vals_buf);
+                    doc_keys.clear();
+                    for v in &vals_buf {
+                        if let Some((canon, json_k)) = canonical_agg_key(v) {
+                            if doc_keys.insert(canon.clone()) {
+                                counts
+                                    .entry(canon)
+                                    .and_modify(|e| e.1 += 1)
+                                    .or_insert((json_k, 1));
+                            }
+                        }
+                    }
+                }
+                StoredAggAcc::NumericMetric {
+                    source_path,
+                    count,
+                    sum,
+                    min,
+                    max,
+                    ..
+                } => {
+                    extract_json_leaf_values(&source, source_path, &mut vals_buf);
+                    for v in &vals_buf {
+                        if let Some(f) = value_as_f64(v) {
+                            *count += 1;
+                            *sum += f;
+                            *min = Some(min.map_or(f, |m| m.min(f)));
+                            *max = Some(max.map_or(f, |m| m.max(f)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Map::new();
+    for (name, acc) in accs {
+        let val = match acc {
+            StoredAggAcc::Cardinality { seen, .. } => json!({ "value": seen.len() as u64 }),
+            StoredAggAcc::ValueCount { count, .. } => json!({ "value": count }),
+            StoredAggAcc::Terms {
+                field,
+                size,
+                min_doc_count,
+                order_by_key,
+                order_desc,
+                counts,
+                sub_aggs,
+                ..
+            } => {
+                let mut entries: Vec<(Value, u64)> = counts
+                    .into_values()
+                    .filter(|(_, c)| *c >= min_doc_count)
+                    .collect();
+                entries.sort_by(|a, b| {
+                    if order_by_key {
+                        let ord = cmp_json_keys(&a.0, &b.0);
+                        if order_desc { ord.reverse() } else { ord }
+                    } else {
+                        let ord = a.1.cmp(&b.1);
+                        let ord = if order_desc { ord.reverse() } else { ord };
+                        ord.then_with(|| cmp_json_keys(&a.0, &b.0))
+                    }
+                });
+                let mut sum_other = 0u64;
+                if entries.len() > size {
+                    for (_, c) in &entries[size..] {
+                        sum_other += *c;
+                    }
+                    entries.truncate(size);
+                }
+                let mut buckets = Vec::with_capacity(entries.len());
+                for (k, c) in entries {
+                    let mut b = Map::new();
+                    b.insert("key".into(), k.clone());
+                    b.insert("doc_count".into(), json!(c));
+                    if let Some(subs) = sub_aggs {
+                        let filter_val = json!({ "term": { field.as_str(): k } });
+                        let compiled = compile_es_query_with_cache(
+                            &filter_val,
+                            schema,
+                            index,
+                            fast_field_cache.cloned(),
+                        )?;
+                        let combined = BooleanQuery::new(vec![
+                            (Occur::Must, base_query.box_clone()),
+                            (Occur::Must, compiled.query),
+                        ]);
+                        let sub_out = execute_aggregations(
+                            subs,
+                            &combined,
+                            searcher,
+                            schema,
+                            index,
+                            index_name,
+                            hl_spec,
+                            force_scoring,
+                            fast_field_cache,
+                        )?;
+                        for (sk, sv) in sub_out {
+                            b.insert(sk, sv);
+                        }
+                    }
+                    buckets.push(Value::Object(b));
+                }
+                json!({
+                    "doc_count_error_upper_bound": 0,
+                    "sum_other_doc_count": sum_other,
+                    "buckets": buckets
+                })
+            }
+            StoredAggAcc::NumericMetric {
+                kind,
+                count,
+                sum,
+                min,
+                max,
+                ..
+            } => {
+                let avg = if count > 0 { Some(sum / (count as f64)) } else { None };
+                match kind {
+                    "min" => json!({ "value": min }),
+                    "max" => json!({ "value": max }),
+                    "avg" => json!({ "value": avg }),
+                    "sum" => json!({ "value": sum }),
+                    "stats" => json!({
+                        "count": count,
+                        "min": min,
+                        "max": max,
+                        "avg": avg,
+                        "sum": sum
+                    }),
+                    _ => json!({ "value": Value::Null }),
+                }
+            }
+        };
+        out.insert(name.clone(), val);
+    }
+
+    Ok((out, total_matches))
+}
+
+fn extract_json_leaf_values<'a>(val: &'a Value, dotted_path: &str, out: &mut Vec<&'a Value>) {
+    let parts: Vec<&str> = dotted_path.split('.').collect();
+    extract_json_path_rec(val, &parts, out);
+}
+
+fn extract_json_path_rec<'a>(val: &'a Value, parts: &[&str], out: &mut Vec<&'a Value>) {
+    if parts.is_empty() {
+        match val {
+            Value::Null => {}
+            Value::Array(arr) => {
+                for item in arr {
+                    extract_json_path_rec(item, &[], out);
+                }
+            }
+            other => out.push(other),
+        }
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(child) = map.get(parts[0]) {
+                extract_json_path_rec(child, &parts[1..], out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                extract_json_path_rec(item, parts, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn canonical_agg_key(v: &Value) -> Option<(String, Value)> {
+    match v {
+        Value::Null => None,
+        Value::String(s) => Some((format!("s:{s}"), Value::String(s.clone()))),
+        Value::Bool(b) => Some((format!("b:{b}"), Value::Bool(*b))),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some((format!("i:{i}"), json!(i)))
+            } else if let Some(u) = n.as_u64() {
+                Some((format!("u:{u}"), json!(u)))
+            } else if let Some(f) = n.as_f64() {
+                Some((format!("f:{f}"), json!(f)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn cmp_json_keys(a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => x.total_cmp(&y),
+        _ => a.to_string().cmp(&b.to_string()),
+    }
 }
 
 fn normalize_native_agg(def: &Value) -> Result<Value> {

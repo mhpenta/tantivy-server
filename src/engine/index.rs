@@ -12,7 +12,7 @@ use tantivy::{Index, IndexReader, ReloadPolicy, Searcher, TantivyDocument, Term}
 use tokio::sync::RwLock;
 
 use crate::config::WriterConfig;
-use crate::engine::agg::execute_aggregations;
+use crate::engine::agg::{execute_aggregations, execute_aggregations_with_count};
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::highlight::HighlightRequest;
 use crate::engine::query::function_score::MinScoreQuery;
@@ -615,6 +615,33 @@ impl ManagedIndex {
                 Some(c) if !c.is_null() => Some(CollapseSpec::from_es(c, size, &schema)?),
                 _ => None,
             };
+
+            // Fast single-pass path for aggregation-only queries (`size: 0` + `aggs` without
+            // `collapse`): avoid scanning the index twice (once for `Count`, once for `aggs`).
+            if size == 0
+                && collapse_spec.is_none()
+                && aggs_owned.as_ref().map_or(false, |a| !a.is_empty())
+            {
+                let aggs_map = aggs_owned.as_ref().unwrap();
+                let (aggs, total) = execute_aggregations_with_count(
+                    aggs_map,
+                    &*effective_query,
+                    &searcher,
+                    &schema,
+                    &index,
+                    &index_name,
+                    Some(&compiled.highlight),
+                    force_scoring_for_filter,
+                    Some(&fast_field_cache),
+                    track_total_hits,
+                )?;
+                if let Ok(mut guard) = compiled.runtime_error.lock() {
+                    if let Some(msg) = guard.take() {
+                        return Err(AppError::Invalid(msg));
+                    }
+                }
+                return Ok((Vec::new(), total, None, Some(aggs), sort_specs));
+            }
 
             let (hits, total, max_score) = execute_single_index_hits(
                 &searcher,

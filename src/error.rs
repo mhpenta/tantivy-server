@@ -55,7 +55,10 @@ pub enum AppError {
 
 impl From<tantivy::TantivyError> for AppError {
     fn from(err: tantivy::TantivyError) -> Self {
-        AppError::Internal(err.to_string())
+        match err {
+            tantivy::TantivyError::InvalidArgument(msg) => AppError::Invalid(msg),
+            other => AppError::Internal(other.to_string()),
+        }
     }
 }
 

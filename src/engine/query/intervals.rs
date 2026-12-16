@@ -3,10 +3,12 @@ use std::cmp::Ordering;
 use tantivy::postings::{Postings, SegmentPostings};
 use tantivy::query::{EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::schema::{Field, IndexRecordOption};
-use tantivy::{DocId, DocSet, Score, SegmentReader, Term, TERMINATED};
+use tantivy::{DocId, DocSet, Score, SegmentReader, TantivyError, Term, TERMINATED};
+
+const MAX_INTERVAL_POSTING_LISTS: usize = 1_024;
 
 /// Leaf inside an ES `intervals` rule: either an exact analyzed term or a literal prefix.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntervalLeafTerm {
     Exact(Term),
     Prefix {
@@ -16,10 +18,14 @@ pub enum IntervalLeafTerm {
     },
 }
 
-/// Custom Tantivy `Query` implementing Elasticsearch `intervals` proximity & ordered matching:
+/// Custom Tantivy `Query` implementing Elasticsearch / Lucene 9.10 `intervals`
+/// proximity & ordered matching with width-based scoring:
 /// - `ordered = true, max_gaps = N`: terms must appear in order with at most `N` intervening gaps.
-/// - `ordered = false, max_gaps = N`: all terms must appear within a window whose total gaps
-///   (`max_pos - min_pos + 1 - k`) is `<= N` (unordered proximity search).
+/// - `ordered = false, max_gaps = N`: minimal unordered windows across grouped sources; identical
+///   sources require distinct positions, while distinct overlapping sources (e.g. `cash` + `cas*`)
+///   may share a token position.
+/// - Scoring follows Lucene 9.10 `IntervalScorer`: each minimal span contributes
+///   `1 / max(1, width - min_extent + 1)` to `freq`, with score `boost * freq / (1 + freq)`.
 #[derive(Debug, Clone)]
 pub struct IntervalsQuery {
     pub field: Field,
@@ -73,9 +79,30 @@ impl Weight for IntervalsWeight {
             return Ok(Box::new(EmptyScorer));
         }
         let inv = reader.inverted_index(self.field)?;
-        let mut leaf_postings = Vec::with_capacity(self.leaves.len());
 
-        for leaf in &self.leaves {
+        // For unordered intervals, deduplicate identical leaf sources into a single group with
+        // multiplicity `required`, while keeping distinct sources (e.g. Exact("cash") vs
+        // Prefix("cas")) in separate groups so they can legitimately match the same position.
+        let mut grouped: Vec<(IntervalLeafTerm, usize)> = Vec::with_capacity(self.leaves.len());
+        if self.ordered {
+            for leaf in &self.leaves {
+                grouped.push((leaf.clone(), 1));
+            }
+        } else {
+            for leaf in &self.leaves {
+                if let Some((_, count)) = grouped.iter_mut().find(|(existing, _)| existing == leaf) {
+                    *count += 1;
+                } else {
+                    grouped.push((leaf.clone(), 1));
+                }
+            }
+        }
+
+        let mut leaf_postings = Vec::with_capacity(grouped.len());
+        let mut required_counts = Vec::with_capacity(grouped.len());
+        let mut total_postings = 0usize;
+
+        for (leaf, req) in &grouped {
             let mut postings_list = Vec::new();
             match leaf {
                 IntervalLeafTerm::Exact(term) => {
@@ -83,6 +110,12 @@ impl Weight for IntervalsWeight {
                         inv.read_postings(term, IndexRecordOption::WithFreqsAndPositions)?
                     {
                         if p.doc() != TERMINATED {
+                            total_postings += 1;
+                            if total_postings > MAX_INTERVAL_POSTING_LISTS {
+                                return Err(TantivyError::InvalidArgument(format!(
+                                    "interval query exceeds {MAX_INTERVAL_POSTING_LISTS} posting lists"
+                                )));
+                            }
                             postings_list.push(p);
                         }
                     }
@@ -94,19 +127,30 @@ impl Weight for IntervalsWeight {
                 } => {
                     let prefix_bytes = prefix.as_bytes();
                     let mut stream = inv.terms().range().ge(prefix_bytes).into_stream()?;
-                    let mut expanded = 0usize;
-                    while stream.advance() && expanded < *max_expansions {
+                    let mut dict_matches = 0usize;
+                    while stream.advance() {
                         let term_bytes = stream.key();
                         if !term_bytes.starts_with(prefix_bytes) {
                             break;
+                        }
+                        dict_matches += 1;
+                        if dict_matches > *max_expansions {
+                            return Err(TantivyError::InvalidArgument(format!(
+                                "interval prefix '{prefix}' exceeds {max_expansions} dictionary terms"
+                            )));
                         }
                         let term = Term::from_field_bytes(*field, term_bytes);
                         if let Some(p) =
                             inv.read_postings(&term, IndexRecordOption::WithFreqsAndPositions)?
                         {
                             if p.doc() != TERMINATED {
+                                total_postings += 1;
+                                if total_postings > MAX_INTERVAL_POSTING_LISTS {
+                                    return Err(TantivyError::InvalidArgument(format!(
+                                        "interval query exceeds {MAX_INTERVAL_POSTING_LISTS} posting lists"
+                                    )));
+                                }
                                 postings_list.push(p);
-                                expanded += 1;
                             }
                         }
                     }
@@ -116,10 +160,12 @@ impl Weight for IntervalsWeight {
                 return Ok(Box::new(EmptyScorer));
             }
             leaf_postings.push(LeafPostings::new(postings_list));
+            required_counts.push(*req);
         }
 
         let mut scorer = IntervalsScorer::new(
             leaf_postings,
+            required_counts,
             self.ordered,
             self.max_gaps,
             self.boost * boost,
@@ -131,7 +177,7 @@ impl Weight for IntervalsWeight {
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
         let mut scorer = self.scorer(reader, 1.0)?;
         if scorer.seek(doc) != doc {
-            return Err(tantivy::TantivyError::InvalidArgument(format!(
+            return Err(TantivyError::InvalidArgument(format!(
                 "Document #{doc} does not match intervals query"
             )));
         }
@@ -139,7 +185,7 @@ impl Weight for IntervalsWeight {
     }
 }
 
-/// Union of one or more `SegmentPostings` representing a single interval leaf.
+/// Union of one or more `SegmentPostings` representing a single interval leaf source.
 struct LeafPostings {
     postings: Vec<SegmentPostings>,
     current_doc: DocId,
@@ -213,6 +259,7 @@ impl LeafPostings {
 
 struct IntervalsScorer {
     leaves: Vec<LeafPostings>,
+    required: Vec<usize>,
     ordered: bool,
     max_gaps: u32,
     boost: Score,
@@ -224,10 +271,17 @@ struct IntervalsScorer {
 }
 
 impl IntervalsScorer {
-    fn new(leaves: Vec<LeafPostings>, ordered: bool, max_gaps: u32, boost: Score) -> Self {
+    fn new(
+        leaves: Vec<LeafPostings>,
+        required: Vec<usize>,
+        ordered: bool,
+        max_gaps: u32,
+        boost: Score,
+    ) -> Self {
         let k = leaves.len();
         Self {
             leaves,
+            required,
             ordered,
             max_gaps,
             boost,
@@ -253,7 +307,7 @@ impl IntervalsScorer {
         self.align_and_verify(start);
     }
 
-    /// Leapfrog-intersect all leaves starting at `target`, then verify interval positions.
+    /// Leapfrog-intersect all leaves starting at `candidate`, then verify interval positions.
     fn align_and_verify(&mut self, mut candidate: DocId) -> DocId {
         let k = self.leaves.len();
         loop {
@@ -281,40 +335,33 @@ impl IntervalsScorer {
                 continue;
             }
 
-            // All leaves are positioned at `candidate`. Load positions and test intervals.
-            if k == 1 {
-                self.leaves[0].fill_positions(candidate, &mut self.pos_bufs[0], &mut self.scratch);
-                let tf = self.pos_bufs[0].len() as f32;
-                if tf > 0.0 {
+            // All leaves are positioned at `candidate`. Load positions and compute Lucene width-based freq.
+            let mut enough = true;
+            for i in 0..k {
+                self.leaves[i].fill_positions(candidate, &mut self.pos_bufs[i], &mut self.scratch);
+                if self.pos_bufs[i].len() < self.required[i] {
+                    enough = false;
+                    break;
+                }
+            }
+
+            if enough {
+                let freq = if k == 1 && self.required[0] == 1 {
+                    self.pos_bufs[0].len() as f64
+                } else if self.ordered {
+                    score_ordered_intervals(&self.pos_bufs, self.max_gaps)
+                } else {
+                    score_unordered_intervals(
+                        &self.pos_bufs,
+                        &self.required,
+                        self.max_gaps,
+                        &mut self.idx_buf,
+                    )
+                };
+                if freq > 0.0 {
                     self.current_doc = candidate;
-                    self.current_score = self.boost * (tf / (tf + 1.2));
+                    self.current_score = (self.boost as f64 * (freq / (1.0 + freq))) as Score;
                     return candidate;
-                }
-            } else {
-                let mut any_empty = false;
-                for i in 0..k {
-                    self.leaves[i].fill_positions(
-                        candidate,
-                        &mut self.pos_bufs[i],
-                        &mut self.scratch,
-                    );
-                    if self.pos_bufs[i].is_empty() {
-                        any_empty = true;
-                        break;
-                    }
-                }
-                if !any_empty {
-                    let matches = if self.ordered {
-                        count_ordered_intervals(&self.pos_bufs, self.max_gaps)
-                    } else {
-                        count_unordered_intervals(&self.pos_bufs, self.max_gaps, &mut self.idx_buf)
-                    };
-                    if matches > 0 {
-                        let tf = matches as f32;
-                        self.current_doc = candidate;
-                        self.current_score = self.boost * (tf / (tf + 1.2));
-                        return candidate;
-                    }
                 }
             }
 
@@ -361,12 +408,24 @@ impl Scorer for IntervalsScorer {
     }
 }
 
-/// Count valid ordered intervals `p_0 < p_1 < ... < p_{k-1}` where
-/// `(p_{k-1} - p_0) - (k - 1) <= max_gaps`.
-fn count_ordered_intervals(lists: &[Vec<u32>], max_gaps: u32) -> u32 {
-    let k = lists.len();
-    let max_span = (k as u32 - 1).saturating_add(max_gaps);
-    let mut count = 0u32;
+/// Compute Lucene 9.10 width-weighted frequency over minimal ordered intervals
+/// `p_0 < p_1 < ... < p_{k-1}` where `(p_{k-1} - p_0 + 1) - k <= max_gaps`.
+fn score_ordered_intervals(lists: &[Vec<u32>], max_gaps: u32) -> f64 {
+    let k = lists.len() as u32;
+    let max_span = (k - 1).saturating_add(max_gaps);
+    let mut freq = 0.0f64;
+    let mut prev_start = u32::MAX;
+    let mut prev_end = u32::MAX;
+
+    let emit = |s: u32, e: u32, freq: &mut f64| {
+        if s != u32::MAX {
+            let span = e - s;
+            if span <= max_span {
+                let gaps = span.saturating_sub(k - 1);
+                *freq += 1.0 / (gaps as f64 + 1.0);
+            }
+        }
+    };
 
     'outer: for &start_pos in &lists[0] {
         let mut prev = start_pos;
@@ -376,76 +435,94 @@ fn count_ordered_intervals(lists: &[Vec<u32>], max_gaps: u32) -> u32 {
                 break 'outer;
             }
             prev = list[idx];
-            if prev - start_pos > max_span {
-                continue 'outer;
-            }
         }
-        if prev - start_pos <= max_span {
-            count += 1;
+        // Keep only minimal intervals: if a later start_pos reaches the same end_pos,
+        // it strictly tightens the previous interval and replaces it.
+        if prev == prev_end {
+            prev_start = start_pos;
+        } else {
+            emit(prev_start, prev_end, &mut freq);
+            prev_start = start_pos;
+            prev_end = prev;
         }
     }
-    count
+    emit(prev_start, prev_end, &mut freq);
+    freq
 }
 
-/// Count valid unordered intervals picking one distinct position from each leaf such that
-/// `max(p) - min(p) - (k - 1) <= max_gaps`.
-fn count_unordered_intervals(lists: &[Vec<u32>], max_gaps: u32, idxs: &mut [usize]) -> u32 {
-    let k = lists.len();
-    let max_span = (k as u32 - 1).saturating_add(max_gaps);
-    for idx in idxs.iter_mut() {
-        *idx = 0;
+/// Compute Lucene 9.10 width-weighted frequency over minimal unordered intervals.
+///
+/// Each source group `g` supplies a consecutive block of `required[g]` distinct positions.
+/// Identical leaves are merged into one group with `required[g] > 1`; distinct sources
+/// (such as `Exact("cash")` and `Prefix("cas")`) stay in separate groups and may overlap
+/// on the same token position.
+fn score_unordered_intervals(
+    lists: &[Vec<u32>],
+    required: &[usize],
+    max_gaps: u32,
+    cursors: &mut [usize],
+) -> f64 {
+    let num_groups = lists.len();
+    let mut total_required = 0usize;
+    for g in 0..num_groups {
+        if lists[g].len() < required[g] {
+            return 0.0;
+        }
+        cursors[g] = 0;
+        total_required += required[g];
     }
-    let mut count = 0u32;
+
+    let mut prev_left: Option<u32> = None;
+    let mut prev_right: u32 = 0;
+    let mut freq = 0.0f64;
+
+    let emit = |pl: Option<u32>, pr: u32, freq: &mut f64| {
+        let Some(l) = pl else {
+            return;
+        };
+        let width = (pr - l + 1) as usize;
+        let gaps = width.saturating_sub(total_required);
+        if gaps <= max_gaps as usize {
+            let denom = width.saturating_sub(num_groups) + 1;
+            *freq += 1.0 / (denom.max(1) as f64);
+        }
+    };
 
     loop {
-        let mut min_i = 0usize;
-        let mut min_val = lists[0][idxs[0]];
-        let mut max_val = min_val;
+        let mut first = 0usize;
+        let mut left = lists[0][cursors[0]];
+        let mut first_right = lists[0][cursors[0] + required[0] - 1];
+        let mut right = first_right;
 
-        for i in 1..k {
-            let v = lists[i][idxs[i]];
-            if v < min_val {
-                min_val = v;
-                min_i = i;
+        for g in 1..num_groups {
+            let l = lists[g][cursors[g]];
+            let r = lists[g][cursors[g] + required[g] - 1];
+            if l < left || (l == left && r > first_right) {
+                first = g;
+                left = l;
+                first_right = r;
             }
-            if v > max_val {
-                max_val = v;
-            }
-        }
-
-        // Check if two leaves point to the exact same token position (e.g. duplicate term or overlapping prefix).
-        let mut duplicate_i: Option<usize> = None;
-        'dup: for i in 0..k {
-            let vi = lists[i][idxs[i]];
-            for j in (i + 1)..k {
-                if vi == lists[j][idxs[j]] {
-                    // Advance whichever of (i, j) has a next position; prefer advancing the one with smaller next pos.
-                    let next_i = lists[i].get(idxs[i] + 1).copied().unwrap_or(u32::MAX);
-                    let next_j = lists[j].get(idxs[j] + 1).copied().unwrap_or(u32::MAX);
-                    duplicate_i = Some(if next_i <= next_j { i } else { j });
-                    break 'dup;
-                }
+            if r > right {
+                right = r;
             }
         }
 
-        if let Some(advance_i) = duplicate_i {
-            idxs[advance_i] += 1;
-            if idxs[advance_i] >= lists[advance_i].len() {
-                break;
+        if prev_left != Some(left) {
+            if prev_left.is_some() && right != prev_right {
+                emit(prev_left, prev_right, &mut freq);
             }
-            continue;
+            prev_left = Some(left);
+            prev_right = right;
         }
 
-        if max_val - min_val <= max_span {
-            count += 1;
-        }
-
-        idxs[min_i] += 1;
-        if idxs[min_i] >= lists[min_i].len() {
+        cursors[first] += 1;
+        if cursors[first] + required[first] > lists[first].len() {
             break;
         }
     }
-    count
+
+    emit(prev_left, prev_right, &mut freq);
+    freq
 }
 
 #[cfg(test)]
@@ -453,28 +530,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ordered_intervals_gaps() {
+    fn ordered_intervals_width_scoring() {
         let lists = vec![vec![1, 10], vec![2, 15], vec![3, 18]];
-        assert_eq!(count_ordered_intervals(&lists, 0), 1); // [1,2,3]
-        assert_eq!(count_ordered_intervals(&lists, 6), 2); // [1,2,3] and [10,15,18] (span 8, gaps 6)
-        assert_eq!(count_ordered_intervals(&lists, 5), 1);
+        // [1,2,3] has gaps=0 -> 1.0; [10,15,18] has span=8, gaps=6 -> 1/7
+        let f0 = score_ordered_intervals(&lists, 0);
+        assert!((f0 - 1.0).abs() < 1e-9);
+        let f6 = score_ordered_intervals(&lists, 6);
+        assert!((f6 - (1.0 + 1.0 / 7.0)).abs() < 1e-9);
+        let f5 = score_ordered_intervals(&lists, 5);
+        assert!((f5 - 1.0).abs() < 1e-9);
     }
 
     #[test]
-    fn unordered_intervals_proximity() {
-        // "royalties" at 2, "license" at 5, "agreement" at 6 -> span = 6-2 = 4, gaps = 4 - 2 = 2
-        let lists = vec![vec![5, 40], vec![6, 50], vec![2, 60]];
+    fn unordered_intervals_tight_beats_wide() {
+        // Doc A: tight adjacent match (gaps=0) -> freq = 1.0
+        let tight = vec![vec![10], vec![11], vec![12]];
         let mut idxs = vec![0; 3];
-        assert_eq!(count_unordered_intervals(&lists, 1, &mut idxs), 0);
-        assert_eq!(count_unordered_intervals(&lists, 2, &mut idxs), 1);
+        let f_tight = score_unordered_intervals(&tight, &[1, 1, 1], 10, &mut idxs);
+        // Doc B: two wide matches with gaps=8 each -> freq = 2 * (1/9) = 0.222 < 1.0
+        let wide = vec![vec![1, 50], vec![5, 55], vec![11, 60]];
+        let f_wide = score_unordered_intervals(&wide, &[1, 1, 1], 10, &mut idxs);
+        assert!(f_tight > f_wide, "tight={f_tight} should beat wide={f_wide}");
     }
 
     #[test]
-    fn unordered_intervals_duplicate_term() {
-        // Same term appearing at positions 4 and 6: requires distinct positions -> gaps = 6-4-1 = 1
-        let lists = vec![vec![4, 6], vec![4, 6]];
+    fn unordered_intervals_duplicate_term_requires_distinct_positions() {
+        // Same term repeated twice: grouped into 1 source with required=2.
+        // At [4, 6]: width=3, gaps=1 -> rejected for max_gaps=0, accepted for max_gaps=1.
+        let lists = vec![vec![4, 6]];
+        let mut idxs = vec![0; 1];
+        assert_eq!(score_unordered_intervals(&lists, &[2], 0, &mut idxs), 0.0);
+        assert!(score_unordered_intervals(&lists, &[2], 1, &mut idxs) > 0.0);
+
+        // Adjacent duplicate at [4, 5]: width=2, num_groups=1 -> freq = 1/(2-1+1) = 0.5 -> score = 1/3
+        let adj = vec![vec![4, 5]];
+        let f = score_unordered_intervals(&adj, &[2], 0, &mut idxs);
+        assert!((f - 0.5).abs() < 1e-9);
+        let score = f / (1.0 + f);
+        assert!((score - (1.0 / 3.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn unordered_intervals_distinct_overlapping_sources_share_position() {
+        // Distinct sources (e.g. "cash" and "cas*") matching the same token at pos 4:
+        // width=1, num_groups=2 -> freq = 1 / max(1, 1 - 2 + 1) = 1.0 -> score = 0.5
+        let lists = vec![vec![4], vec![4]];
         let mut idxs = vec![0; 2];
-        assert_eq!(count_unordered_intervals(&lists, 0, &mut idxs), 0);
-        assert_eq!(count_unordered_intervals(&lists, 1, &mut idxs), 1);
+        let f = score_unordered_intervals(&lists, &[1, 1], 0, &mut idxs);
+        assert!((f - 1.0).abs() < 1e-9);
+        assert!((f / (1.0 + f) - 0.5).abs() < 1e-9);
     }
 }

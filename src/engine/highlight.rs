@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use tantivy::tokenizer::{TokenStream, Tokenizer};
 
-use crate::engine::query::HighlightSpec;
+use crate::engine::query::{HighlightPhrase, HighlightSpec};
 use crate::engine::tokenizer::Uax29Tokenizer;
 use crate::error::{AppError, Result};
 
@@ -231,7 +231,15 @@ struct Span {
     end: usize,
 }
 
-/// Tokenize ASCII/Unicode word spans with exact byte offsets and highlight matching terms/prefixes.
+struct TokSpan {
+    start: usize,
+    end: usize,
+    lower: String,
+}
+
+/// Tokenize ASCII/Unicode word spans with exact byte offsets and highlight matching
+/// standalone terms, prefixes, and exact/slop phrases without leaking stray single-word
+/// highlights from phrase-only queries.
 fn highlight_text(
     full_text: &str,
     field: &str,
@@ -250,22 +258,66 @@ fn highlight_text(
 
     let field_terms = spec.terms.get(field);
     let field_prefixes = spec.prefixes.get(field);
-    if field_terms.is_none() && field_prefixes.is_none() {
+    let field_phrases = spec.phrases.get(field);
+    if field_terms.is_none() && field_prefixes.is_none() && field_phrases.is_none() {
         return Vec::new();
     }
 
     // Collect matched token byte spans using the exact UAX #29 tokenizer used at index time.
     let mut matches: Vec<Span> = Vec::new();
     let mut tok = Uax29Tokenizer;
-    let mut stream = tok.token_stream(text);
-    while stream.advance() {
-        let t = stream.token();
-        let word = t.text.to_lowercase();
-        if is_matched_word(&word, field_terms, field_prefixes) {
-            matches.push(Span {
+
+    if let Some(phrases) = field_phrases.filter(|p| !p.is_empty()) {
+        // Phrase-aware pass: buffer tokens so phrases only highlight participating positions.
+        let mut tokens: Vec<TokSpan> = Vec::new();
+        let mut stream = tok.token_stream(text);
+        while stream.advance() {
+            let t = stream.token();
+            tokens.push(TokSpan {
                 start: t.offset_from,
                 end: t.offset_to,
+                lower: t.text.to_lowercase(),
             });
+        }
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+        let mut marked = vec![false; tokens.len()];
+
+        // 1. Standalone terms & prefixes (e.g. from non-phrase clauses in a bool/OR query).
+        if field_terms.is_some() || field_prefixes.is_some() {
+            for (idx, tk) in tokens.iter().enumerate() {
+                if is_matched_word(&tk.lower, field_terms, field_prefixes) {
+                    marked[idx] = true;
+                }
+            }
+        }
+
+        // 2. Ordered phrases (with optional slop / final prefix).
+        for phrase in phrases {
+            mark_phrase_matches(&tokens, phrase, &mut marked);
+        }
+
+        for (idx, is_hit) in marked.into_iter().enumerate() {
+            if is_hit {
+                matches.push(Span {
+                    start: tokens[idx].start,
+                    end: tokens[idx].end,
+                });
+            }
+        }
+    } else {
+        // Fast streaming path when no phrase matchers exist for this field.
+        let mut stream = tok.token_stream(text);
+        while stream.advance() {
+            let t = stream.token();
+            let word = t.text.to_lowercase();
+            if is_matched_word(&word, field_terms, field_prefixes) {
+                matches.push(Span {
+                    start: t.offset_from,
+                    end: t.offset_to,
+                });
+            }
         }
     }
 
@@ -311,6 +363,79 @@ fn highlight_text(
         }
     }
     fragments
+}
+
+fn mark_phrase_matches(tokens: &[TokSpan], phrase: &HighlightPhrase, marked: &mut [bool]) {
+    let m = phrase.terms.len();
+    if m == 0 || tokens.len() < m {
+        return;
+    }
+
+    let term_matches = |tok_lower: &str, idx_in_phrase: usize| -> bool {
+        let target = phrase.terms[idx_in_phrase].as_str();
+        if phrase.last_is_prefix && idx_in_phrase + 1 == m {
+            tok_lower.starts_with(target)
+        } else {
+            tok_lower == target
+        }
+    };
+
+    if phrase.slop == 0 {
+        for start in 0..=(tokens.len() - m) {
+            let mut ok = true;
+            for j in 0..m {
+                if !term_matches(&tokens[start + j].lower, j) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                for j in 0..m {
+                    marked[start + j] = true;
+                }
+            }
+        }
+        return;
+    }
+
+    // Ordered slop > 0: greedily match each subsequent phrase token within remaining gap budget.
+    let mut positions = Vec::with_capacity(m);
+    for start in 0..tokens.len() {
+        if !term_matches(&tokens[start].lower, 0) {
+            continue;
+        }
+        positions.clear();
+        positions.push(start);
+        let mut prev = start;
+        let mut gaps_used = 0usize;
+        let mut matched_all = true;
+
+        for j in 1..m {
+            let remaining = phrase.slop.saturating_sub(gaps_used);
+            let max_pos = (prev + 1 + remaining).min(tokens.len().saturating_sub(1));
+            let mut found = None;
+            for cand in (prev + 1)..=max_pos {
+                if term_matches(&tokens[cand].lower, j) {
+                    found = Some(cand);
+                    break;
+                }
+            }
+            if let Some(next_pos) = found {
+                gaps_used += next_pos - prev - 1;
+                prev = next_pos;
+                positions.push(next_pos);
+            } else {
+                matched_all = false;
+                break;
+            }
+        }
+
+        if matched_all {
+            for &p in &positions {
+                marked[p] = true;
+            }
+        }
+    }
 }
 
 fn is_matched_word(
@@ -493,4 +618,37 @@ fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
         idx += 1;
     }
     idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn phrase_highlight_does_not_leak_stray_single_words() {
+        let mut spec = HighlightSpec::default();
+        spec.add_phrase("text_content", vec!["gross".into(), "margin".into()], 0, false);
+
+        let req = HighlightRequest::from_es_value(&json!({
+            "fields": {
+                "text_content": {
+                    "fragment_size": 300,
+                    "number_of_fragments": 3,
+                    "pre_tags": ["<mark>"],
+                    "post_tags": ["</mark>"]
+                }
+            }
+        }))
+        .unwrap();
+
+        let src = json!({
+            "text_content": "Our gross revenue grew rapidly, while operating margin improved alongside gross margin expansion."
+        });
+        let hl = req.highlight_source(&src, &spec).unwrap();
+        let frag = &hl["text_content"][0];
+        assert!(frag.contains("<mark>gross</mark> <mark>margin</mark>"), "frag={frag}");
+        assert!(!frag.contains("Our <mark>gross</mark> revenue"), "stray gross highlighted: {frag}");
+        assert!(!frag.contains("operating <mark>margin</mark>"), "stray margin highlighted: {frag}");
+    }
 }

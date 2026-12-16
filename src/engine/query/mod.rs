@@ -1,3 +1,4 @@
+pub mod fast_range;
 pub mod function_score;
 pub mod intervals;
 
@@ -15,6 +16,7 @@ use tantivy::schema::IndexRecordOption;
 use tantivy::{DateTime, Index, Score, Term};
 
 use crate::engine::fast_field_cache::FastFieldCache;
+use crate::engine::query::fast_range::{FastFieldRangeQuery, FastRangeBounds};
 use crate::engine::query::function_score::compile_function_score;
 use crate::engine::query::intervals::{IntervalLeafTerm, IntervalsQuery};
 use crate::engine::schema::{
@@ -23,6 +25,14 @@ use crate::engine::schema::{
 };
 use crate::error::{AppError, Result};
 
+/// Ordered phrase matcher for highlighting (prevents highlighting stray single words).
+#[derive(Debug, Clone)]
+pub struct HighlightPhrase {
+    pub terms: Vec<String>,
+    pub slop: usize,
+    pub last_is_prefix: bool,
+}
+
 /// Highlight matchers extracted while compiling a query, keyed by field name.
 #[derive(Debug, Clone, Default)]
 pub struct HighlightSpec {
@@ -30,31 +40,47 @@ pub struct HighlightSpec {
     pub terms: BTreeMap<String, HashSet<String>>,
     /// Prefix strings (lowercased) per field.
     pub prefixes: BTreeMap<String, Vec<String>>,
-    /// Ordered exact phrases per field.
-    pub phrases: BTreeMap<String, Vec<Vec<String>>>,
+    /// Ordered phrases (with optional slop / trailing prefix) per field.
+    pub phrases: BTreeMap<String, Vec<HighlightPhrase>>,
 }
 
 impl HighlightSpec {
-    fn add_term(&mut self, field: &str, term: String) {
+    pub fn add_term(&mut self, field: &str, term: String) {
         self.terms
             .entry(field.to_string())
             .or_default()
             .insert(term);
     }
 
-    fn add_prefix(&mut self, field: &str, prefix: String) {
+    pub fn add_prefix(&mut self, field: &str, prefix: String) {
         let entry = self.prefixes.entry(field.to_string()).or_default();
         if !entry.contains(&prefix) {
             entry.push(prefix);
         }
     }
 
-    fn add_phrase(&mut self, field: &str, phrase: Vec<String>) {
-        if phrase.len() >= 2 {
+    pub fn add_phrase(
+        &mut self,
+        field: &str,
+        terms: Vec<String>,
+        slop: usize,
+        last_is_prefix: bool,
+    ) {
+        if terms.len() >= 2 {
             self.phrases
                 .entry(field.to_string())
                 .or_default()
-                .push(phrase);
+                .push(HighlightPhrase {
+                    terms,
+                    slop,
+                    last_is_prefix,
+                });
+        } else if let Some(single) = terms.into_iter().next() {
+            if last_is_prefix {
+                self.add_prefix(field, single);
+            } else {
+                self.add_term(field, single);
+            }
         }
     }
 }
@@ -145,7 +171,7 @@ pub(crate) fn compile_clause(
         "term" => compile_term(val, schema, filter_context, hl)?,
         "terms" => compile_terms(val, schema, filter_context)?,
         "ids" => compile_ids(val, schema)?,
-        "range" => compile_range(val, schema)?,
+        "range" => compile_range(val, schema, fast_field_cache)?,
         "exists" => compile_exists(val, schema)?,
         "prefix" => compile_prefix(val, schema, filter_context, hl)?,
         "wildcard" => compile_wildcard(val, schema, filter_context)?,
@@ -207,7 +233,9 @@ fn compile_bool(
         .as_object()
         .ok_or_else(|| AppError::Invalid("bool query must be an object".into()))?;
 
-    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    let mut must_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    let mut filter_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    let mut must_not_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     let mut should_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     let mut has_must_or_filter = false;
 
@@ -216,7 +244,7 @@ fn compile_bool(
             "must" => {
                 for item in clause_list(v) {
                     has_must_or_filter = true;
-                    clauses.push((
+                    must_clauses.push((
                         Occur::Must,
                         compile_clause(
                             item,
@@ -242,7 +270,7 @@ fn compile_bool(
                         runtime_error,
                         fast_field_cache,
                     )?;
-                    clauses.push((Occur::Must, Box::new(ConstScoreQuery::new(sub, 0.0))));
+                    filter_clauses.push((Occur::Must, Box::new(ConstScoreQuery::new(sub, 0.0))));
                 }
             }
             "must_not" => {
@@ -257,7 +285,7 @@ fn compile_bool(
                         runtime_error,
                         fast_field_cache,
                     )?;
-                    clauses.push((Occur::MustNot, sub));
+                    must_not_clauses.push((Occur::MustNot, sub));
                 }
             }
             "should" => {
@@ -284,6 +312,15 @@ fn compile_bool(
             }
         }
     }
+
+    // Place selective `must` clauses before `filter` clauses so Tantivy's intersection
+    // short-circuits empty segments before touching fast-field range filters.
+    let mut clauses = Vec::with_capacity(
+        must_clauses.len() + filter_clauses.len() + must_not_clauses.len() + should_clauses.len(),
+    );
+    clauses.extend(must_clauses);
+    clauses.extend(filter_clauses);
+    clauses.extend(must_not_clauses);
 
     let min_should = parse_min_should_match(
         obj.get("minimum_should_match"),
@@ -432,7 +469,11 @@ fn compile_ids(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
     Ok(Box::new(TermSetQuery::new(terms)))
 }
 
-fn compile_range(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
+fn compile_range(
+    val: &Value,
+    schema: &CompiledSchema,
+    fast_field_cache: Option<&Arc<FastFieldCache>>,
+) -> Result<Box<dyn Query>> {
     let (field_name, raw_v) = single_entry(val, "range")?;
     let obj = raw_v
         .as_object()
@@ -448,6 +489,123 @@ fn compile_range(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>>
     let Some(handle) = schema.field_handle(field_name) else {
         return Ok(Box::new(EmptyQuery));
     };
+
+    // Fast path: for fast-field Date / I64 / F64 fields, use FastFieldRangeQuery with
+    // O(1) segment min/max pruning + cached columnar checks instead of scanning thousands
+    // of inverted-index terms on every request.
+    if spec.fast {
+        match spec.kind {
+            FieldKind::Date => {
+                let lower = if let Some(v) = obj.get("gte") {
+                    Bound::Included(
+                        parse_date_value(v, false)
+                            .ok_or_else(|| AppError::Invalid(format!("invalid date range bound: {v}")))?,
+                    )
+                } else if let Some(v) = obj.get("gt") {
+                    Bound::Excluded(
+                        parse_date_value(v, true)
+                            .ok_or_else(|| AppError::Invalid(format!("invalid date range bound: {v}")))?,
+                    )
+                } else {
+                    Bound::Unbounded
+                };
+                let upper = if let Some(v) = obj.get("lte") {
+                    Bound::Included(
+                        parse_date_value(v, true)
+                            .ok_or_else(|| AppError::Invalid(format!("invalid date range bound: {v}")))?,
+                    )
+                } else if let Some(v) = obj.get("lt") {
+                    Bound::Excluded(
+                        parse_date_value(v, false)
+                            .ok_or_else(|| AppError::Invalid(format!("invalid date range bound: {v}")))?,
+                    )
+                } else {
+                    Bound::Unbounded
+                };
+                return Ok(Box::new(FastFieldRangeQuery::new(
+                    field_name.to_string(),
+                    handle,
+                    spec.indexed,
+                    FastRangeBounds::Date { lower, upper },
+                    boost.unwrap_or(1.0),
+                    fast_field_cache.cloned(),
+                )));
+            }
+            FieldKind::I64 => {
+                let lower = if let Some(v) = obj.get("gte") {
+                    Bound::Included(
+                        value_as_i64(v)
+                            .ok_or_else(|| AppError::Invalid(format!("invalid i64 range bound: {v}")))?,
+                    )
+                } else if let Some(v) = obj.get("gt") {
+                    Bound::Excluded(
+                        value_as_i64(v)
+                            .ok_or_else(|| AppError::Invalid(format!("invalid i64 range bound: {v}")))?,
+                    )
+                } else {
+                    Bound::Unbounded
+                };
+                let upper = if let Some(v) = obj.get("lte") {
+                    Bound::Included(
+                        value_as_i64(v)
+                            .ok_or_else(|| AppError::Invalid(format!("invalid i64 range bound: {v}")))?,
+                    )
+                } else if let Some(v) = obj.get("lt") {
+                    Bound::Excluded(
+                        value_as_i64(v)
+                            .ok_or_else(|| AppError::Invalid(format!("invalid i64 range bound: {v}")))?,
+                    )
+                } else {
+                    Bound::Unbounded
+                };
+                return Ok(Box::new(FastFieldRangeQuery::new(
+                    field_name.to_string(),
+                    handle,
+                    spec.indexed,
+                    FastRangeBounds::I64 { lower, upper },
+                    boost.unwrap_or(1.0),
+                    fast_field_cache.cloned(),
+                )));
+            }
+            FieldKind::F64 => {
+                let lower = if let Some(v) = obj.get("gte") {
+                    Bound::Included(
+                        value_as_f64(v)
+                            .ok_or_else(|| AppError::Invalid(format!("invalid f64 range bound: {v}")))?,
+                    )
+                } else if let Some(v) = obj.get("gt") {
+                    Bound::Excluded(
+                        value_as_f64(v)
+                            .ok_or_else(|| AppError::Invalid(format!("invalid f64 range bound: {v}")))?,
+                    )
+                } else {
+                    Bound::Unbounded
+                };
+                let upper = if let Some(v) = obj.get("lte") {
+                    Bound::Included(
+                        value_as_f64(v)
+                            .ok_or_else(|| AppError::Invalid(format!("invalid f64 range bound: {v}")))?,
+                    )
+                } else if let Some(v) = obj.get("lt") {
+                    Bound::Excluded(
+                        value_as_f64(v)
+                            .ok_or_else(|| AppError::Invalid(format!("invalid f64 range bound: {v}")))?,
+                    )
+                } else {
+                    Bound::Unbounded
+                };
+                return Ok(Box::new(FastFieldRangeQuery::new(
+                    field_name.to_string(),
+                    handle,
+                    spec.indexed,
+                    FastRangeBounds::F64 { lower, upper },
+                    boost.unwrap_or(1.0),
+                    fast_field_cache.cloned(),
+                )));
+            }
+            _ => {}
+        }
+    }
 
     let lower = if let Some(v) = obj.get("gte") {
         Bound::Included(build_range_bound_term(handle, spec.kind, v, false)?)
@@ -732,10 +890,7 @@ fn compile_match_phrase(
 
     if !filter_context {
         let phrase_words: Vec<String> = tokens.iter().map(|(_, t)| t.clone()).collect();
-        for w in &phrase_words {
-            hl.add_term(field_name, w.clone());
-        }
-        hl.add_phrase(field_name, phrase_words);
+        hl.add_phrase(field_name, phrase_words, slop as usize, false);
     }
 
     if tokens.len() == 1 {
@@ -795,13 +950,8 @@ fn compile_match_phrase_prefix(
     }
 
     if !filter_context {
-        for (i, (_, tok)) in tokens.iter().enumerate() {
-            if i + 1 == tokens.len() {
-                hl.add_prefix(field_name, tok.clone());
-            } else {
-                hl.add_term(field_name, tok.clone());
-            }
-        }
+        let phrase_words: Vec<String> = tokens.iter().map(|(_, t)| t.clone()).collect();
+        hl.add_phrase(field_name, phrase_words, 0, true);
     }
 
     if tokens.len() == 1 {
@@ -1016,11 +1166,12 @@ fn compile_intervals(
 
         if !filter_context {
             let words: Vec<String> = tokens.iter().map(|(_, t)| t.clone()).collect();
-            for w in &words {
-                hl.add_term(field_name, w.clone());
-            }
             if ordered && max_gaps == 0 {
-                hl.add_phrase(field_name, words);
+                hl.add_phrase(field_name, words, 0, false);
+            } else {
+                for w in words {
+                    hl.add_term(field_name, w);
+                }
             }
         }
 
@@ -1097,6 +1248,11 @@ fn compile_intervals(
                 .as_object()
                 .ok_or_else(|| AppError::Invalid("interval leaf must be an object".into()))?;
             if let Some(m) = item_obj.get("match").and_then(|v| v.as_object()) {
+                if m.keys().any(|k| k != "query") {
+                    return Err(AppError::Invalid(
+                        "all_of match leaves accept only query text".into(),
+                    ));
+                }
                 let qs = m
                     .get("query")
                     .and_then(|v| v.as_str())
@@ -1159,7 +1315,7 @@ fn compile_nested(
     runtime_error: &Arc<Mutex<Option<String>>>,
     fast_field_cache: Option<&Arc<FastFieldCache>>,
 ) -> Result<Box<dyn Query>> {
-    // Nested objects are flattened into parent dotted fields.
+    // Nested objects are flattened into parent dotted fields (matching blevecloud & modeledge-go).
     let obj = val
         .as_object()
         .ok_or_else(|| AppError::Invalid("nested query must be an object".into()))?;
@@ -1225,17 +1381,7 @@ fn compile_query_string(
     }
 
     if !filter_context {
-        if let Some(df) = default_field_name {
-            let analyzer = schema
-                .field_spec(df)
-                .and_then(|s| s.analyzer.as_deref())
-                .unwrap_or("standard");
-            for (_, tok) in analyze_terms(index, analyzer, raw_query) {
-                if !matches!(tok.as_str(), "and" | "or" | "not") {
-                    hl.add_term(df, tok);
-                }
-            }
-        }
+        extract_query_string_highlights(raw_query, default_field_name, schema, index, hl);
     }
 
     let mut parser = QueryParser::for_index(index, default_fields);
@@ -1250,6 +1396,164 @@ fn compile_query_string(
 
     let (parsed, _errs) = parser.parse_query_lenient(raw_query);
     Ok(apply_boost(parsed, boost))
+}
+
+fn extract_query_string_highlights(
+    raw_query: &str,
+    default_field: Option<&str>,
+    schema: &CompiledSchema,
+    index: &Index,
+    hl: &mut HighlightSpec,
+) {
+    let bytes = raw_query.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut next_negated = false;
+
+    while i < len {
+        // Skip whitespace and grouping parens
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'(' || bytes[i] == b')') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+
+        // Check leading +/- sign
+        let mut negated = next_negated;
+        next_negated = false;
+        if bytes[i] == b'-' {
+            negated = true;
+            i += 1;
+        } else if bytes[i] == b'+' {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+
+        // Check for optional `field:` prefix before either a quoted phrase or bare token.
+        let mut field_override: Option<&str> = None;
+        if bytes[i] != b'"' {
+            let start = i;
+            while i < len
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'('
+                && bytes[i] != b')'
+                && bytes[i] != b'"'
+                && bytes[i] != b':'
+            {
+                i += 1;
+            }
+            if i < len && bytes[i] == b':' {
+                let cand = &raw_query[start..i];
+                if schema.field_spec(cand).is_some() {
+                    field_override = Some(cand);
+                }
+                i += 1; // consume ':'
+            } else {
+                // Plain unquoted token `raw_query[start..i]`
+                let tok_str = &raw_query[start..i];
+                if tok_str == "NOT" {
+                    next_negated = true;
+                    continue;
+                }
+                if matches!(tok_str, "AND" | "OR") || tok_str.is_empty() {
+                    continue;
+                }
+                if !negated {
+                    if let Some(target_field) = default_field {
+                        add_qs_token_highlight(tok_str, target_field, schema, index, hl);
+                    }
+                }
+                continue;
+            }
+        }
+
+        if i >= len {
+            break;
+        }
+
+        let target_field = field_override.or(default_field);
+
+        if bytes[i] == b'"' {
+            i += 1; // opening quote
+            let qstart = i;
+            while i < len && bytes[i] != b'"' {
+                i += 1;
+            }
+            let phrase_text = &raw_query[qstart..i];
+            if i < len && bytes[i] == b'"' {
+                i += 1; // closing quote
+            }
+            // Optional ~slop suffix after closing quote
+            let mut slop = 0usize;
+            if i < len && bytes[i] == b'~' {
+                i += 1;
+                let sstart = i;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if let Ok(s) = raw_query[sstart..i].parse::<usize>() {
+                    slop = s;
+                }
+            }
+            if !negated {
+                if let Some(tf) = target_field {
+                    let analyzer = schema
+                        .field_spec(tf)
+                        .and_then(|s| s.analyzer.as_deref())
+                        .unwrap_or("standard");
+                    let words: Vec<String> = analyze_terms(index, analyzer, phrase_text)
+                        .into_iter()
+                        .map(|(_, t)| t)
+                        .collect();
+                    hl.add_phrase(tf, words, slop, false);
+                }
+            }
+        } else {
+            let tstart = i;
+            while i < len
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'('
+                && bytes[i] != b')'
+                && bytes[i] != b'"'
+            {
+                i += 1;
+            }
+            let tok_str = &raw_query[tstart..i];
+            if !negated && !tok_str.is_empty() {
+                if let Some(tf) = target_field {
+                    add_qs_token_highlight(tok_str, tf, schema, index, hl);
+                }
+            }
+        }
+    }
+}
+
+fn add_qs_token_highlight(
+    raw_tok: &str,
+    field: &str,
+    schema: &CompiledSchema,
+    index: &Index,
+    hl: &mut HighlightSpec,
+) {
+    // Strip optional boost suffix `^2.0`
+    let base = raw_tok.split('^').next().unwrap_or(raw_tok);
+    if let Some(prefix) = base.strip_suffix('*') {
+        let p = prefix.trim().to_lowercase();
+        if !p.is_empty() && !p.contains('*') && !p.contains('?') {
+            hl.add_prefix(field, p);
+        }
+        return;
+    }
+    let analyzer = schema
+        .field_spec(field)
+        .and_then(|s| s.analyzer.as_deref())
+        .unwrap_or("standard");
+    for (_, tok) in analyze_terms(index, analyzer, base) {
+        hl.add_term(field, tok);
+    }
 }
 
 fn build_exact_term(
