@@ -1,14 +1,15 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::{DateTime as ChronoDateTime, Utc};
 use serde_json::{json, Map, Value};
 use tantivy::collector::{Collector, Count, SegmentCollector, TopDocs};
-use tantivy::query::Query;
+use tantivy::query::{EnableScoring, Query};
 use tantivy::schema::Value as TantivyValue;
 use tantivy::{
-    DocAddress, DocId, Score, Searcher, SegmentOrdinal, SegmentReader, TantivyDocument,
+    DocAddress, DocId, Executor, Score, Searcher, SegmentOrdinal, SegmentReader, TantivyDocument,
     TantivyError,
 };
 
@@ -633,6 +634,34 @@ impl SearchHit {
     }
 }
 
+/// Per-phase execution timings captured during single-index hit execution.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HitPhaseTimings {
+    pub search_ms: u64,
+    pub hydrate_ms: u64,
+}
+
+/// Runs a Tantivy collector using `executor` when provided (multi-threaded segment fan-out)
+/// or falls back to the index's default single-threaded executor.
+pub fn run_search_with_executor<C: Collector>(
+    searcher: &Searcher,
+    query: &dyn Query,
+    collector: &C,
+    executor: Option<&Executor>,
+) -> tantivy::Result<C::Fruit> {
+    match executor {
+        Some(exec) => {
+            let enabled_scoring = if collector.requires_scoring() {
+                EnableScoring::enabled_from_searcher(searcher)
+            } else {
+                EnableScoring::disabled_from_searcher(searcher)
+            };
+            searcher.search_with_executor(query, collector, exec, enabled_scoring)
+        }
+        None => searcher.search(query, collector),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn execute_single_index_hits(
     searcher: &Searcher,
@@ -653,8 +682,53 @@ pub fn execute_single_index_hits(
     collapse: Option<&CollapseSpec>,
     fast_field_cache: Option<&Arc<FastFieldCache>>,
 ) -> Result<(Vec<SearchHit>, u64, Option<f64>)> {
+    let (hits, total, max_score, _) = execute_single_index_hits_timed(
+        searcher,
+        schema,
+        index_name,
+        query,
+        from,
+        size,
+        track_total_hits,
+        track_scores,
+        force_scoring_for_filter,
+        sort_specs,
+        has_explicit_sort,
+        search_after,
+        source_filter,
+        hl_req,
+        hl_spec,
+        collapse,
+        fast_field_cache,
+        None,
+    )?;
+    Ok((hits, total, max_score))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_single_index_hits_timed(
+    searcher: &Searcher,
+    schema: &CompiledSchema,
+    index_name: &str,
+    query: &dyn Query,
+    from: usize,
+    size: usize,
+    track_total_hits: bool,
+    track_scores: bool,
+    force_scoring_for_filter: bool,
+    sort_specs: &[SortSpec],
+    has_explicit_sort: bool,
+    search_after: Option<&[SortValue]>,
+    source_filter: &SourceFilter,
+    hl_req: Option<&HighlightRequest>,
+    hl_spec: Option<&HighlightSpec>,
+    collapse: Option<&CollapseSpec>,
+    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    executor: Option<&Executor>,
+) -> Result<(Vec<SearchHit>, u64, Option<f64>, HitPhaseTimings)> {
     if let Some(col_spec) = collapse {
-        return execute_collapsed_single_index(
+        let t0 = Instant::now();
+        let (hits, total, max_score) = execute_collapsed_single_index(
             searcher,
             schema,
             index_name,
@@ -670,20 +744,31 @@ pub fn execute_single_index_hits(
             hl_spec,
             col_spec,
             fast_field_cache,
-        );
+        )?;
+        let timings = HitPhaseTimings {
+            search_ms: t0.elapsed().as_millis() as u64,
+            hydrate_ms: 0,
+        };
+        return Ok((hits, total, max_score, timings));
     }
 
     if size == 0 {
+        let t_search = Instant::now();
         let total = if track_total_hits {
             if force_scoring_for_filter {
-                searcher.search(query, &ScoringCollector(Count))? as u64
+                run_search_with_executor(searcher, query, &ScoringCollector(Count), executor)?
+                    as u64
             } else {
-                searcher.search(query, &Count)? as u64
+                run_search_with_executor(searcher, query, &Count, executor)? as u64
             }
         } else {
             0
         };
-        return Ok((Vec::new(), total, None));
+        let timings = HitPhaseTimings {
+            search_ms: t_search.elapsed().as_millis() as u64,
+            hydrate_ms: 0,
+        };
+        return Ok((Vec::new(), total, None, timings));
     }
 
     let is_pure_score_desc = sort_specs.len() == 1
@@ -694,18 +779,28 @@ pub fn execute_single_index_hits(
     // When track_total_hits == false, TopDocs runs WITHOUT Count, enabling Tantivy Block-Max WAND!
     if is_pure_score_desc {
         let limit = from + size;
+        let t_search = Instant::now();
         let (top_docs, total): (Vec<(Score, DocAddress)>, u64) = if track_total_hits {
-            let (td, cnt) = searcher.search(
+            let (td, cnt) = run_search_with_executor(
+                searcher,
                 query,
                 &(TopDocs::with_limit(limit).order_by_score(), Count),
+                executor,
             )?;
             (td, cnt as u64)
         } else {
-            let td = searcher.search(query, &TopDocs::with_limit(limit).order_by_score())?;
+            let td = run_search_with_executor(
+                searcher,
+                query,
+                &TopDocs::with_limit(limit).order_by_score(),
+                executor,
+            )?;
             let cnt = td.len() as u64;
             (td, cnt)
         };
+        let search_ms = t_search.elapsed().as_millis() as u64;
 
+        let t_hydrate = Instant::now();
         let max_score = top_docs.first().map(|(s, _)| *s as f64);
         let mut hits = Vec::with_capacity(size.min(top_docs.len()));
         for (score, addr) in top_docs.into_iter().skip(from).take(size) {
@@ -728,7 +823,16 @@ pub fn execute_single_index_hits(
                 None,
             )?);
         }
-        return Ok((hits, total, max_score));
+        let hydrate_ms = t_hydrate.elapsed().as_millis() as u64;
+        return Ok((
+            hits,
+            total,
+            max_score,
+            HitPhaseTimings {
+                search_ms,
+                hydrate_ms,
+            },
+        ));
     }
 
     // General path: explicit sort, multi-field sort, `track_scores`, and/or `search_after`.
@@ -747,8 +851,12 @@ pub fn execute_single_index_hits(
         compute_score,
         fast_field_cache: fast_field_cache.cloned(),
     };
-    let (candidates, total_matches, max_score) = searcher.search(query, &collector)?;
+    let t_search = Instant::now();
+    let (candidates, total_matches, max_score) =
+        run_search_with_executor(searcher, query, &collector, executor)?;
+    let search_ms = t_search.elapsed().as_millis() as u64;
 
+    let t_hydrate = Instant::now();
     let mut hits = Vec::with_capacity(size.min(candidates.len()));
     for cand in candidates.into_iter().skip(from).take(size) {
         let hit_score = if expose_score {
@@ -775,8 +883,17 @@ pub fn execute_single_index_hits(
             None,
         )?);
     }
+    let hydrate_ms = t_hydrate.elapsed().as_millis() as u64;
 
-    Ok((hits, total_matches, max_score))
+    Ok((
+        hits,
+        total_matches,
+        max_score,
+        HitPhaseTimings {
+            search_ms,
+            hydrate_ms,
+        },
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -8,7 +10,7 @@ use serde_json::{Map, Value};
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{AllQuery, TermQuery};
 use tantivy::schema::{IndexRecordOption, Value as TantivyValue};
-use tantivy::{Index, IndexReader, ReloadPolicy, Searcher, TantivyDocument, Term};
+use tantivy::{Executor, Index, IndexReader, ReloadPolicy, Searcher, TantivyDocument, Term};
 use tokio::sync::RwLock;
 
 use crate::config::WriterConfig;
@@ -16,16 +18,64 @@ use crate::engine::agg::{execute_aggregations, execute_aggregations_with_count};
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::highlight::HighlightRequest;
 use crate::engine::query::function_score::MinScoreQuery;
-use crate::engine::query::{compile_es_query, compile_es_query_with_cache, CompiledQuery};
+use crate::engine::query::{compile_es_query_with_cache, CompiledQuery};
 use crate::engine::schema::{register_analyzers, CompiledSchema, IndexSchemaSpec};
 use crate::engine::search::{
-    execute_single_index_hits, CollapseSpec, ScoringCollector, SearchHit, SortSpec, SortValue,
-    SourceFilter,
+    execute_single_index_hits_timed, run_search_with_executor, CollapseSpec, ScoringCollector,
+    SearchHit, SortSpec, SortValue, SourceFilter,
 };
 use crate::engine::writer::{GroupCommitWriter, RefreshPolicy, WriteOp};
 use crate::error::{AppError, Result};
 
 pub const META_FILE_NAME: &str = "tantivy_server_meta.json";
+
+const DEFAULT_SLOW_QUERY_MS: u64 = 200;
+
+fn slow_query_threshold_ms() -> u64 {
+    static THRESHOLD: OnceLock<u64> = OnceLock::new();
+    *THRESHOLD.get_or_init(|| {
+        std::env::var("TANTIVY_SERVER_SLOW_QUERY_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_SLOW_QUERY_MS)
+    })
+}
+
+fn shared_search_executor() -> Option<Executor> {
+    static EXEC: OnceLock<Option<Executor>> = OnceLock::new();
+    EXEC.get_or_init(|| {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        if cpus <= 1 {
+            return None;
+        }
+        Executor::multi_thread(cpus.clamp(2, 8), "tantivy-search-").ok()
+    })
+    .clone()
+}
+
+fn adaptive_multithread_limit() -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    (cpus / 2).max(1)
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl InFlightGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> (Self, usize) {
+        let active = counter.fetch_add(1, Ordering::AcqRel) + 1;
+        (Self(Arc::clone(counter)), active)
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexMetadata {
@@ -91,6 +141,7 @@ pub struct ManagedIndex {
     writer_cfg: WriterConfig,
     meta: RwLock<IndexMetadata>,
     handle: RwLock<Option<OpenHandle>>,
+    in_flight_searches: Arc<AtomicUsize>,
 }
 
 impl ManagedIndex {
@@ -101,7 +152,7 @@ impl ManagedIndex {
         let handle = if meta.closed {
             None
         } else {
-            Some(open_handle(&dir, &writer_cfg)?)
+            Some(open_handle(&dir, &schema, &writer_cfg)?)
         };
         Ok(Self {
             name,
@@ -110,6 +161,7 @@ impl ManagedIndex {
             writer_cfg,
             meta: RwLock::new(meta),
             handle: RwLock::new(handle),
+            in_flight_searches: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -120,7 +172,7 @@ impl ManagedIndex {
         writer_cfg: WriterConfig,
     ) -> Result<Self> {
         let name = meta.name.clone();
-        let handle = open_handle(&dir, &writer_cfg)?;
+        let handle = open_handle(&dir, &schema, &writer_cfg)?;
         Ok(Self {
             name,
             dir,
@@ -128,6 +180,7 @@ impl ManagedIndex {
             writer_cfg,
             meta: RwLock::new(meta),
             handle: RwLock::new(Some(handle)),
+            in_flight_searches: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -168,7 +221,7 @@ impl ManagedIndex {
     pub async fn open(&self) -> Result<IndexInfo> {
         let mut handle_guard = self.handle.write().await;
         if handle_guard.is_none() {
-            let opened = open_handle(&self.dir, &self.writer_cfg)?;
+            let opened = open_handle(&self.dir, &self.schema, &self.writer_cfg)?;
             *handle_guard = Some(opened);
             let mut meta = self.meta.write().await;
             meta.closed = false;
@@ -259,6 +312,18 @@ impl ManagedIndex {
             h.index.clone(),
             Arc::clone(&h.fast_field_cache),
         ))
+    }
+
+    /// Returns `(hits, misses, cached_entries)` for this index's `FastFieldCache`, if open.
+    pub async fn fast_field_cache_stats(&self) -> Option<(u64, u64, usize)> {
+        let guard = self.handle.read().await;
+        guard.as_ref().map(|h| {
+            (
+                h.fast_field_cache.hit_count(),
+                h.fast_field_cache.miss_count(),
+                h.fast_field_cache.len(),
+            )
+        })
     }
 
     pub async fn get_document(&self, id: &str) -> Result<Option<Value>> {
@@ -497,44 +562,89 @@ impl ManagedIndex {
     }
 
     pub async fn delete_by_query(&self, query_val: &Value, refresh: RefreshPolicy) -> Result<u64> {
-        let (searcher, index) = self.searcher_and_index().await?;
-        let compiled = compile_es_query(query_val, &self.schema, &index)?;
-        let count = if query_needs_scoring_for_filter(Some(query_val)) {
-            searcher.search(&*compiled.query, &ScoringCollector(Count))? as u64
-        } else {
-            searcher.search(&*compiled.query, &Count)? as u64
-        };
-        compiled.check_runtime_error()?;
+        let (searcher, index, fast_field_cache) = self.searcher_index_and_cache().await?;
+        let schema = Arc::clone(&self.schema);
+        let query_owned = query_val.clone();
+        let (count, delete_query) = tokio::task::spawn_blocking(
+            move || -> Result<(u64, Box<dyn tantivy::query::Query>)> {
+                let compiled = compile_es_query_with_cache(
+                    &query_owned,
+                    &schema,
+                    &index,
+                    Some(fast_field_cache),
+                )?;
+                let count = if query_needs_scoring_for_filter(Some(&query_owned)) {
+                    searcher.search(&*compiled.query, &ScoringCollector(Count))? as u64
+                } else {
+                    searcher.search(&*compiled.query, &Count)? as u64
+                };
+                compiled.check_runtime_error()?;
+                Ok((count, compiled.query))
+            },
+        )
+        .await
+        .map_err(|e| AppError::Internal(format!("delete_by_query task panicked: {e}")))??;
+
         if count > 0 {
             let writer = self.clone_writer().await?;
             writer
-                .apply(
-                    vec![WriteOp::DeleteQuery {
-                        query: compiled.query,
-                    }],
-                    refresh,
-                )
+                .apply(vec![WriteOp::DeleteQuery { query: delete_query }], refresh)
                 .await?;
         }
         Ok(count)
     }
 
     pub async fn count(&self, query_val: Option<&Value>) -> Result<u64> {
-        let (searcher, index) = self.searcher_and_index().await?;
-        let count = match query_val {
-            Some(q) => {
-                let compiled = compile_es_query(q, &self.schema, &index)?;
-                let c = if query_needs_scoring_for_filter(Some(q)) {
-                    searcher.search(&*compiled.query, &ScoringCollector(Count))? as u64
-                } else {
-                    searcher.search(&*compiled.query, &Count)? as u64
-                };
-                compiled.check_runtime_error()?;
-                c
-            }
-            None => searcher.search(&AllQuery, &Count)? as u64,
-        };
-        Ok(count)
+        let (searcher, index, fast_field_cache) = self.searcher_index_and_cache().await?;
+        let schema = Arc::clone(&self.schema);
+        let query_owned = query_val.cloned();
+        let in_flight = Arc::clone(&self.in_flight_searches);
+        tokio::task::spawn_blocking(move || -> Result<u64> {
+            let (_guard, active) = InFlightGuard::enter(&in_flight);
+            let exec_opt = if active <= adaptive_multithread_limit()
+                && searcher.segment_readers().len() > 1
+            {
+                shared_search_executor()
+            } else {
+                None
+            };
+            let count = match &query_owned {
+                Some(q) => {
+                    let compiled = compile_es_query_with_cache(
+                        q,
+                        &schema,
+                        &index,
+                        Some(fast_field_cache),
+                    )?;
+                    let c = if query_needs_scoring_for_filter(Some(q)) {
+                        run_search_with_executor(
+                            &searcher,
+                            &*compiled.query,
+                            &ScoringCollector(Count),
+                            exec_opt.as_ref(),
+                        )? as u64
+                    } else {
+                        run_search_with_executor(
+                            &searcher,
+                            &*compiled.query,
+                            &Count,
+                            exec_opt.as_ref(),
+                        )? as u64
+                    };
+                    compiled.check_runtime_error()?;
+                    c
+                }
+                None => run_search_with_executor(
+                    &searcher,
+                    &AllQuery,
+                    &Count,
+                    exec_opt.as_ref(),
+                )? as u64,
+            };
+            Ok(count)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("count task panicked: {e}")))?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -556,6 +666,7 @@ impl ManagedIndex {
         let (searcher, index, fast_field_cache) = self.searcher_index_and_cache().await?;
         let schema = Arc::clone(&self.schema);
         let index_name = self.name.clone();
+        let in_flight = Arc::clone(&self.in_flight_searches);
         let query_owned = query_val.cloned();
         let sort_owned = sort_raw.cloned();
         let search_after_owned = search_after_raw.map(|s| s.to_vec());
@@ -566,6 +677,20 @@ impl ManagedIndex {
 
         // Offload CPU-bound Tantivy search execution to Tokio's blocking pool.
         tokio::task::spawn_blocking(move || {
+            let t_total = Instant::now();
+            let (_guard, active_searches) = InFlightGuard::enter(&in_flight);
+            let num_segments = searcher.segment_readers().len();
+            // Use the multi-thread segment executor when concurrency is low so a single
+            // query fans out across CPU cores; fall back to single-thread per-query execution
+            // under high concurrency to prevent Rayon queue head-of-line blocking.
+            let exec_opt = if active_searches <= adaptive_multithread_limit() && num_segments > 1 {
+                shared_search_executor()
+            } else {
+                None
+            };
+            let parallel_segments = exec_opt.is_some();
+
+            let t_compile = Instant::now();
             let compiled = match &query_owned {
                 Some(q) => compile_es_query_with_cache(
                     q,
@@ -615,6 +740,7 @@ impl ManagedIndex {
                 Some(c) if !c.is_null() => Some(CollapseSpec::from_es(c, size, &schema)?),
                 _ => None,
             };
+            let compile_ms = t_compile.elapsed().as_millis() as u64;
 
             // Fast single-pass path for aggregation-only queries (`size: 0` + `aggs` without
             // `collapse`): avoid scanning the index twice (once for `Count`, once for `aggs`).
@@ -622,6 +748,7 @@ impl ManagedIndex {
                 && collapse_spec.is_none()
                 && aggs_owned.as_ref().map_or(false, |a| !a.is_empty())
             {
+                let t_aggs = Instant::now();
                 let aggs_map = aggs_owned.as_ref().unwrap();
                 let (aggs, total) = execute_aggregations_with_count(
                     aggs_map,
@@ -635,15 +762,39 @@ impl ManagedIndex {
                     Some(&fast_field_cache),
                     track_total_hits,
                 )?;
+                let aggs_ms = t_aggs.elapsed().as_millis() as u64;
                 if let Ok(mut guard) = compiled.runtime_error.lock() {
                     if let Some(msg) = guard.take() {
                         return Err(AppError::Invalid(msg));
                     }
                 }
+                let total_ms = t_total.elapsed().as_millis() as u64;
+                if total_ms >= slow_query_threshold_ms() {
+                    tracing::warn!(
+                        index = %index_name,
+                        total_ms,
+                        compile_ms,
+                        search_ms = 0u64,
+                        hydrate_ms = 0u64,
+                        aggs_ms,
+                        total_hits = total,
+                        returned_hits = 0usize,
+                        segments = num_segments,
+                        active_searches,
+                        parallel_segments = false,
+                        track_total_hits,
+                        has_sort = has_explicit_sort,
+                        has_highlight = hl_req.is_some(),
+                        has_aggs = true,
+                        ff_cache_hits = fast_field_cache.hit_count(),
+                        ff_cache_misses = fast_field_cache.miss_count(),
+                        "slow search query"
+                    );
+                }
                 return Ok((Vec::new(), total, None, Some(aggs), sort_specs));
             }
 
-            let (hits, total, max_score) = execute_single_index_hits(
+            let (hits, total, max_score, hit_timings) = execute_single_index_hits_timed(
                 &searcher,
                 &schema,
                 &index_name,
@@ -661,6 +812,7 @@ impl ManagedIndex {
                 Some(&compiled.highlight),
                 collapse_spec.as_ref(),
                 Some(&fast_field_cache),
+                exec_opt.as_ref(),
             )?;
 
             if let Ok(mut guard) = compiled.runtime_error.lock() {
@@ -669,6 +821,7 @@ impl ManagedIndex {
                 }
             }
 
+            let t_aggs = Instant::now();
             let aggs = match &aggs_owned {
                 Some(a) if !a.is_empty() => Some(execute_aggregations(
                     a,
@@ -683,11 +836,36 @@ impl ManagedIndex {
                 )?),
                 _ => None,
             };
+            let aggs_ms = t_aggs.elapsed().as_millis() as u64;
 
             if let Ok(mut guard) = compiled.runtime_error.lock() {
                 if let Some(msg) = guard.take() {
                     return Err(AppError::Invalid(msg));
                 }
+            }
+
+            let total_ms = t_total.elapsed().as_millis() as u64;
+            if total_ms >= slow_query_threshold_ms() {
+                tracing::warn!(
+                    index = %index_name,
+                    total_ms,
+                    compile_ms,
+                    search_ms = hit_timings.search_ms,
+                    hydrate_ms = hit_timings.hydrate_ms,
+                    aggs_ms,
+                    total_hits = total,
+                    returned_hits = hits.len(),
+                    segments = num_segments,
+                    active_searches,
+                    parallel_segments,
+                    track_total_hits,
+                    has_sort = has_explicit_sort,
+                    has_highlight = hl_req.is_some(),
+                    has_aggs = aggs_owned.as_ref().is_some_and(|a| !a.is_empty()),
+                    ff_cache_hits = fast_field_cache.hit_count(),
+                    ff_cache_misses = fast_field_cache.miss_count(),
+                    "slow search query"
+                );
             }
 
             Ok((hits, total, max_score, aggs, sort_specs))
@@ -715,7 +893,11 @@ pub fn query_needs_scoring_for_filter(raw: Option<&Value>) -> bool {
     }
 }
 
-fn open_handle(dir: &Path, writer_cfg: &WriterConfig) -> Result<OpenHandle> {
+fn open_handle(
+    dir: &Path,
+    schema: &Arc<CompiledSchema>,
+    writer_cfg: &WriterConfig,
+) -> Result<OpenHandle> {
     let index = Index::open_in_dir(dir)?;
     register_analyzers(&index);
     let reader = index
@@ -723,6 +905,20 @@ fn open_handle(dir: &Path, writer_cfg: &WriterConfig) -> Result<OpenHandle> {
         .reload_policy(ReloadPolicy::Manual)
         .try_into()?;
     let fast_field_cache = Arc::new(FastFieldCache::new());
+    // Pre-warm numeric and date fast-field columns in a background thread so startup
+    // remains instant while avoiding cold `BlockwiseLinear` footer opens on first queries.
+    {
+        let warm_searcher = reader.searcher();
+        let warm_cache = Arc::clone(&fast_field_cache);
+        let warm_schema = Arc::clone(schema);
+        if !warm_searcher.segment_readers().is_empty() {
+            let _ = std::thread::Builder::new()
+                .name("tantivy-ff-warm".to_string())
+                .spawn(move || {
+                    warm_cache.warm_numeric_and_date_fields(&warm_searcher, &warm_schema);
+                });
+        }
+    }
     let writer = GroupCommitWriter::spawn(
         index.clone(),
         reader.clone(),

@@ -1,25 +1,23 @@
-use std::ops::Bound;
+use std::fmt;
+use std::ops::{Bound, RangeInclusive};
 use std::sync::Arc;
 
-use tantivy::columnar::{Cardinality, Column};
+use tantivy::columnar::{Cardinality, Column, MonotonicallyMappableToU64};
 use tantivy::query::{
-    EmptyScorer, EnableScoring, Explanation, Query, RangeQuery, Scorer, Weight,
+    AllScorer, ConstScorer, EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight,
 };
-use tantivy::schema::Field;
-use tantivy::{DateTime, DocId, DocSet, Score, SegmentReader, Term, TERMINATED};
-
-use crate::engine::fast_field_cache::{
-    CachedBitset, FastFieldCache, RangeBitsetKey, RangeBoundKey,
+use tantivy::{
+    DateTime, DocId, DocSet, Score, SeekDangerResult, SegmentReader, TantivyError, TERMINATED,
 };
 
-const MIN_DOCS_FOR_RANGE_BITSET: u32 = 10_000;
+use crate::engine::fast_field_cache::FastFieldCache;
 
+const DEFAULT_FETCH_HORIZON: u32 = 128;
+const MAX_FETCH_HORIZON: u32 = 100_000;
+
+/// Typed range bounds for a cached fast-field range query.
 #[derive(Debug, Clone)]
-pub enum FastRangeBounds {
-    Date {
-        lower: Bound<DateTime>,
-        upper: Bound<DateTime>,
-    },
+pub enum CachedRangeBounds {
     I64 {
         lower: Bound<i64>,
         upper: Bound<i64>,
@@ -28,985 +26,708 @@ pub enum FastRangeBounds {
         lower: Bound<f64>,
         upper: Bound<f64>,
     },
+    Date {
+        lower: Bound<DateTime>,
+        upper: Bound<DateTime>,
+    },
 }
 
-/// Fast-field backed range query using `FastFieldCache` + O(1) segment min/max pruning.
-///
-/// Why this exists: Tantivy's default inverted-index `RangeQuery` walks the FST term
-/// dictionary and merges thousands of posting lists into a segment-wide bitset on every
-/// request. For broad date filters (e.g. `filing_date >= 5y ago` or the cache-busting
-/// `filing_date <= 2099-01-XX`), this builds a 100M-doc bitset before intersecting with
-/// a selective phrase/term query.
-///
-/// Instead, per segment:
-/// 1. Disjoint `[seg_min, seg_max]` -> `EmptyScorer` (O(1)).
-/// 2. Fully covered `[seg_min, seg_max]` on a `Cardinality::Full` column -> `AllDocsScorer` (O(1)).
-/// 3. Narrow range (< 2% of segment span) on an indexed field -> delegates to inverted `RangeQuery`.
-/// 4. Broad partial overlap -> lazy columnar `seek(doc)` with `size_hint = max_doc` so
-///    `BooleanQuery` always drives from selective text/term clauses and only probes matched docs.
-#[derive(Debug, Clone)]
-pub struct FastFieldRangeQuery {
+/// Fast-field range `Query` that:
+/// 1. Reuses opened `Column<T>` handles from [`FastFieldCache`] instead of re-deserializing
+///    `BlockwiseLinear` block headers on every segment of every query.
+/// 2. Implements [`Weight::scorer_danger`] lazily without scanning from `doc_id = 0` on scorer
+///    construction, so intersections with selective `term` / `phrase` / `match` clauses only perform
+///    O(1) point checks on candidate documents.
+/// 3. Reports a high driver cost so inverted-index scorers drive intersections while the range
+///    clause acts as an O(1) `seek_danger` filter.
+#[derive(Clone)]
+pub struct CachedFastFieldRangeQuery {
     field_name: String,
-    field_handle: Field,
-    indexed: bool,
-    bounds: FastRangeBounds,
-    boost: Score,
-    fast_field_cache: Option<Arc<FastFieldCache>>,
+    bounds: CachedRangeBounds,
+    fast_field_cache: Arc<FastFieldCache>,
 }
 
-impl FastFieldRangeQuery {
+impl fmt::Debug for CachedFastFieldRangeQuery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedFastFieldRangeQuery")
+            .field("field", &self.field_name)
+            .field("bounds", &self.bounds)
+            .finish()
+    }
+}
+
+impl CachedFastFieldRangeQuery {
     pub fn new(
-        field_name: String,
-        field_handle: Field,
-        indexed: bool,
-        bounds: FastRangeBounds,
-        boost: Score,
-        fast_field_cache: Option<Arc<FastFieldCache>>,
+        field_name: impl Into<String>,
+        bounds: CachedRangeBounds,
+        fast_field_cache: Arc<FastFieldCache>,
     ) -> Self {
         Self {
-            field_name,
-            field_handle,
-            indexed,
+            field_name: field_name.into(),
             bounds,
-            boost,
             fast_field_cache,
         }
     }
-
-    fn to_inverted_range_query(&self) -> RangeQuery {
-        match &self.bounds {
-            FastRangeBounds::Date { lower, upper } => RangeQuery::new(
-                map_bound(*lower, |d| Term::from_field_date_for_search(self.field_handle, d)),
-                map_bound(*upper, |d| Term::from_field_date_for_search(self.field_handle, d)),
-            ),
-            FastRangeBounds::I64 { lower, upper } => RangeQuery::new(
-                map_bound(*lower, |n| Term::from_field_i64(self.field_handle, n)),
-                map_bound(*upper, |n| Term::from_field_i64(self.field_handle, n)),
-            ),
-            FastRangeBounds::F64 { lower, upper } => RangeQuery::new(
-                map_bound(*lower, |f| Term::from_field_f64(self.field_handle, f)),
-                map_bound(*upper, |f| Term::from_field_f64(self.field_handle, f)),
-            ),
-        }
-    }
 }
 
-fn map_bound<T, U>(b: Bound<T>, f: impl FnOnce(T) -> U) -> Bound<U> {
-    match b {
-        Bound::Included(x) => Bound::Included(f(x)),
-        Bound::Excluded(x) => Bound::Excluded(f(x)),
-        Bound::Unbounded => Bound::Unbounded,
-    }
-}
-
-impl Query for FastFieldRangeQuery {
-    fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        let fallback_weight = if self.indexed {
-            Some(self.to_inverted_range_query().weight(enable_scoring)?)
-        } else {
-            None
-        };
-        Ok(Box::new(FastFieldRangeWeight {
+impl Query for CachedFastFieldRangeQuery {
+    fn weight(&self, _enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        Ok(Box::new(CachedFastFieldRangeWeight {
             field_name: self.field_name.clone(),
             bounds: self.bounds.clone(),
-            boost: self.boost,
-            fast_field_cache: self.fast_field_cache.clone(),
-            fallback_weight,
+            fast_field_cache: Arc::clone(&self.fast_field_cache),
         }))
     }
 }
 
-struct FastFieldRangeWeight {
+struct CachedFastFieldRangeWeight {
     field_name: String,
-    bounds: FastRangeBounds,
-    boost: Score,
-    fast_field_cache: Option<Arc<FastFieldCache>>,
-    fallback_weight: Option<Box<dyn Weight>>,
+    bounds: CachedRangeBounds,
+    fast_field_cache: Arc<FastFieldCache>,
 }
 
-impl Weight for FastFieldRangeWeight {
-    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        let max_doc = reader.max_doc();
-        if max_doc == 0 {
-            return Ok(Box::new(EmptyScorer));
-        }
-        let score = self.boost * boost;
-        let cache = self.fast_field_cache.as_deref();
-
+impl CachedFastFieldRangeWeight {
+    fn is_unbounded(&self) -> bool {
         match &self.bounds {
-            FastRangeBounds::Date { lower, upper } => {
-                let col = match cache {
-                    Some(c) => c.get_date(reader, &self.field_name),
-                    None => reader.fast_fields().date(&self.field_name).ok(),
-                };
-                let Some(col) = col else {
-                    return Ok(Box::new(EmptyScorer));
-                };
-                if col.num_docs() == 0 {
-                    return Ok(Box::new(EmptyScorer));
-                }
-                let lo = bound_date_to_i64(*lower);
-                let hi = bound_date_to_i64(*upper);
-                let seg_min = col.min_value().into_timestamp_nanos();
-                let seg_max = col.max_value().into_timestamp_nanos();
+            CachedRangeBounds::I64 { lower, upper } => {
+                matches!(lower, Bound::Unbounded) && matches!(upper, Bound::Unbounded)
+            }
+            CachedRangeBounds::F64 { lower, upper } => {
+                matches!(lower, Bound::Unbounded) && matches!(upper, Bound::Unbounded)
+            }
+            CachedRangeBounds::Date { lower, upper } => {
+                matches!(lower, Bound::Unbounded) && matches!(upper, Bound::Unbounded)
+            }
+        }
+    }
+}
 
-                if is_disjoint_i64(seg_min, seg_max, lo, hi) {
+impl Weight for CachedFastFieldRangeWeight {
+    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        if self.is_unbounded() {
+            return Ok(make_all_scorer(reader.max_doc(), boost));
+        }
+        match &self.bounds {
+            CachedRangeBounds::I64 { lower, upper } => {
+                let Some(col) = self.fast_field_cache.get_i64(reader, &self.field_name) else {
                     return Ok(Box::new(EmptyScorer));
-                }
-                if is_fully_covered_i64(seg_min, seg_max, lo, hi) {
-                    if col.get_cardinality() == Cardinality::Full {
-                        return Ok(Box::new(AllDocsScorer::new(max_doc, score)));
-                    }
-                    return Ok(Box::new(DatePresentScorer::new(col, max_doc, score)));
-                }
-                if self.fallback_weight.is_some()
-                    && is_narrow_span_i64(seg_min, seg_max, lo, hi)
-                {
-                    return self.fallback_weight.as_ref().unwrap().scorer(reader, score);
-                }
-                let is_full = col.get_cardinality() == Cardinality::Full;
-                if let Some(c) = cache {
-                    if max_doc >= MIN_DOCS_FOR_RANGE_BITSET {
-                        let key = RangeBitsetKey {
-                            segment_id: reader.segment_id(),
-                            field: self.field_name.clone(),
-                            lower: RangeBoundKey::from_i64_bound(lo),
-                            upper: RangeBoundKey::from_i64_bound(hi),
-                        };
-                        if let Some(bs) = c.get_range_bitset(&key) {
-                            return Ok(Box::new(BitsetRangeScorer::new(bs, score)));
-                        }
-                        if c.should_cache_range_bitset(&key) {
-                            let bs = Arc::new(build_date_bitset(&col, is_full, lo, hi, max_doc));
-                            c.insert_range_bitset(key, Arc::clone(&bs));
-                            return Ok(Box::new(BitsetRangeScorer::new(bs, score)));
-                        }
-                    }
-                }
-                Ok(Box::new(DateRangeScorer::new(
-                    col, is_full, lo, hi, max_doc, score,
-                )))
+                };
+                Ok(build_positioned_scorer(col, *lower, *upper, boost))
             }
-            FastRangeBounds::I64 { lower, upper } => {
-                let col = match cache {
-                    Some(c) => c.get_i64(reader, &self.field_name),
-                    None => reader.fast_fields().i64(&self.field_name).ok(),
-                };
-                let Some(col) = col else {
+            CachedRangeBounds::F64 { lower, upper } => {
+                let Some(col) = self.fast_field_cache.get_f64(reader, &self.field_name) else {
                     return Ok(Box::new(EmptyScorer));
                 };
-                if col.num_docs() == 0 {
-                    return Ok(Box::new(EmptyScorer));
-                }
-                let seg_min = col.min_value();
-                let seg_max = col.max_value();
-                if is_disjoint_i64(seg_min, seg_max, *lower, *upper) {
-                    return Ok(Box::new(EmptyScorer));
-                }
-                if is_fully_covered_i64(seg_min, seg_max, *lower, *upper)
-                    && col.get_cardinality() == Cardinality::Full
-                {
-                    return Ok(Box::new(AllDocsScorer::new(max_doc, score)));
-                }
-                if self.fallback_weight.is_some()
-                    && is_narrow_span_i64(seg_min, seg_max, *lower, *upper)
-                {
-                    return self.fallback_weight.as_ref().unwrap().scorer(reader, score);
-                }
-                let is_full = col.get_cardinality() == Cardinality::Full;
-                if let Some(c) = cache {
-                    if max_doc >= MIN_DOCS_FOR_RANGE_BITSET {
-                        let key = RangeBitsetKey {
-                            segment_id: reader.segment_id(),
-                            field: self.field_name.clone(),
-                            lower: RangeBoundKey::from_i64_bound(*lower),
-                            upper: RangeBoundKey::from_i64_bound(*upper),
-                        };
-                        if let Some(bs) = c.get_range_bitset(&key) {
-                            return Ok(Box::new(BitsetRangeScorer::new(bs, score)));
-                        }
-                        if c.should_cache_range_bitset(&key) {
-                            let bs = Arc::new(build_i64_bitset(&col, is_full, *lower, *upper, max_doc));
-                            c.insert_range_bitset(key, Arc::clone(&bs));
-                            return Ok(Box::new(BitsetRangeScorer::new(bs, score)));
-                        }
-                    }
-                }
-                Ok(Box::new(I64RangeScorer::new(
-                    col, is_full, *lower, *upper, max_doc, score,
-                )))
+                Ok(build_positioned_scorer(col, *lower, *upper, boost))
             }
-            FastRangeBounds::F64 { lower, upper } => {
-                let col = match cache {
-                    Some(c) => c.get_f64(reader, &self.field_name),
-                    None => reader.fast_fields().f64(&self.field_name).ok(),
-                };
-                let Some(col) = col else {
+            CachedRangeBounds::Date { lower, upper } => {
+                let Some(col) = self.fast_field_cache.get_date(reader, &self.field_name) else {
                     return Ok(Box::new(EmptyScorer));
                 };
-                if col.num_docs() == 0 {
-                    return Ok(Box::new(EmptyScorer));
-                }
-                let seg_min = col.min_value();
-                let seg_max = col.max_value();
-                if is_disjoint_f64(seg_min, seg_max, *lower, *upper) {
-                    return Ok(Box::new(EmptyScorer));
-                }
-                if is_fully_covered_f64(seg_min, seg_max, *lower, *upper)
-                    && col.get_cardinality() == Cardinality::Full
-                {
-                    return Ok(Box::new(AllDocsScorer::new(max_doc, score)));
-                }
-                let is_full = col.get_cardinality() == Cardinality::Full;
-                Ok(Box::new(F64RangeScorer::new(
-                    col, is_full, *lower, *upper, max_doc, score,
-                )))
+                Ok(build_positioned_scorer(col, *lower, *upper, boost))
+            }
+        }
+    }
+
+    fn scorer_danger(
+        &self,
+        reader: &SegmentReader,
+        target: DocId,
+        boost: Score,
+    ) -> tantivy::Result<(SeekDangerResult, Box<dyn Scorer>)> {
+        if target >= reader.max_doc() {
+            return Ok((
+                SeekDangerResult::SeekLowerBound(TERMINATED),
+                Box::new(EmptyScorer),
+            ));
+        }
+        if self.is_unbounded() {
+            return Ok(make_all_scorer_danger(reader.max_doc(), target, boost));
+        }
+        match &self.bounds {
+            CachedRangeBounds::I64 { lower, upper } => {
+                let Some(col) = self.fast_field_cache.get_i64(reader, &self.field_name) else {
+                    return Ok((
+                        SeekDangerResult::SeekLowerBound(TERMINATED),
+                        Box::new(EmptyScorer),
+                    ));
+                };
+                Ok(build_danger_scorer(col, *lower, *upper, target, boost))
+            }
+            CachedRangeBounds::F64 { lower, upper } => {
+                let Some(col) = self.fast_field_cache.get_f64(reader, &self.field_name) else {
+                    return Ok((
+                        SeekDangerResult::SeekLowerBound(TERMINATED),
+                        Box::new(EmptyScorer),
+                    ));
+                };
+                Ok(build_danger_scorer(col, *lower, *upper, target, boost))
+            }
+            CachedRangeBounds::Date { lower, upper } => {
+                let Some(col) = self.fast_field_cache.get_date(reader, &self.field_name) else {
+                    return Ok((
+                        SeekDangerResult::SeekLowerBound(TERMINATED),
+                        Box::new(EmptyScorer),
+                    ));
+                };
+                Ok(build_danger_scorer(col, *lower, *upper, target, boost))
             }
         }
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self.scorer(reader, 1.0)?;
-        if scorer.seek(doc) != doc {
-            return Err(tantivy::TantivyError::InvalidArgument(format!(
-                "Document #{doc} does not match range query"
+        let (res, mut scorer) = self.scorer_danger(reader, doc, 1.0)?;
+        if res != SeekDangerResult::Found {
+            return Err(TantivyError::InvalidArgument(format!(
+                "Document #({doc}) does not match"
             )));
         }
-        Ok(Explanation::new("FastFieldRangeQuery", scorer.score()))
+        Ok(Explanation::new("Const", scorer.score()))
     }
 }
 
-#[inline]
-fn bound_date_to_i64(b: Bound<DateTime>) -> Bound<i64> {
-    match b {
-        Bound::Included(d) => Bound::Included(d.into_timestamp_nanos()),
-        Bound::Excluded(d) => Bound::Excluded(d.into_timestamp_nanos()),
-        Bound::Unbounded => Bound::Unbounded,
+fn make_all_scorer(max_doc: u32, boost: Score) -> Box<dyn Scorer> {
+    if boost != 1.0f32 {
+        Box::new(ConstScorer::new(AllScorer::new(max_doc), boost))
+    } else {
+        Box::new(AllScorer::new(max_doc))
     }
 }
 
-#[inline]
-fn matches_i64(v: i64, lower: Bound<i64>, upper: Bound<i64>) -> bool {
-    let ok_lo = match lower {
-        Bound::Included(lo) => v >= lo,
-        Bound::Excluded(lo) => v > lo,
-        Bound::Unbounded => true,
+fn make_all_scorer_danger(
+    max_doc: u32,
+    target: DocId,
+    boost: Score,
+) -> (SeekDangerResult, Box<dyn Scorer>) {
+    if target >= max_doc {
+        return (
+            SeekDangerResult::SeekLowerBound(TERMINATED),
+            Box::new(EmptyScorer),
+        );
+    }
+    let mut all = AllScorer::new(max_doc);
+    let res = all.seek_danger(target);
+    let scorer: Box<dyn Scorer> = if boost != 1.0f32 {
+        Box::new(ConstScorer::new(all, boost))
+    } else {
+        Box::new(all)
     };
-    if !ok_lo {
-        return false;
-    }
-    match upper {
-        Bound::Included(hi) => v <= hi,
-        Bound::Excluded(hi) => v < hi,
-        Bound::Unbounded => true,
-    }
+    (res, scorer)
 }
 
-#[inline]
-fn is_disjoint_i64(seg_min: i64, seg_max: i64, lower: Bound<i64>, upper: Bound<i64>) -> bool {
-    match lower {
-        Bound::Included(lo) if seg_max < lo => return true,
-        Bound::Excluded(lo) if seg_max <= lo => return true,
-        _ => {}
-    }
-    match upper {
-        Bound::Included(hi) if seg_min > hi => return true,
-        Bound::Excluded(hi) if seg_min >= hi => return true,
-        _ => {}
-    }
-    false
-}
-
-#[inline]
-fn is_fully_covered_i64(seg_min: i64, seg_max: i64, lower: Bound<i64>, upper: Bound<i64>) -> bool {
-    let lo_ok = match lower {
-        Bound::Included(lo) => seg_min >= lo,
-        Bound::Excluded(lo) => seg_min > lo,
-        Bound::Unbounded => true,
+fn bound_to_inclusive_range<T: MonotonicallyMappableToU64 + PartialOrd + Copy>(
+    lower: Bound<T>,
+    upper: Bound<T>,
+    col_min: T,
+    col_max: T,
+) -> Option<RangeInclusive<T>> {
+    let mut start = match lower {
+        Bound::Included(v) => v,
+        Bound::Excluded(v) => T::from_u64(v.to_u64().checked_add(1)?),
+        Bound::Unbounded => col_min,
     };
-    let hi_ok = match upper {
-        Bound::Included(hi) => seg_max <= hi,
-        Bound::Excluded(hi) => seg_max < hi,
-        Bound::Unbounded => true,
+    if start.to_u64() < col_min.to_u64() {
+        start = col_min;
+    }
+    let mut end = match upper {
+        Bound::Included(v) => v,
+        Bound::Excluded(v) => T::from_u64(v.to_u64().checked_sub(1)?),
+        Bound::Unbounded => col_max,
     };
-    lo_ok && hi_ok
+    if end.to_u64() > col_max.to_u64() {
+        end = col_max;
+    }
+    if start.to_u64() > end.to_u64() {
+        return None;
+    }
+    Some(start..=end)
 }
 
-/// Returns true only when BOTH bounds are finite and the clamped overlap is < 2% of the segment span.
-/// Narrow ranges (like a 1-day filing window) benefit from inverted-index posting lookup.
-#[inline]
-fn is_narrow_span_i64(seg_min: i64, seg_max: i64, lower: Bound<i64>, upper: Bound<i64>) -> bool {
-    let (lo, hi) = match (lower, upper) {
-        (Bound::Included(l) | Bound::Excluded(l), Bound::Included(h) | Bound::Excluded(h)) => {
-            (l.max(seg_min), h.min(seg_max))
-        }
-        _ => return false,
+fn build_positioned_scorer<T>(
+    column: Column<T>,
+    lower: Bound<T>,
+    upper: Bound<T>,
+    boost: Score,
+) -> Box<dyn Scorer>
+where
+    T: MonotonicallyMappableToU64 + PartialOrd + Copy + fmt::Debug + Send + Sync + 'static,
+{
+    if column.num_docs() == 0 {
+        return Box::new(EmptyScorer);
+    }
+    let col_min = column.min_value();
+    let col_max = column.max_value();
+    let Some(value_range) = bound_to_inclusive_range(lower, upper, col_min, col_max) else {
+        return Box::new(EmptyScorer);
     };
-    if hi <= lo {
-        return true;
+    if col_min.to_u64() >= value_range.start().to_u64()
+        && col_max.to_u64() <= value_range.end().to_u64()
+        && column.get_cardinality() == Cardinality::Full
+    {
+        return make_all_scorer(column.num_docs(), boost);
     }
-    let total_span = (seg_max as i128) - (seg_min as i128);
-    if total_span <= 0 {
-        return false;
-    }
-    let overlap_span = (hi as i128) - (lo as i128);
-    overlap_span * 50 < total_span
+    let docset = LazyRangeDocSet::new_positioned(value_range, column);
+    Box::new(ConstScorer::new(docset, boost))
 }
 
-#[inline]
-fn matches_f64(v: f64, lower: Bound<f64>, upper: Bound<f64>) -> bool {
-    let ok_lo = match lower {
-        Bound::Included(lo) => v >= lo,
-        Bound::Excluded(lo) => v > lo,
-        Bound::Unbounded => true,
+fn build_danger_scorer<T>(
+    column: Column<T>,
+    lower: Bound<T>,
+    upper: Bound<T>,
+    target: DocId,
+    boost: Score,
+) -> (SeekDangerResult, Box<dyn Scorer>)
+where
+    T: MonotonicallyMappableToU64 + PartialOrd + Copy + fmt::Debug + Send + Sync + 'static,
+{
+    let num_docs = column.num_docs();
+    if num_docs == 0 || target >= num_docs {
+        return (
+            SeekDangerResult::SeekLowerBound(TERMINATED),
+            Box::new(EmptyScorer),
+        );
+    }
+    let col_min = column.min_value();
+    let col_max = column.max_value();
+    let Some(value_range) = bound_to_inclusive_range(lower, upper, col_min, col_max) else {
+        return (
+            SeekDangerResult::SeekLowerBound(TERMINATED),
+            Box::new(EmptyScorer),
+        );
     };
-    if !ok_lo {
-        return false;
+    if col_min.to_u64() >= value_range.start().to_u64()
+        && col_max.to_u64() <= value_range.end().to_u64()
+        && column.get_cardinality() == Cardinality::Full
+    {
+        return make_all_scorer_danger(num_docs, target, boost);
     }
-    match upper {
-        Bound::Included(hi) => v <= hi,
-        Bound::Excluded(hi) => v < hi,
-        Bound::Unbounded => true,
-    }
+    let mut docset = LazyRangeDocSet::new_unpositioned(value_range, column);
+    let res = docset.seek_danger(target);
+    (res, Box::new(ConstScorer::new(docset, boost)))
 }
 
-#[inline]
-fn is_disjoint_f64(seg_min: f64, seg_max: f64, lower: Bound<f64>, upper: Bound<f64>) -> bool {
-    match lower {
-        Bound::Included(lo) if seg_max < lo => return true,
-        Bound::Excluded(lo) if seg_max <= lo => return true,
-        _ => {}
-    }
-    match upper {
-        Bound::Included(hi) if seg_min > hi => return true,
-        Bound::Excluded(hi) if seg_min >= hi => return true,
-        _ => {}
-    }
-    false
+struct VecCursor {
+    docs: Vec<u32>,
+    current_pos: usize,
 }
 
-#[inline]
-fn is_fully_covered_f64(seg_min: f64, seg_max: f64, lower: Bound<f64>, upper: Bound<f64>) -> bool {
-    let lo_ok = match lower {
-        Bound::Included(lo) => seg_min >= lo,
-        Bound::Excluded(lo) => seg_min > lo,
-        Bound::Unbounded => true,
-    };
-    let hi_ok = match upper {
-        Bound::Included(hi) => seg_max <= hi,
-        Bound::Excluded(hi) => seg_max < hi,
-        Bound::Unbounded => true,
-    };
-    lo_ok && hi_ok
-}
-
-/// Zero-overhead scorer matching all documents `0..max_doc` in a segment whose
-/// `[seg_min, seg_max]` is completely contained inside the range bounds.
-struct AllDocsScorer {
-    doc: DocId,
-    max_doc: DocId,
-    score: Score,
-}
-
-impl AllDocsScorer {
-    fn new(max_doc: DocId, score: Score) -> Self {
+impl VecCursor {
+    fn new() -> Self {
         Self {
-            doc: if max_doc == 0 { TERMINATED } else { 0 },
-            max_doc,
-            score,
+            docs: Vec::new(),
+            current_pos: 0,
         }
+    }
+
+    #[inline]
+    fn current(&self) -> Option<u32> {
+        self.docs.get(self.current_pos).copied()
+    }
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        if self.current_pos < self.docs.len() {
+            self.current_pos += 1;
+        }
+        self.current()
+    }
+
+    #[inline]
+    fn get_cleared_data(&mut self) -> &mut Vec<u32> {
+        self.docs.clear();
+        self.current_pos = 0;
+        &mut self.docs
+    }
+
+    #[inline]
+    fn last_doc(&self) -> Option<u32> {
+        self.docs.last().copied()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.current().is_none()
     }
 }
 
-impl DocSet for AllDocsScorer {
-    #[inline]
-    fn advance(&mut self) -> DocId {
-        if self.doc == TERMINATED {
-            return TERMINATED;
+struct LazyRangeDocSet<T> {
+    value_range: RangeInclusive<T>,
+    column: Column<T>,
+    next_fetch_start: u32,
+    fetch_horizon: u32,
+    loaded_docs: VecCursor,
+    last_seek_pos_opt: Option<u32>,
+}
+
+impl<T: MonotonicallyMappableToU64 + PartialOrd + Copy + fmt::Debug + Send + Sync + 'static>
+    LazyRangeDocSet<T>
+{
+    fn new_unpositioned(value_range: RangeInclusive<T>, column: Column<T>) -> Self {
+        Self {
+            value_range,
+            column,
+            next_fetch_start: 0,
+            fetch_horizon: DEFAULT_FETCH_HORIZON,
+            loaded_docs: VecCursor::new(),
+            last_seek_pos_opt: None,
         }
-        self.doc += 1;
-        if self.doc >= self.max_doc {
-            self.doc = TERMINATED;
-        }
-        self.doc
+    }
+
+    fn new_positioned(value_range: RangeInclusive<T>, column: Column<T>) -> Self {
+        let mut ds = Self::new_unpositioned(value_range, column);
+        ds.fetch_block();
+        ds
     }
 
     #[inline]
-    fn seek(&mut self, target: DocId) -> DocId {
-        if target <= self.doc || self.doc == TERMINATED {
-            return self.doc;
+    fn reset_fetch_range(&mut self) {
+        self.fetch_horizon = DEFAULT_FETCH_HORIZON;
+    }
+
+    #[inline]
+    fn is_last_seek_distance_large(&self, new_seek: DocId) -> bool {
+        match self.last_seek_pos_opt {
+            Some(last) => new_seek.saturating_sub(last) >= 128,
+            None => true,
         }
-        if target >= self.max_doc {
-            self.doc = TERMINATED;
+    }
+
+    fn fetch_block(&mut self) {
+        let num_docs = self.column.num_docs();
+        if self.next_fetch_start >= num_docs {
+            return;
+        }
+        while self.loaded_docs.is_empty() {
+            let finished = self.fetch_horizon(self.fetch_horizon);
+            if finished {
+                break;
+            }
+            self.fetch_horizon = (self.fetch_horizon.saturating_mul(2)).min(MAX_FETCH_HORIZON);
+        }
+    }
+
+    fn fetch_horizon(&mut self, horizon: u32) -> bool {
+        let num_docs = self.column.num_docs();
+        let mut fetch_end = self.next_fetch_start.saturating_add(horizon);
+        let finished = if fetch_end >= num_docs {
+            fetch_end = num_docs;
+            true
         } else {
-            self.doc = target;
-        }
-        self.doc
-    }
-
-    #[inline]
-    fn doc(&self) -> DocId {
-        self.doc
-    }
-
-    #[inline]
-    fn size_hint(&self) -> u32 {
-        self.max_doc
-    }
-}
-
-impl Scorer for AllDocsScorer {
-    #[inline]
-    fn score(&mut self) -> Score {
-        self.score
-    }
-}
-
-struct DatePresentScorer {
-    col: Column<DateTime>,
-    doc: DocId,
-    max_doc: DocId,
-    score: Score,
-}
-
-impl DatePresentScorer {
-    fn new(col: Column<DateTime>, max_doc: DocId, score: Score) -> Self {
-        let mut s = Self {
-            col,
-            doc: 0,
-            max_doc,
-            score,
+            false
         };
-        s.skip_to_match(0);
-        s
-    }
 
-    #[inline]
-    fn skip_to_match(&mut self, mut d: DocId) {
-        while d < self.max_doc {
-            if self.col.first(d).is_some() {
-                self.doc = d;
-                return;
+        let last_doc = self.loaded_docs.last_doc();
+        let doc_buffer = self.loaded_docs.get_cleared_data();
+        self.column.get_docids_for_value_range(
+            self.value_range.clone(),
+            self.next_fetch_start..fetch_end,
+            doc_buffer,
+        );
+        if let Some(last) = last_doc {
+            while self.loaded_docs.current() == Some(last) {
+                self.loaded_docs.next();
             }
-            d += 1;
         }
-        self.doc = TERMINATED;
+        self.next_fetch_start = fetch_end;
+        finished
     }
 }
 
-impl DocSet for DatePresentScorer {
+impl<T: MonotonicallyMappableToU64 + PartialOrd + Copy + fmt::Debug + Send + Sync + 'static> DocSet
+    for LazyRangeDocSet<T>
+{
     #[inline]
     fn advance(&mut self) -> DocId {
-        if self.doc == TERMINATED {
-            return TERMINATED;
+        if let Some(doc_id) = self.loaded_docs.next() {
+            return doc_id;
         }
-        self.skip_to_match(self.doc + 1);
-        self.doc
-    }
-
-    #[inline]
-    fn seek(&mut self, target: DocId) -> DocId {
-        if target <= self.doc || self.doc == TERMINATED {
-            return self.doc;
-        }
-        self.skip_to_match(target);
-        self.doc
+        self.fetch_block();
+        self.loaded_docs.current().unwrap_or(TERMINATED)
     }
 
     #[inline]
     fn doc(&self) -> DocId {
-        self.doc
+        self.loaded_docs.current().unwrap_or(TERMINATED)
     }
 
-    #[inline]
-    fn size_hint(&self) -> u32 {
-        self.max_doc
-    }
-}
-
-impl Scorer for DatePresentScorer {
-    #[inline]
-    fn score(&mut self) -> Score {
-        self.score
-    }
-}
-
-struct DateRangeScorer {
-    col: Column<DateTime>,
-    is_full: bool,
-    lower: Bound<i64>,
-    upper: Bound<i64>,
-    doc: DocId,
-    max_doc: DocId,
-    score: Score,
-}
-
-impl DateRangeScorer {
-    fn new(
-        col: Column<DateTime>,
-        is_full: bool,
-        lower: Bound<i64>,
-        upper: Bound<i64>,
-        max_doc: DocId,
-        score: Score,
-    ) -> Self {
-        let mut s = Self {
-            col,
-            is_full,
-            lower,
-            upper,
-            doc: 0,
-            max_doc,
-            score,
-        };
-        s.skip_to_match(0);
-        s
-    }
-
-    #[inline]
-    fn doc_matches(&self, d: DocId) -> bool {
-        if self.is_full {
-            if let Some(dt) = self.col.first(d) {
-                return matches_i64(dt.into_timestamp_nanos(), self.lower, self.upper);
-            }
-            return false;
+    fn seek(&mut self, target: DocId) -> DocId {
+        let cur = self.doc();
+        if cur >= target {
+            return cur;
         }
-        for dt in self.col.values_for_doc(d) {
-            if matches_i64(dt.into_timestamp_nanos(), self.lower, self.upper) {
-                return true;
-            }
-        }
-        false
-    }
-
-    #[inline]
-    fn skip_to_match(&mut self, mut d: DocId) {
-        if d >= self.max_doc {
-            self.doc = TERMINATED;
-            return;
-        }
-        // Fast single-doc check first (hits immediately when `seek(target)` lands on a match).
-        if self.doc_matches(d) {
-            self.doc = d;
-            return;
-        }
-        d += 1;
-        if self.is_full {
-            let mut doc_ids = [0u32; 64];
-            let mut vals = [None; 64];
-            while d < self.max_doc {
-                let n = ((self.max_doc - d) as usize).min(64);
-                for (i, slot) in doc_ids[..n].iter_mut().enumerate() {
-                    *slot = d + i as u32;
-                }
-                self.col.first_vals(&doc_ids[..n], &mut vals[..n]);
-                for (i, opt) in vals[..n].iter().enumerate() {
-                    if let Some(dt) = *opt {
-                        if matches_i64(dt.into_timestamp_nanos(), self.lower, self.upper) {
-                            self.doc = d + i as u32;
-                            return;
-                        }
-                    }
-                }
-                d += n as u32;
-            }
-            self.doc = TERMINATED;
-            return;
-        }
-        while d < self.max_doc {
-            if self.doc_matches(d) {
-                self.doc = d;
-                return;
-            }
-            d += 1;
-        }
-        self.doc = TERMINATED;
-    }
-}
-
-struct BitsetRangeScorer {
-    bitset: Arc<CachedBitset>,
-    doc: DocId,
-    score: Score,
-}
-
-impl BitsetRangeScorer {
-    fn new(bitset: Arc<CachedBitset>, score: Score) -> Self {
-        let doc = bitset.next_set_bit(0).unwrap_or(TERMINATED);
-        Self { bitset, doc, score }
-    }
-}
-
-impl DocSet for BitsetRangeScorer {
-    #[inline]
-    fn advance(&mut self) -> DocId {
-        if self.doc == TERMINATED {
+        if target >= self.column.num_docs() {
+            self.loaded_docs.get_cleared_data();
+            self.next_fetch_start = TERMINATED;
+            self.last_seek_pos_opt = Some(target);
             return TERMINATED;
         }
-        self.doc = self
-            .bitset
-            .next_set_bit(self.doc.saturating_add(1))
-            .unwrap_or(TERMINATED);
-        self.doc
-    }
-
-    #[inline]
-    fn seek(&mut self, target: DocId) -> DocId {
-        if target <= self.doc || self.doc == TERMINATED {
-            return self.doc;
+        if self.is_last_seek_distance_large(target) {
+            self.reset_fetch_range();
         }
-        self.doc = self.bitset.next_set_bit(target).unwrap_or(TERMINATED);
-        self.doc
+        if target >= self.next_fetch_start {
+            self.loaded_docs.get_cleared_data();
+            self.next_fetch_start = target;
+            self.fetch_block();
+        } else {
+            let mut doc = cur;
+            while doc < target {
+                doc = self.advance();
+            }
+        }
+        self.last_seek_pos_opt = Some(target);
+        self.doc()
     }
 
     #[inline]
-    fn doc(&self) -> DocId {
-        self.doc
+    fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
+        if target >= self.column.num_docs() {
+            return SeekDangerResult::SeekLowerBound(TERMINATED);
+        }
+        if self.is_last_seek_distance_large(target) {
+            self.reset_fetch_range();
+        }
+        self.last_seek_pos_opt = Some(target);
+
+        let start_u64 = self.value_range.start().to_u64();
+        let end_u64 = self.value_range.end().to_u64();
+        let is_match = self.column.values_for_doc(target).any(|v| {
+            let u = v.to_u64();
+            u >= start_u64 && u <= end_u64
+        });
+        if is_match {
+            let buf = self.loaded_docs.get_cleared_data();
+            buf.push(target);
+            self.next_fetch_start = target + 1;
+            SeekDangerResult::Found
+        } else {
+            SeekDangerResult::SeekLowerBound(target + 1)
+        }
     }
 
-    #[inline]
     fn size_hint(&self) -> u32 {
-        self.bitset.count
+        self.column.num_docs() / 10
+    }
+
+    fn cost(&self) -> u64 {
+        // Keep cost higher than typical inverted-index posting lists (including 2-3 term OR
+        // unions) so postings drive intersections and this docset executes O(1) `seek_danger`
+        // point lookups rather than scanning the fast-field column.
+        (self.column.num_docs() as u64).saturating_mul(4).max(1)
     }
 }
 
-impl Scorer for BitsetRangeScorer {
-    #[inline]
-    fn score(&mut self) -> Score {
-        self.score
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tantivy::collector::Count;
+    use tantivy::merge_policy::NoMergePolicy;
+    use tantivy::query::{BooleanQuery, ConstScoreQuery, Occur, RangeQuery, TermQuery};
+    use tantivy::schema::{
+        DateOptions, DateTimePrecision, IndexRecordOption, NumericOptions, Schema, FAST, INDEXED,
+    };
+    use tantivy::{doc, Index, ReloadPolicy, Term};
 
-fn build_date_bitset(
-    col: &Column<DateTime>,
-    is_full: bool,
-    lower: Bound<i64>,
-    upper: Bound<i64>,
-    max_doc: u32,
-) -> CachedBitset {
-    let num_words = (max_doc as usize + 63) / 64;
-    let mut words = vec![0u64; num_words];
-    let mut count = 0u32;
+    #[test]
+    fn cached_range_matches_tantivy_range_and_reuses_cache() {
+        let mut sb = Schema::builder();
+        let cik = sb.add_i64_field("cik", NumericOptions::default().set_indexed().set_fast());
+        let dt = sb.add_date_field(
+            "filing_date",
+            DateOptions::default()
+                .set_precision(DateTimePrecision::Milliseconds)
+                .set_indexed()
+                .set_fast(),
+        );
+        let score = sb.add_f64_field("score", FAST | INDEXED);
+        let schema = sb.build();
 
-    if is_full {
-        let mut doc_ids = [0u32; 64];
-        let mut vals = [None; 64];
-        let mut base = 0u32;
-        while base < max_doc {
-            let n = ((max_doc - base) as usize).min(64);
-            for (i, slot) in doc_ids[..n].iter_mut().enumerate() {
-                *slot = base + i as u32;
+        let index = Index::create_in_ram(schema);
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+
+        // 3 segments with piecewise-constant dates and CIKs (triggers BlockwiseLinear).
+        let base_ms: i64 = 1_577_836_800_000; // 2020-01-01T00:00:00Z
+        let day_ms: i64 = 86_400_000;
+        for seg in 0..3i64 {
+            for i in 0..1_200i64 {
+                let d_cik = 1000 + (i / 100) + seg * 5;
+                let d_ms = base_ms + (seg * 400 + (i / 30) * 10) * day_ms;
+                let d_score = (i % 50) as f64 * 0.5 - 10.0;
+                writer
+                    .add_document(doc!(
+                        cik => d_cik,
+                        dt => DateTime::from_timestamp_millis(d_ms),
+                        score => d_score,
+                    ))
+                    .unwrap();
             }
-            col.first_vals(&doc_ids[..n], &mut vals[..n]);
-            let mut word = 0u64;
-            for (i, opt) in vals[..n].iter().enumerate() {
-                if let Some(dt) = *opt {
-                    if matches_i64(dt.into_timestamp_nanos(), lower, upper) {
-                        word |= 1u64 << i;
-                    }
-                }
+            writer.commit().unwrap();
+        }
+
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .unwrap();
+        let searcher = reader.searcher();
+        assert_eq!(searcher.segment_readers().len(), 3);
+
+        let cache = Arc::new(FastFieldCache::new());
+
+        // Compare standalone date range (inclusive, exclusive, half-bounded, empty, all-match)
+        let cases: Vec<(Bound<i64>, Bound<i64>)> = vec![
+            (
+                Bound::Included(base_ms + 200 * day_ms),
+                Bound::Included(base_ms + 900 * day_ms),
+            ),
+            (
+                Bound::Excluded(base_ms + 400 * day_ms),
+                Bound::Excluded(base_ms + 800 * day_ms),
+            ),
+            (Bound::Included(base_ms + 500 * day_ms), Bound::Unbounded),
+            (Bound::Unbounded, Bound::Included(base_ms + 100 * day_ms)),
+            (
+                Bound::Included(base_ms + 5000 * day_ms),
+                Bound::Included(base_ms + 6000 * day_ms),
+            ),
+            (Bound::Included(base_ms - day_ms), Bound::Included(base_ms + 5000 * day_ms)),
+        ];
+
+        for (lo, hi) in cases {
+            let lo_dt = lo.map(DateTime::from_timestamp_millis);
+            let hi_dt = hi.map(DateTime::from_timestamp_millis);
+            let native = RangeQuery::new(
+                lo_dt.map(|d| Term::from_field_date(dt, d)),
+                hi_dt.map(|d| Term::from_field_date(dt, d)),
+            );
+            let cached = CachedFastFieldRangeQuery::new(
+                "filing_date",
+                CachedRangeBounds::Date {
+                    lower: lo_dt,
+                    upper: hi_dt,
+                },
+                Arc::clone(&cache),
+            );
+            let expected = searcher.search(&native, &Count).unwrap();
+            let actual = searcher.search(&cached, &Count).unwrap();
+            assert_eq!(actual, expected, "mismatch for date bounds {lo:?}..{hi:?}");
+
+            // Also verify intersection with a selective CIK term (exercises scorer_danger!).
+            let cik_q: Box<dyn Query> = Box::new(ConstScoreQuery::new(
+                Box::new(TermQuery::new(
+                    Term::from_field_i64(cik, 1006),
+                    IndexRecordOption::Basic,
+                )),
+                0.0,
+            ));
+            let native_bool = BooleanQuery::new(vec![
+                (Occur::Must, cik_q.box_clone()),
+                (Occur::Must, Box::new(ConstScoreQuery::new(Box::new(native), 0.0))),
+            ]);
+            let cached_bool = BooleanQuery::new(vec![
+                (Occur::Must, cik_q),
+                (Occur::Must, Box::new(ConstScoreQuery::new(Box::new(cached), 0.0))),
+            ]);
+            assert_eq!(
+                searcher.search(&cached_bool, &Count).unwrap(),
+                searcher.search(&native_bool, &Count).unwrap(),
+                "intersection mismatch for date bounds {lo:?}..{hi:?}"
+            );
+        }
+
+        // Only 3 segments exist for `filing_date` -> at most 3 cache misses across all 12 queries!
+        assert_eq!(cache.miss_count(), 3);
+        assert!(cache.hit_count() >= 20);
+
+        // Verify f64 range parity too.
+        let native_f64 = RangeQuery::new(
+            Bound::Excluded(Term::from_field_f64(score, -2.5)),
+            Bound::Included(Term::from_field_f64(score, 5.0)),
+        );
+        let cached_f64 = CachedFastFieldRangeQuery::new(
+            "score",
+            CachedRangeBounds::F64 {
+                lower: Bound::Excluded(-2.5),
+                upper: Bound::Included(5.0),
+            },
+            Arc::clone(&cache),
+        );
+        assert_eq!(
+            searcher.search(&cached_f64, &Count).unwrap(),
+            searcher.search(&native_f64, &Count).unwrap()
+        );
+    }
+
+    #[test]
+    fn danger_path_skips_range_on_non_matching_segments() {
+        let mut sb = Schema::builder();
+        let cik = sb.add_i64_field("cik", NumericOptions::default().set_indexed().set_fast());
+        let dt = sb.add_date_field(
+            "filing_date",
+            DateOptions::default()
+                .set_precision(DateTimePrecision::Milliseconds)
+                .set_indexed()
+                .set_fast(),
+        );
+        let schema = sb.build();
+        let index = Index::create_in_ram(schema);
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+
+        for seg in 0..3i64 {
+            for i in 0..200i64 {
+                writer
+                    .add_document(doc!(
+                        cik => seg + 1,
+                        dt => DateTime::from_timestamp_millis(1_700_000_000_000 + i * 86_400_000),
+                    ))
+                    .unwrap();
             }
-            words[(base >> 6) as usize] = word;
-            count += word.count_ones();
-            base += 64;
+            writer.commit().unwrap();
         }
-    } else {
-        for d in 0..max_doc {
-            if col
-                .values_for_doc(d)
-                .any(|dt| matches_i64(dt.into_timestamp_nanos(), lower, upper))
-            {
-                words[(d >> 6) as usize] |= 1u64 << (d & 63);
-                count += 1;
-            }
-        }
-    }
 
-    CachedBitset {
-        words,
-        max_doc,
-        count,
-    }
-}
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .unwrap();
+        let searcher = reader.searcher();
+        let cache = Arc::new(FastFieldCache::new());
 
-fn build_i64_bitset(
-    col: &Column<i64>,
-    is_full: bool,
-    lower: Bound<i64>,
-    upper: Bound<i64>,
-    max_doc: u32,
-) -> CachedBitset {
-    let num_words = (max_doc as usize + 63) / 64;
-    let mut words = vec![0u64; num_words];
-    let mut count = 0u32;
+        // CIK = 2 only exists in segment 1; putting TermQuery before CachedFastFieldRangeQuery
+        // should short-circuit segments 0 and 2 without even opening `filing_date` on them!
+        let bq = BooleanQuery::new(vec![
+            (
+                Occur::Must,
+                Box::new(ConstScoreQuery::new(
+                    Box::new(TermQuery::new(
+                        Term::from_field_i64(cik, 2),
+                        IndexRecordOption::Basic,
+                    )),
+                    0.0,
+                )),
+            ),
+            (
+                Occur::Must,
+                Box::new(ConstScoreQuery::new(
+                    Box::new(CachedFastFieldRangeQuery::new(
+                        "filing_date",
+                        CachedRangeBounds::Date {
+                            lower: Bound::Included(DateTime::from_timestamp_millis(
+                                1_700_000_000_000 + 50 * 86_400_000,
+                            )),
+                            upper: Bound::Unbounded,
+                        },
+                        Arc::clone(&cache),
+                    )),
+                    0.0,
+                )),
+            ),
+        ]);
 
-    if is_full {
-        let mut doc_ids = [0u32; 64];
-        let mut vals = [None; 64];
-        let mut base = 0u32;
-        while base < max_doc {
-            let n = ((max_doc - base) as usize).min(64);
-            for (i, slot) in doc_ids[..n].iter_mut().enumerate() {
-                *slot = base + i as u32;
-            }
-            col.first_vals(&doc_ids[..n], &mut vals[..n]);
-            let mut word = 0u64;
-            for (i, opt) in vals[..n].iter().enumerate() {
-                if let Some(v) = *opt {
-                    if matches_i64(v, lower, upper) {
-                        word |= 1u64 << i;
-                    }
-                }
-            }
-            words[(base >> 6) as usize] = word;
-            count += word.count_ones();
-            base += 64;
-        }
-    } else {
-        for d in 0..max_doc {
-            if col.values_for_doc(d).any(|v| matches_i64(v, lower, upper)) {
-                words[(d >> 6) as usize] |= 1u64 << (d & 63);
-                count += 1;
-            }
-        }
-    }
-
-    CachedBitset {
-        words,
-        max_doc,
-        count,
-    }
-}
-
-impl DocSet for DateRangeScorer {
-    #[inline]
-    fn advance(&mut self) -> DocId {
-        if self.doc == TERMINATED {
-            return TERMINATED;
-        }
-        self.skip_to_match(self.doc + 1);
-        self.doc
-    }
-
-    #[inline]
-    fn seek(&mut self, target: DocId) -> DocId {
-        if target <= self.doc || self.doc == TERMINATED {
-            return self.doc;
-        }
-        self.skip_to_match(target);
-        self.doc
-    }
-
-    #[inline]
-    fn doc(&self) -> DocId {
-        self.doc
-    }
-
-    #[inline]
-    fn size_hint(&self) -> u32 {
-        self.max_doc
-    }
-}
-
-impl Scorer for DateRangeScorer {
-    #[inline]
-    fn score(&mut self) -> Score {
-        self.score
-    }
-}
-
-struct I64RangeScorer {
-    col: Column<i64>,
-    is_full: bool,
-    lower: Bound<i64>,
-    upper: Bound<i64>,
-    doc: DocId,
-    max_doc: DocId,
-    score: Score,
-}
-
-impl I64RangeScorer {
-    fn new(
-        col: Column<i64>,
-        is_full: bool,
-        lower: Bound<i64>,
-        upper: Bound<i64>,
-        max_doc: DocId,
-        score: Score,
-    ) -> Self {
-        let mut s = Self {
-            col,
-            is_full,
-            lower,
-            upper,
-            doc: 0,
-            max_doc,
-            score,
-        };
-        s.skip_to_match(0);
-        s
-    }
-
-    #[inline]
-    fn doc_matches(&self, d: DocId) -> bool {
-        if self.is_full {
-            if let Some(v) = self.col.first(d) {
-                return matches_i64(v, self.lower, self.upper);
-            }
-            return false;
-        }
-        for v in self.col.values_for_doc(d) {
-            if matches_i64(v, self.lower, self.upper) {
-                return true;
-            }
-        }
-        false
-    }
-
-    #[inline]
-    fn skip_to_match(&mut self, mut d: DocId) {
-        while d < self.max_doc {
-            if self.doc_matches(d) {
-                self.doc = d;
-                return;
-            }
-            d += 1;
-        }
-        self.doc = TERMINATED;
-    }
-}
-
-impl DocSet for I64RangeScorer {
-    #[inline]
-    fn advance(&mut self) -> DocId {
-        if self.doc == TERMINATED {
-            return TERMINATED;
-        }
-        self.skip_to_match(self.doc + 1);
-        self.doc
-    }
-
-    #[inline]
-    fn seek(&mut self, target: DocId) -> DocId {
-        if target <= self.doc || self.doc == TERMINATED {
-            return self.doc;
-        }
-        self.skip_to_match(target);
-        self.doc
-    }
-
-    #[inline]
-    fn doc(&self) -> DocId {
-        self.doc
-    }
-
-    #[inline]
-    fn size_hint(&self) -> u32 {
-        self.max_doc
-    }
-}
-
-impl Scorer for I64RangeScorer {
-    #[inline]
-    fn score(&mut self) -> Score {
-        self.score
-    }
-}
-
-struct F64RangeScorer {
-    col: Column<f64>,
-    is_full: bool,
-    lower: Bound<f64>,
-    upper: Bound<f64>,
-    doc: DocId,
-    max_doc: DocId,
-    score: Score,
-}
-
-impl F64RangeScorer {
-    fn new(
-        col: Column<f64>,
-        is_full: bool,
-        lower: Bound<f64>,
-        upper: Bound<f64>,
-        max_doc: DocId,
-        score: Score,
-    ) -> Self {
-        let mut s = Self {
-            col,
-            is_full,
-            lower,
-            upper,
-            doc: 0,
-            max_doc,
-            score,
-        };
-        s.skip_to_match(0);
-        s
-    }
-
-    #[inline]
-    fn doc_matches(&self, d: DocId) -> bool {
-        if self.is_full {
-            if let Some(v) = self.col.first(d) {
-                return matches_f64(v, self.lower, self.upper);
-            }
-            return false;
-        }
-        for v in self.col.values_for_doc(d) {
-            if matches_f64(v, self.lower, self.upper) {
-                return true;
-            }
-        }
-        false
-    }
-
-    #[inline]
-    fn skip_to_match(&mut self, mut d: DocId) {
-        while d < self.max_doc {
-            if self.doc_matches(d) {
-                self.doc = d;
-                return;
-            }
-            d += 1;
-        }
-        self.doc = TERMINATED;
-    }
-}
-
-impl DocSet for F64RangeScorer {
-    #[inline]
-    fn advance(&mut self) -> DocId {
-        if self.doc == TERMINATED {
-            return TERMINATED;
-        }
-        self.skip_to_match(self.doc + 1);
-        self.doc
-    }
-
-    #[inline]
-    fn seek(&mut self, target: DocId) -> DocId {
-        if target <= self.doc || self.doc == TERMINATED {
-            return self.doc;
-        }
-        self.skip_to_match(target);
-        self.doc
-    }
-
-    #[inline]
-    fn doc(&self) -> DocId {
-        self.doc
-    }
-
-    #[inline]
-    fn size_hint(&self) -> u32 {
-        self.max_doc
-    }
-}
-
-impl Scorer for F64RangeScorer {
-    #[inline]
-    fn score(&mut self) -> Score {
-        self.score
+        let count = searcher.search(&bq, &Count).unwrap();
+        assert_eq!(count, 150);
+        // Only the 1 segment containing CIK 2 opened `filing_date`!
+        assert_eq!(cache.miss_count(), 1);
     }
 }

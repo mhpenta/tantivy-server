@@ -1,6 +1,7 @@
 pub mod fast_range;
 pub mod function_score;
 pub mod intervals;
+pub mod seek_union;
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
@@ -16,9 +17,10 @@ use tantivy::schema::IndexRecordOption;
 use tantivy::{DateTime, Index, Score, Term};
 
 use crate::engine::fast_field_cache::FastFieldCache;
-use crate::engine::query::fast_range::{FastFieldRangeQuery, FastRangeBounds};
+use crate::engine::query::fast_range::{CachedFastFieldRangeQuery, CachedRangeBounds};
 use crate::engine::query::function_score::compile_function_score;
 use crate::engine::query::intervals::{IntervalLeafTerm, IntervalsQuery};
+use crate::engine::query::seek_union::SeekableTermUnionQuery;
 use crate::engine::schema::{
     analyze_terms, parse_date_value, value_as_f64, value_as_i64, value_as_string, CompiledSchema,
     FieldKind, FIELD_ID,
@@ -143,6 +145,29 @@ pub(crate) fn compile_clause(
     runtime_error: &Arc<Mutex<Option<String>>>,
     fast_field_cache: Option<&Arc<FastFieldCache>>,
 ) -> Result<Box<dyn Query>> {
+    compile_clause_inner(
+        raw,
+        schema,
+        index,
+        filter_context,
+        false,
+        hl,
+        runtime_error,
+        fast_field_cache,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_clause_inner(
+    raw: &Value,
+    schema: &CompiledSchema,
+    index: &Index,
+    filter_context: bool,
+    in_conjunction: bool,
+    hl: &mut HighlightSpec,
+    runtime_error: &Arc<Mutex<Option<String>>>,
+    fast_field_cache: Option<&Arc<FastFieldCache>>,
+) -> Result<Box<dyn Query>> {
     let obj = raw
         .as_object()
         .ok_or_else(|| AppError::Invalid("query clause must be a JSON object".into()))?;
@@ -175,7 +200,7 @@ pub(crate) fn compile_clause(
         "exists" => compile_exists(val, schema)?,
         "prefix" => compile_prefix(val, schema, filter_context, hl)?,
         "wildcard" => compile_wildcard(val, schema, filter_context)?,
-        "match" => compile_match(val, schema, index, filter_context, hl)?,
+        "match" => compile_match(val, schema, index, filter_context, in_conjunction, hl)?,
         "match_phrase" => compile_match_phrase(val, schema, index, filter_context, hl)?,
         "match_phrase_prefix" => {
             compile_match_phrase_prefix(val, schema, index, filter_context, hl)?
@@ -196,6 +221,7 @@ pub(crate) fn compile_clause(
             schema,
             index,
             filter_context,
+            in_conjunction,
             hl,
             runtime_error,
             fast_field_cache,
@@ -220,6 +246,37 @@ fn compile_match_all(val: &Value) -> Result<Box<dyn Query>> {
     Ok(apply_boost(q, boost))
 }
 
+fn must_clause_priority(raw: &Value) -> u8 {
+    let Some(obj) = raw.as_object() else {
+        return 2;
+    };
+    let Some((key, val)) = obj.iter().next() else {
+        return 2;
+    };
+    match key.as_str() {
+        // Selective inverted-index exact filters go first so Tantivy's
+        // `create_aligned_scorers_for_intersection` short-circuits empty segments and
+        // anchors `candidate` before phrase, union, or range scorers are initialized.
+        "term" | "ids" | "exists" | "terms" => 0,
+        "match_phrase" | "intervals" => 1,
+        "match" => {
+            let is_and = val
+                .as_object()
+                .and_then(|o| o.values().next())
+                .and_then(|inner| inner.as_object())
+                .and_then(|inner| inner.get("operator"))
+                .and_then(|op| op.as_str())
+                .map(|s| s.eq_ignore_ascii_case("and"))
+                .unwrap_or(false);
+            if is_and { 1 } else { 2 }
+        }
+        // Range filters run last so their lazy `scorer_danger` performs O(1) point checks
+        // against candidates supplied by the inverted-index clauses above.
+        "range" => 3,
+        _ => 2,
+    }
+}
+
 fn compile_bool(
     val: &Value,
     schema: &CompiledSchema,
@@ -233,8 +290,17 @@ fn compile_bool(
         .as_object()
         .ok_or_else(|| AppError::Invalid("bool query must be an object".into()))?;
 
-    let mut must_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-    let mut filter_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    let must_filter_count = obj
+        .get("must")
+        .map(|v| clause_list(v).len())
+        .unwrap_or(0)
+        + obj
+            .get("filter")
+            .map(|v| clause_list(v).len())
+            .unwrap_or(0);
+    let has_conjunction = must_filter_count >= 2;
+
+    let mut must_clauses: Vec<(u8, Box<dyn Query>)> = Vec::new();
     let mut must_not_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     let mut should_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     let mut has_must_or_filter = false;
@@ -244,13 +310,15 @@ fn compile_bool(
             "must" => {
                 for item in clause_list(v) {
                     has_must_or_filter = true;
+                    let prio = must_clause_priority(item);
                     must_clauses.push((
-                        Occur::Must,
-                        compile_clause(
+                        prio,
+                        compile_clause_inner(
                             item,
                             schema,
                             index,
                             filter_context,
+                            has_conjunction,
                             hl,
                             runtime_error,
                             fast_field_cache,
@@ -261,26 +329,29 @@ fn compile_bool(
             "filter" => {
                 for item in clause_list(v) {
                     has_must_or_filter = true;
-                    let sub = compile_clause(
+                    let prio = must_clause_priority(item);
+                    let sub = compile_clause_inner(
                         item,
                         schema,
                         index,
                         true,
+                        has_conjunction,
                         hl,
                         runtime_error,
                         fast_field_cache,
                     )?;
-                    filter_clauses.push((Occur::Must, Box::new(ConstScoreQuery::new(sub, 0.0))));
+                    must_clauses.push((prio, Box::new(ConstScoreQuery::new(sub, 0.0))));
                 }
             }
             "must_not" => {
                 for item in clause_list(v) {
                     let mut dummy_hl = HighlightSpec::default();
-                    let sub = compile_clause(
+                    let sub = compile_clause_inner(
                         item,
                         schema,
                         index,
                         true,
+                        false,
                         &mut dummy_hl,
                         runtime_error,
                         fast_field_cache,
@@ -292,11 +363,12 @@ fn compile_bool(
                 for item in clause_list(v) {
                     should_clauses.push((
                         Occur::Should,
-                        compile_clause(
+                        compile_clause_inner(
                             item,
                             schema,
                             index,
                             filter_context,
+                            false,
                             hl,
                             runtime_error,
                             fast_field_cache,
@@ -313,13 +385,13 @@ fn compile_bool(
         }
     }
 
-    // Place selective `must` clauses before `filter` clauses so Tantivy's intersection
-    // short-circuits empty segments before touching fast-field range filters.
+    must_clauses.sort_by_key(|(prio, _)| *prio);
     let mut clauses = Vec::with_capacity(
-        must_clauses.len() + filter_clauses.len() + must_not_clauses.len() + should_clauses.len(),
+        must_clauses.len() + must_not_clauses.len() + should_clauses.len() + 1,
     );
-    clauses.extend(must_clauses);
-    clauses.extend(filter_clauses);
+    for (_, q) in must_clauses {
+        clauses.push((Occur::Must, q));
+    }
     clauses.extend(must_not_clauses);
 
     let min_should = parse_min_should_match(
@@ -490,120 +562,131 @@ fn compile_range(
         return Ok(Box::new(EmptyQuery));
     };
 
-    // Fast path: for fast-field Date / I64 / F64 fields, use FastFieldRangeQuery with
-    // O(1) segment min/max pruning + cached columnar checks instead of scanning thousands
-    // of inverted-index terms on every request.
+    // Fast path: for fast-field Date / I64 / F64 fields, use CachedFastFieldRangeQuery with
+    // O(1) segment min/max pruning, cached columnar handles, and lazy `scorer_danger` point
+    // lookups (avoiding both eager doc_id=0 scans and full-segment bitset materialization).
     if spec.fast {
-        match spec.kind {
-            FieldKind::Date => {
-                let lower = if let Some(v) = obj.get("gte") {
-                    Bound::Included(
-                        parse_date_value(v, false)
-                            .ok_or_else(|| AppError::Invalid(format!("invalid date range bound: {v}")))?,
-                    )
-                } else if let Some(v) = obj.get("gt") {
-                    Bound::Excluded(
-                        parse_date_value(v, true)
-                            .ok_or_else(|| AppError::Invalid(format!("invalid date range bound: {v}")))?,
-                    )
-                } else {
-                    Bound::Unbounded
-                };
-                let upper = if let Some(v) = obj.get("lte") {
-                    Bound::Included(
-                        parse_date_value(v, true)
-                            .ok_or_else(|| AppError::Invalid(format!("invalid date range bound: {v}")))?,
-                    )
-                } else if let Some(v) = obj.get("lt") {
-                    Bound::Excluded(
-                        parse_date_value(v, false)
-                            .ok_or_else(|| AppError::Invalid(format!("invalid date range bound: {v}")))?,
-                    )
-                } else {
-                    Bound::Unbounded
-                };
-                return Ok(Box::new(FastFieldRangeQuery::new(
-                    field_name.to_string(),
-                    handle,
-                    spec.indexed,
-                    FastRangeBounds::Date { lower, upper },
-                    boost.unwrap_or(1.0),
-                    fast_field_cache.cloned(),
-                )));
+        if let Some(cache) = fast_field_cache {
+            match spec.kind {
+                FieldKind::Date => {
+                    let lower = if let Some(v) = obj.get("gte") {
+                        Bound::Included(
+                            parse_date_value(v, false).ok_or_else(|| {
+                                AppError::Invalid(format!("invalid date range bound: {v}"))
+                            })?,
+                        )
+                    } else if let Some(v) = obj.get("gt") {
+                        Bound::Excluded(
+                            parse_date_value(v, true).ok_or_else(|| {
+                                AppError::Invalid(format!("invalid date range bound: {v}"))
+                            })?,
+                        )
+                    } else {
+                        Bound::Unbounded
+                    };
+                    let upper = if let Some(v) = obj.get("lte") {
+                        Bound::Included(
+                            parse_date_value(v, true).ok_or_else(|| {
+                                AppError::Invalid(format!("invalid date range bound: {v}"))
+                            })?,
+                        )
+                    } else if let Some(v) = obj.get("lt") {
+                        Bound::Excluded(
+                            parse_date_value(v, false).ok_or_else(|| {
+                                AppError::Invalid(format!("invalid date range bound: {v}"))
+                            })?,
+                        )
+                    } else {
+                        Bound::Unbounded
+                    };
+                    let q: Box<dyn Query> = Box::new(CachedFastFieldRangeQuery::new(
+                        field_name,
+                        CachedRangeBounds::Date { lower, upper },
+                        Arc::clone(cache),
+                    ));
+                    return Ok(apply_boost(q, boost));
+                }
+                FieldKind::I64 => {
+                    let lower = if let Some(v) = obj.get("gte") {
+                        Bound::Included(
+                            value_as_i64(v).ok_or_else(|| {
+                                AppError::Invalid(format!("invalid i64 range bound: {v}"))
+                            })?,
+                        )
+                    } else if let Some(v) = obj.get("gt") {
+                        Bound::Excluded(
+                            value_as_i64(v).ok_or_else(|| {
+                                AppError::Invalid(format!("invalid i64 range bound: {v}"))
+                            })?,
+                        )
+                    } else {
+                        Bound::Unbounded
+                    };
+                    let upper = if let Some(v) = obj.get("lte") {
+                        Bound::Included(
+                            value_as_i64(v).ok_or_else(|| {
+                                AppError::Invalid(format!("invalid i64 range bound: {v}"))
+                            })?,
+                        )
+                    } else if let Some(v) = obj.get("lt") {
+                        Bound::Excluded(
+                            value_as_i64(v).ok_or_else(|| {
+                                AppError::Invalid(format!("invalid i64 range bound: {v}"))
+                            })?,
+                        )
+                    } else {
+                        Bound::Unbounded
+                    };
+                    let q: Box<dyn Query> = Box::new(CachedFastFieldRangeQuery::new(
+                        field_name,
+                        CachedRangeBounds::I64 { lower, upper },
+                        Arc::clone(cache),
+                    ));
+                    return Ok(apply_boost(q, boost));
+                }
+                FieldKind::F64 => {
+                    let lower = if let Some(v) = obj.get("gte") {
+                        Bound::Included(
+                            value_as_f64(v).ok_or_else(|| {
+                                AppError::Invalid(format!("invalid f64 range bound: {v}"))
+                            })?,
+                        )
+                    } else if let Some(v) = obj.get("gt") {
+                        Bound::Excluded(
+                            value_as_f64(v).ok_or_else(|| {
+                                AppError::Invalid(format!("invalid f64 range bound: {v}"))
+                            })?,
+                        )
+                    } else {
+                        Bound::Unbounded
+                    };
+                    let upper = if let Some(v) = obj.get("lte") {
+                        Bound::Included(
+                            value_as_f64(v).ok_or_else(|| {
+                                AppError::Invalid(format!("invalid f64 range bound: {v}"))
+                            })?,
+                        )
+                    } else if let Some(v) = obj.get("lt") {
+                        Bound::Excluded(
+                            value_as_f64(v).ok_or_else(|| {
+                                AppError::Invalid(format!("invalid f64 range bound: {v}"))
+                            })?,
+                        )
+                    } else {
+                        Bound::Unbounded
+                    };
+                    let q: Box<dyn Query> = Box::new(CachedFastFieldRangeQuery::new(
+                        field_name,
+                        CachedRangeBounds::F64 { lower, upper },
+                        Arc::clone(cache),
+                    ));
+                    return Ok(apply_boost(q, boost));
+                }
+                FieldKind::Bool => {
+                    return Err(AppError::Invalid("range not supported on boolean field".into()));
+                }
+                FieldKind::Keyword | FieldKind::Text => {}
             }
-            FieldKind::I64 => {
-                let lower = if let Some(v) = obj.get("gte") {
-                    Bound::Included(
-                        value_as_i64(v)
-                            .ok_or_else(|| AppError::Invalid(format!("invalid i64 range bound: {v}")))?,
-                    )
-                } else if let Some(v) = obj.get("gt") {
-                    Bound::Excluded(
-                        value_as_i64(v)
-                            .ok_or_else(|| AppError::Invalid(format!("invalid i64 range bound: {v}")))?,
-                    )
-                } else {
-                    Bound::Unbounded
-                };
-                let upper = if let Some(v) = obj.get("lte") {
-                    Bound::Included(
-                        value_as_i64(v)
-                            .ok_or_else(|| AppError::Invalid(format!("invalid i64 range bound: {v}")))?,
-                    )
-                } else if let Some(v) = obj.get("lt") {
-                    Bound::Excluded(
-                        value_as_i64(v)
-                            .ok_or_else(|| AppError::Invalid(format!("invalid i64 range bound: {v}")))?,
-                    )
-                } else {
-                    Bound::Unbounded
-                };
-                return Ok(Box::new(FastFieldRangeQuery::new(
-                    field_name.to_string(),
-                    handle,
-                    spec.indexed,
-                    FastRangeBounds::I64 { lower, upper },
-                    boost.unwrap_or(1.0),
-                    fast_field_cache.cloned(),
-                )));
-            }
-            FieldKind::F64 => {
-                let lower = if let Some(v) = obj.get("gte") {
-                    Bound::Included(
-                        value_as_f64(v)
-                            .ok_or_else(|| AppError::Invalid(format!("invalid f64 range bound: {v}")))?,
-                    )
-                } else if let Some(v) = obj.get("gt") {
-                    Bound::Excluded(
-                        value_as_f64(v)
-                            .ok_or_else(|| AppError::Invalid(format!("invalid f64 range bound: {v}")))?,
-                    )
-                } else {
-                    Bound::Unbounded
-                };
-                let upper = if let Some(v) = obj.get("lte") {
-                    Bound::Included(
-                        value_as_f64(v)
-                            .ok_or_else(|| AppError::Invalid(format!("invalid f64 range bound: {v}")))?,
-                    )
-                } else if let Some(v) = obj.get("lt") {
-                    Bound::Excluded(
-                        value_as_f64(v)
-                            .ok_or_else(|| AppError::Invalid(format!("invalid f64 range bound: {v}")))?,
-                    )
-                } else {
-                    Bound::Unbounded
-                };
-                return Ok(Box::new(FastFieldRangeQuery::new(
-                    field_name.to_string(),
-                    handle,
-                    spec.indexed,
-                    FastRangeBounds::F64 { lower, upper },
-                    boost.unwrap_or(1.0),
-                    fast_field_cache.cloned(),
-                )));
-            }
-            _ => {}
         }
     }
 
@@ -765,6 +848,7 @@ fn compile_match(
     schema: &CompiledSchema,
     index: &Index,
     filter_context: bool,
+    in_conjunction: bool,
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
     let (field_name, raw_v) = single_entry(val, "match")?;
@@ -812,10 +896,17 @@ fn compile_match(
     }
 
     let mut subqueries: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(tokens.len());
+    let mut exact_terms: Vec<(Term, IndexRecordOption)> = Vec::with_capacity(tokens.len());
+    let mut any_fuzzy = false;
     let occur = if operator_and {
         Occur::Must
     } else {
         Occur::Should
+    };
+    let rec_opt = if filter_context {
+        IndexRecordOption::Basic
+    } else {
+        IndexRecordOption::WithFreqs
     };
 
     for (_, tok) in tokens {
@@ -825,9 +916,11 @@ fn compile_match(
         let term = Term::from_field_text(handle, &tok);
         let dist = resolve_fuzziness(fuzziness, tok.len())?;
         let sub: Box<dyn Query> = if dist > 0 {
+            any_fuzzy = true;
             Box::new(FuzzyTermQuery::new(term, dist, true))
         } else {
-            Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs))
+            exact_terms.push((term.clone(), rec_opt));
+            Box::new(TermQuery::new(term, rec_opt))
         };
         subqueries.push((occur, sub));
     }
@@ -836,16 +929,25 @@ fn compile_match(
         return Ok(apply_boost(subqueries.pop().unwrap().1, boost));
     }
 
-    let mut bq = BooleanQuery::new(subqueries);
     if !operator_and {
-        let min_m = parse_min_should_match(min_should_raw, bq.clauses().len(), false)?;
-        if min_m > bq.clauses().len() {
+        let min_m = parse_min_should_match(min_should_raw, subqueries.len(), false)?;
+        if min_m > subqueries.len() {
             return Ok(Box::new(EmptyQuery));
         }
+        if in_conjunction && !any_fuzzy && min_m <= 1 && exact_terms.len() <= 32 {
+            return Ok(apply_boost(
+                Box::new(SeekableTermUnionQuery::new(exact_terms)),
+                boost,
+            ));
+        }
+        let mut bq = BooleanQuery::new(subqueries);
         if min_m > 0 {
             bq.set_minimum_number_should_match(min_m);
         }
+        return Ok(apply_boost(Box::new(bq), boost));
     }
+
+    let bq = BooleanQuery::new(subqueries);
     Ok(apply_boost(Box::new(bq), boost))
 }
 
@@ -1060,7 +1162,7 @@ fn compile_multi_match(
                 filter_context,
                 hl,
             )?,
-            _ => compile_match(&Value::Object(wrapper), schema, index, filter_context, hl)?,
+            _ => compile_match(&Value::Object(wrapper), schema, index, filter_context, false, hl)?,
         };
         sub_queries.push(sub);
     }
@@ -1306,11 +1408,13 @@ fn compile_intervals(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_nested(
     val: &Value,
     schema: &CompiledSchema,
     index: &Index,
     filter_context: bool,
+    in_conjunction: bool,
     hl: &mut HighlightSpec,
     runtime_error: &Arc<Mutex<Option<String>>>,
     fast_field_cache: Option<&Arc<FastFieldCache>>,
@@ -1322,11 +1426,12 @@ fn compile_nested(
     let inner = obj
         .get("query")
         .ok_or_else(|| AppError::Invalid("nested query requires 'query'".into()))?;
-    compile_clause(
+    compile_clause_inner(
         inner,
         schema,
         index,
         filter_context,
+        in_conjunction,
         hl,
         runtime_error,
         fast_field_cache,

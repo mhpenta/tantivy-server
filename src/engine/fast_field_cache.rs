@@ -1,84 +1,17 @@
 use std::collections::{HashMap, HashSet};
-use std::ops::Bound;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 
 use tantivy::columnar::{Column, StrColumn};
 use tantivy::index::SegmentId;
 use tantivy::{DateTime, Searcher, SegmentReader};
 
+use crate::engine::schema::{CompiledSchema, FieldKind};
 use crate::error::Result;
 
 /// Upper bound on cached `(segment_id, field, kind)` entries per index to avoid
 /// unbounded growth on schemas with thousands of distinct fast fields.
 const MAX_CACHED_COLUMNS: usize = 8_192;
-
-/// Memory budget for cached per-segment range filter bitsets (128 MiB).
-const MAX_RANGE_BITSET_BYTES: usize = 128 * 1024 * 1024;
-const MAX_RANGE_SEEN_KEYS: usize = 4_096;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RangeBoundKey {
-    Unbounded,
-    Included(i64),
-    Excluded(i64),
-}
-
-impl RangeBoundKey {
-    pub fn from_i64_bound(b: Bound<i64>) -> Self {
-        match b {
-            Bound::Unbounded => Self::Unbounded,
-            Bound::Included(v) => Self::Included(v),
-            Bound::Excluded(v) => Self::Excluded(v),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct RangeBitsetKey {
-    pub segment_id: SegmentId,
-    pub field: String,
-    pub lower: RangeBoundKey,
-    pub upper: RangeBoundKey,
-}
-
-#[derive(Debug)]
-pub struct CachedBitset {
-    pub words: Vec<u64>,
-    pub max_doc: u32,
-    pub count: u32,
-}
-
-impl CachedBitset {
-    #[inline]
-    pub fn byte_len(&self) -> usize {
-        self.words.len() * std::mem::size_of::<u64>()
-    }
-
-    #[inline]
-    pub fn next_set_bit(&self, from: u32) -> Option<u32> {
-        if from >= self.max_doc {
-            return None;
-        }
-        let mut word_idx = (from >> 6) as usize;
-        if word_idx >= self.words.len() {
-            return None;
-        }
-        let bit_off = from & 63;
-        let mut w = self.words[word_idx] & (!0u64 << bit_off);
-        loop {
-            if w != 0 {
-                let doc = ((word_idx as u32) << 6) + w.trailing_zeros();
-                return if doc < self.max_doc { Some(doc) } else { None };
-            }
-            word_idx += 1;
-            if word_idx >= self.words.len() {
-                return None;
-            }
-            w = self.words[word_idx];
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum CacheColKind {
@@ -121,9 +54,6 @@ enum CachedCol {
 #[derive(Default)]
 pub struct FastFieldCache {
     entries: RwLock<HashMap<CacheKey, CachedCol>>,
-    range_seen: RwLock<HashSet<RangeBitsetKey>>,
-    range_bitsets: RwLock<HashMap<RangeBitsetKey, Arc<CachedBitset>>>,
-    range_bitset_bytes: AtomicUsize,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -213,49 +143,31 @@ impl FastFieldCache {
         Ok(opened)
     }
 
-    /// Look up a cached range filter bitset for `(segment_id, field, lower, upper)`.
-    pub fn get_range_bitset(&self, key: &RangeBitsetKey) -> Option<Arc<CachedBitset>> {
-        self.range_bitsets.read().ok()?.get(key).cloned()
-    }
-
-    /// Usage-tracking gate (mirrors Lucene's UsageTrackingQueryCachingPolicy):
-    /// returns `true` on the 2nd+ time a filter key is seen so one-off filters never
-    /// pay bitset build cost, while repeated filters (like Modeledge's 5y/1y date bounds)
-    /// are cached per immutable segment.
-    pub fn should_cache_range_bitset(&self, key: &RangeBitsetKey) -> bool {
-        if let Ok(guard) = self.range_seen.read() {
-            if guard.contains(key) {
-                return true;
+    /// Pre-opens numeric and date fast-field columns across all live segments so the first
+    /// range or sort query avoids cold `BlockwiseLinear` footer deserialization latency.
+    pub fn warm_numeric_and_date_fields(&self, searcher: &Searcher, schema: &CompiledSchema) {
+        for (name, spec) in &schema.spec.fields {
+            if !spec.fast {
+                continue;
             }
-        }
-        if let Ok(mut guard) = self.range_seen.write() {
-            if guard.len() >= MAX_RANGE_SEEN_KEYS {
-                guard.clear();
+            for seg in searcher.segment_readers() {
+                match spec.kind {
+                    FieldKind::Date => {
+                        let _ = self.get_date(seg, name);
+                    }
+                    FieldKind::I64 => {
+                        let _ = self.get_i64(seg, name);
+                    }
+                    FieldKind::F64 => {
+                        let _ = self.get_f64(seg, name);
+                    }
+                    FieldKind::Bool | FieldKind::Keyword | FieldKind::Text => {}
+                }
             }
-            return !guard.insert(key.clone());
-        }
-        false
-    }
-
-    pub fn insert_range_bitset(&self, key: RangeBitsetKey, bitset: Arc<CachedBitset>) {
-        let bytes = bitset.byte_len();
-        if bytes > MAX_RANGE_BITSET_BYTES / 2 {
-            return;
-        }
-        if let Ok(mut guard) = self.range_bitsets.write() {
-            if guard.contains_key(&key) {
-                return;
-            }
-            if self.range_bitset_bytes.load(Ordering::Relaxed) + bytes > MAX_RANGE_BITSET_BYTES {
-                guard.clear();
-                self.range_bitset_bytes.store(0, Ordering::Relaxed);
-            }
-            guard.insert(key, bitset);
-            self.range_bitset_bytes.fetch_add(bytes, Ordering::Relaxed);
         }
     }
 
-    /// Evicts cached columns and range bitsets belonging to segments that are no longer live.
+    /// Evicts cached columns belonging to segments that are no longer live in `searcher`.
     pub fn retain_segments(&self, searcher: &Searcher) {
         let live: HashSet<SegmentId> = searcher
             .segment_readers()
@@ -264,14 +176,6 @@ impl FastFieldCache {
             .collect();
         if let Ok(mut guard) = self.entries.write() {
             guard.retain(|k, _| live.contains(&k.segment_id));
-        }
-        if let Ok(mut guard) = self.range_seen.write() {
-            guard.retain(|k| live.contains(&k.segment_id));
-        }
-        if let Ok(mut guard) = self.range_bitsets.write() {
-            guard.retain(|k, _| live.contains(&k.segment_id));
-            let remaining: usize = guard.values().map(|b| b.byte_len()).sum();
-            self.range_bitset_bytes.store(remaining, Ordering::Relaxed);
         }
     }
 
