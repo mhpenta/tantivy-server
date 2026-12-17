@@ -1,6 +1,7 @@
 pub mod fast_range;
 pub mod function_score;
 pub mod intervals;
+pub mod phrase_prefix;
 pub mod seek_union;
 
 use std::collections::{BTreeMap, HashSet};
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery,
-    FuzzyTermQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query, QueryParser, RangeQuery,
+    FuzzyTermQuery, Occur, PhraseQuery, Query, QueryParser, RangeQuery,
     RegexQuery, TermQuery, TermSetQuery,
 };
 use tantivy::schema::IndexRecordOption;
@@ -20,6 +21,7 @@ use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::query::fast_range::{CachedFastFieldRangeQuery, CachedRangeBounds};
 use crate::engine::query::function_score::compile_function_score;
 use crate::engine::query::intervals::{IntervalLeafTerm, IntervalsQuery};
+use crate::engine::query::phrase_prefix::ScoredPhrasePrefixQuery;
 use crate::engine::query::seek_union::SeekableTermUnionQuery;
 use crate::engine::schema::{
     analyze_terms, parse_date_value, value_as_f64, value_as_i64, value_as_string, CompiledSchema,
@@ -1020,7 +1022,7 @@ fn compile_match_phrase_prefix(
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
     let (field_name, raw_v) = single_entry(val, "match_phrase_prefix")?;
-    let (text, max_expansions, boost) = if let Some(obj) = raw_v.as_object() {
+    let (text, max_expansions, slop, analyzer_override, boost) = if let Some(obj) = raw_v.as_object() {
         let q = obj
             .get("query")
             .and_then(|v| v.as_str())
@@ -1029,10 +1031,12 @@ fn compile_match_phrase_prefix(
             .get("max_expansions")
             .and_then(|v| v.as_u64())
             .unwrap_or(50) as u32;
+        let sl = obj.get("slop").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let an = obj.get("analyzer").and_then(|v| v.as_str());
         let b = obj.get("boost").and_then(|v| v.as_f64()).map(|x| x as Score);
-        (q, me, b)
+        (q, me, sl, an, b)
     } else if let Some(q) = raw_v.as_str() {
-        (q, 50, None)
+        (q, 50, 0, None, None)
     } else {
         return Err(AppError::Invalid(
             "match_phrase_prefix must be string or object".into(),
@@ -1045,7 +1049,9 @@ fn compile_match_phrase_prefix(
     let Some(handle) = schema.field_handle(field_name) else {
         return Ok(Box::new(EmptyQuery));
     };
-    let analyzer = spec.analyzer.as_deref().unwrap_or("standard");
+    let analyzer = analyzer_override
+        .or(spec.analyzer.as_deref())
+        .unwrap_or("standard");
     let tokens = analyze_terms(index, analyzer, text);
     if tokens.is_empty() {
         return Ok(Box::new(EmptyQuery));
@@ -1053,24 +1059,16 @@ fn compile_match_phrase_prefix(
 
     if !filter_context {
         let phrase_words: Vec<String> = tokens.iter().map(|(_, t)| t.clone()).collect();
-        hl.add_phrase(field_name, phrase_words, 0, true);
-    }
-
-    if tokens.len() == 1 {
-        let pattern = format!("{}.*", escape_regex(&tokens[0].1));
-        let q: Box<dyn Query> = Box::new(
-            RegexQuery::from_pattern(&pattern, handle)
-                .map_err(|e| AppError::Invalid(format!("invalid prefix: {e}")))?,
-        );
-        return Ok(apply_boost(q, boost));
+        hl.add_phrase(field_name, phrase_words, slop as usize, true);
     }
 
     let terms_with_offset: Vec<(usize, Term)> = tokens
         .into_iter()
         .map(|(pos, tok)| (pos, Term::from_field_text(handle, &tok)))
         .collect();
-    let mut ppq = PhrasePrefixQuery::new_with_offset(terms_with_offset);
+    let mut ppq = ScoredPhrasePrefixQuery::new_with_offset(terms_with_offset);
     ppq.set_max_expansions(max_expansions);
+    ppq.set_slop(slop);
     Ok(apply_boost(Box::new(ppq), boost))
 }
 

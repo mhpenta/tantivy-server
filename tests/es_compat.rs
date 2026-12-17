@@ -1578,3 +1578,214 @@ async fn structured_json_http_request_logging_is_flat_and_correlated() {
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn match_phrase_prefix_ranks_typed_company_first_over_sub_industry_boost() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+
+    let company_mapping = json!({
+        "settings": {
+            "analysis": {
+                "normalizer": {
+                    "case_insensitive_normalizer": { "type": "custom", "filter": ["lowercase"] }
+                }
+            }
+        },
+        "mappings": {
+            "properties": {
+                "cik": { "type": "keyword" },
+                "name": {
+                    "type": "text",
+                    "fields": {
+                        "keyword_case_insensitive": {
+                            "type": "keyword",
+                            "normalizer": "case_insensitive_normalizer"
+                        }
+                    }
+                },
+                "sub_industry": { "type": "text" },
+                "tickers": {
+                    "type": "nested",
+                    "properties": { "ticker": { "type": "keyword" } }
+                },
+                "former_names": {
+                    "type": "nested",
+                    "properties": { "name": { "type": "text" } }
+                }
+            }
+        }
+    });
+    let (st, _, _) = send_json(&app, Method::PUT, "/companies", Some(company_mapping)).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Seed companies mirroring Modeledge's dropdown workload: Digi Power X Inc. plus
+    // electric/power utilities whose name, former_names, and sub_industry all match "power",
+    // along with extra power* terms so prefix expansion mirrors Lucene MultiPhraseQuery IDF.
+    let mut bulk = String::new();
+    let companies = [
+        ("1854368", "Digi Power X Inc.", "Bitcoin Mining and HPC Data Centers", "DGXX", ""),
+        ("1174169", "Algonquin Power & Utilities Corp.", "Power & Utilities", "AQN", "Algonquin Power Income Fund"),
+        ("1280452", "Monolithic Power Systems Inc", "power electronics", "MPWR", "Monolithic Power"),
+        ("887225", "Korea Electric Power Corporation", "Electric Power Generation", "KEP", "Korea Power"),
+        ("1828723", "Altus Power Inc", "Solar Power Generation", "AMPS", "Altus Power America"),
+        ("4904", "American Electric Power Company Inc.", "Electric Power Generation", "AEP", "American Power"),
+        ("100001", "Powerhouse Energy Group", "Clean Energy", "PHE", ""),
+        ("100002", "Powertech Industrial Systems", "Industrial", "PTI", ""),
+        ("100003", "Powerfleet Logistics Corp", "Telematics", "AIOT", ""),
+        ("100004", "Powerschool Holdings Inc", "EdTech", "PWSC", ""),
+        ("100005", "Powerplay Gaming Ltd", "Gaming", "PPLY", ""),
+        ("100006", "Powerdyne International", "Machinery", "PWDY", ""),
+        ("100007", "Apple Inc.", "Consumer Electronics", "AAPL", ""),
+        ("100008", "Microsoft Corporation", "Enterprise Software", "MSFT", ""),
+    ];
+    for (cik, name, sub, ticker, former) in companies {
+        bulk.push_str(&format!("{{\"index\":{{\"_id\":\"{cik}\"}}}}\n"));
+        let former_arr = if former.is_empty() {
+            json!([])
+        } else {
+            json!([{ "name": former }])
+        };
+        bulk.push_str(
+            &json!({
+                "cik": cik,
+                "name": name,
+                "sub_industry": sub,
+                "tickers": [{ "ticker": ticker }],
+                "former_names": former_arr
+            })
+            .to_string(),
+        );
+        bulk.push('\n');
+    }
+    let (st, _) = send_raw(&app, Method::POST, "/companies/_bulk?refresh=true", &bulk).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. Standalone match_phrase_prefix must score with BM25 (> 1.0) and honor boost.
+    let (_, r1, _) = send_json(
+        &app,
+        Method::POST,
+        "/companies/_search",
+        Some(json!({
+            "query": { "match_phrase_prefix": { "name": { "query": "digi power", "boost": 1 } } }
+        })),
+    )
+    .await;
+    let (_, r2, _) = send_json(
+        &app,
+        Method::POST,
+        "/companies/_search",
+        Some(json!({
+            "query": { "match_phrase_prefix": { "name": { "query": "digi power", "boost": 2 } } }
+        })),
+    )
+    .await;
+    let s1 = r1["hits"]["hits"][0]["_score"].as_f64().unwrap();
+    let s2 = r2["hits"]["hits"][0]["_score"].as_f64().unwrap();
+    assert!(s1 > 5.0, "match_phrase_prefix should score via BM25, got {s1}");
+    assert!(
+        (s2 - s1 * 2.0).abs() < 1e-3,
+        "boost=2 should double match_phrase_prefix score: s1={s1}, s2={s2}"
+    );
+
+    // 2. Full Modeledge company dropdown query: "digi power" must rank Digi Power X Inc. #1.
+    let dropdown_query = json!({
+        "query": {
+            "bool": {
+                "should": [
+                    {
+                        "nested": {
+                            "path": "tickers",
+                            "query": { "bool": { "must": [{ "term": { "tickers.ticker": { "value": "DIGI POWER", "boost": 10 } } }] } }
+                        }
+                    },
+                    { "term": { "name.keyword_case_insensitive": { "value": "digi power", "boost": 15 } } },
+                    { "match": { "name": { "query": "digi power", "boost": 2 } } },
+                    { "match_phrase_prefix": { "name": { "query": "digi power", "boost": 2 } } },
+                    {
+                        "nested": {
+                            "path": "former_names",
+                            "query": { "bool": { "must": [{ "match": { "former_names.name": { "query": "digi power", "boost": 2 } } }] } }
+                        }
+                    },
+                    { "match": { "sub_industry": { "query": "digi power", "boost": 6 } } }
+                ]
+            }
+        },
+        "size": 10
+    });
+    let (st, res, _) = send_json(&app, Method::POST, "/companies/_search", Some(dropdown_query)).await;
+    assert_eq!(st, StatusCode::OK);
+    let hits = res["hits"]["hits"].as_array().unwrap();
+    assert!(!hits.is_empty());
+    assert_eq!(
+        hits[0]["_id"], "1854368",
+        "expected Digi Power X Inc. #1, got top hits: {hits:?}"
+    );
+    assert!(
+        hits[0]["_score"].as_f64().unwrap() > hits[1]["_score"].as_f64().unwrap(),
+        "Digi Power X Inc. should clearly outrank power-utility matches"
+    );
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn source_dates_are_returned_verbatim_as_stored() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+
+    let mapping = json!({
+        "mappings": {
+            "properties": {
+                "cik": { "type": "long" },
+                "filing_date": { "type": "date" },
+                "text_content": { "type": "text" }
+            }
+        }
+    });
+    let (st, _, _) = send_json(&app, Method::PUT, "/filings", Some(mapping)).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let dates = [
+        ("1", "2026-02-03T17:00:00-07:00"),
+        ("2", "2026-02-03T19:00:00-05:00"),
+        ("3", "2026-02-04T00:00:00Z"),
+    ];
+    for (id, dt) in dates {
+        let (st, _, _) = send_json(
+            &app,
+            Method::PUT,
+            &format!("/filings/_doc/{id}?refresh=true"),
+            Some(json!({ "cik": 2488, "filing_date": dt, "text_content": "revenue growth" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    for (id, expected_dt) in dates {
+        let (st, doc, _) = send_json(&app, Method::GET, &format!("/filings/_doc/{id}"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(doc["_source"]["filing_date"], expected_dt);
+    }
+
+    let (st, res, _) = send_json(
+        &app,
+        Method::POST,
+        "/filings/_search",
+        Some(json!({
+            "query": { "term": { "cik": 2488 } },
+            "sort": [{ "_id": { "order": "asc" } }],
+            "size": 10
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let hits = res["hits"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    for (i, (_, expected_dt)) in dates.iter().enumerate() {
+        assert_eq!(hits[i]["_source"]["filing_date"], *expected_dt);
+    }
+
+    engine.shutdown().await;
+}
