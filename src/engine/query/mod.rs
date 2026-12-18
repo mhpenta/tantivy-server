@@ -2,6 +2,7 @@ pub mod fast_range;
 pub mod function_score;
 pub mod intervals;
 pub mod phrase_prefix;
+pub mod query_string;
 pub mod seek_union;
 
 use std::collections::{BTreeMap, HashSet};
@@ -11,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery,
-    FuzzyTermQuery, Occur, PhraseQuery, Query, QueryParser, RangeQuery,
+    FuzzyTermQuery, Occur, PhraseQuery, Query, RangeQuery,
     RegexQuery, TermQuery, TermSetQuery,
 };
 use tantivy::schema::IndexRecordOption;
@@ -44,7 +45,9 @@ pub struct HighlightSpec {
     pub terms: BTreeMap<String, HashSet<String>>,
     /// Prefix strings (lowercased) per field.
     pub prefixes: BTreeMap<String, Vec<String>>,
-    /// Ordered phrases (with optional slop / trailing prefix) per field.
+    /// General wildcard patterns (`*` / `?`, lowercased) per field.
+    pub wildcards: BTreeMap<String, Vec<String>>,
+    /// Phrases (with optional slop / trailing prefix) per field.
     pub phrases: BTreeMap<String, Vec<HighlightPhrase>>,
 }
 
@@ -60,6 +63,13 @@ impl HighlightSpec {
         let entry = self.prefixes.entry(field.to_string()).or_default();
         if !entry.contains(&prefix) {
             entry.push(prefix);
+        }
+    }
+
+    pub fn add_wildcard(&mut self, field: &str, pattern: String) {
+        let entry = self.wildcards.entry(field.to_string()).or_default();
+        if !entry.contains(&pattern) {
+            entry.push(pattern);
         }
     }
 
@@ -228,7 +238,7 @@ fn compile_clause_inner(
             runtime_error,
             fast_field_cache,
         )?,
-        "query_string" => compile_query_string(val, schema, index, filter_context, hl)?,
+        "query_string" => query_string::compile_query_string(val, schema, index, filter_context, hl)?,
         other => {
             return Err(AppError::Invalid(format!(
                 "unsupported query clause '{other}'"
@@ -714,7 +724,7 @@ fn compile_range(
     Ok(apply_boost(q, boost))
 }
 
-fn build_range_bound_term(
+pub(crate) fn build_range_bound_term(
     field: tantivy::schema::Field,
     kind: FieldKind,
     val: &Value,
@@ -1436,230 +1446,7 @@ fn compile_nested(
     )
 }
 
-fn compile_query_string(
-    val: &Value,
-    schema: &CompiledSchema,
-    index: &Index,
-    filter_context: bool,
-    hl: &mut HighlightSpec,
-) -> Result<Box<dyn Query>> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| AppError::Invalid("query_string must be an object".into()))?;
-    let raw_query = obj
-        .get("query")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let boost = obj
-        .get("boost")
-        .and_then(|v| v.as_f64())
-        .map(|b| b as Score);
-
-    if raw_query.is_empty() {
-        return Ok(Box::new(EmptyQuery));
-    }
-    if raw_query == "*" || raw_query == "*:*" {
-        return Ok(apply_boost(Box::new(AllQuery), boost));
-    }
-
-    let default_field_name = obj.get("default_field").and_then(|v| v.as_str());
-    let default_fields: Vec<tantivy::schema::Field> = if let Some(df) = default_field_name {
-        match schema.field_handle(df) {
-            Some(f) => vec![f],
-            None => return Ok(Box::new(EmptyQuery)),
-        }
-    } else {
-        schema
-            .spec
-            .fields
-            .iter()
-            .filter(|(_, s)| s.kind == FieldKind::Text && s.indexed)
-            .filter_map(|(name, _)| schema.field_handle(name))
-            .collect()
-    };
-
-    if default_fields.is_empty() {
-        return Ok(Box::new(EmptyQuery));
-    }
-
-    if !filter_context {
-        extract_query_string_highlights(raw_query, default_field_name, schema, index, hl);
-    }
-
-    let mut parser = QueryParser::for_index(index, default_fields);
-    if obj
-        .get("default_operator")
-        .and_then(|v| v.as_str())
-        .map(|s| s.eq_ignore_ascii_case("and"))
-        .unwrap_or(false)
-    {
-        parser.set_conjunction_by_default();
-    }
-
-    let (parsed, _errs) = parser.parse_query_lenient(raw_query);
-    Ok(apply_boost(parsed, boost))
-}
-
-fn extract_query_string_highlights(
-    raw_query: &str,
-    default_field: Option<&str>,
-    schema: &CompiledSchema,
-    index: &Index,
-    hl: &mut HighlightSpec,
-) {
-    let bytes = raw_query.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut next_negated = false;
-
-    while i < len {
-        // Skip whitespace and grouping parens
-        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'(' || bytes[i] == b')') {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-
-        // Check leading +/- sign
-        let mut negated = next_negated;
-        next_negated = false;
-        if bytes[i] == b'-' {
-            negated = true;
-            i += 1;
-        } else if bytes[i] == b'+' {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-
-        // Check for optional `field:` prefix before either a quoted phrase or bare token.
-        let mut field_override: Option<&str> = None;
-        if bytes[i] != b'"' {
-            let start = i;
-            while i < len
-                && !bytes[i].is_ascii_whitespace()
-                && bytes[i] != b'('
-                && bytes[i] != b')'
-                && bytes[i] != b'"'
-                && bytes[i] != b':'
-            {
-                i += 1;
-            }
-            if i < len && bytes[i] == b':' {
-                let cand = &raw_query[start..i];
-                if schema.field_spec(cand).is_some() {
-                    field_override = Some(cand);
-                }
-                i += 1; // consume ':'
-            } else {
-                // Plain unquoted token `raw_query[start..i]`
-                let tok_str = &raw_query[start..i];
-                if tok_str == "NOT" {
-                    next_negated = true;
-                    continue;
-                }
-                if matches!(tok_str, "AND" | "OR") || tok_str.is_empty() {
-                    continue;
-                }
-                if !negated {
-                    if let Some(target_field) = default_field {
-                        add_qs_token_highlight(tok_str, target_field, schema, index, hl);
-                    }
-                }
-                continue;
-            }
-        }
-
-        if i >= len {
-            break;
-        }
-
-        let target_field = field_override.or(default_field);
-
-        if bytes[i] == b'"' {
-            i += 1; // opening quote
-            let qstart = i;
-            while i < len && bytes[i] != b'"' {
-                i += 1;
-            }
-            let phrase_text = &raw_query[qstart..i];
-            if i < len && bytes[i] == b'"' {
-                i += 1; // closing quote
-            }
-            // Optional ~slop suffix after closing quote
-            let mut slop = 0usize;
-            if i < len && bytes[i] == b'~' {
-                i += 1;
-                let sstart = i;
-                while i < len && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-                if let Ok(s) = raw_query[sstart..i].parse::<usize>() {
-                    slop = s;
-                }
-            }
-            if !negated {
-                if let Some(tf) = target_field {
-                    let analyzer = schema
-                        .field_spec(tf)
-                        .and_then(|s| s.analyzer.as_deref())
-                        .unwrap_or("standard");
-                    let words: Vec<String> = analyze_terms(index, analyzer, phrase_text)
-                        .into_iter()
-                        .map(|(_, t)| t)
-                        .collect();
-                    hl.add_phrase(tf, words, slop, false);
-                }
-            }
-        } else {
-            let tstart = i;
-            while i < len
-                && !bytes[i].is_ascii_whitespace()
-                && bytes[i] != b'('
-                && bytes[i] != b')'
-                && bytes[i] != b'"'
-            {
-                i += 1;
-            }
-            let tok_str = &raw_query[tstart..i];
-            if !negated && !tok_str.is_empty() {
-                if let Some(tf) = target_field {
-                    add_qs_token_highlight(tok_str, tf, schema, index, hl);
-                }
-            }
-        }
-    }
-}
-
-fn add_qs_token_highlight(
-    raw_tok: &str,
-    field: &str,
-    schema: &CompiledSchema,
-    index: &Index,
-    hl: &mut HighlightSpec,
-) {
-    // Strip optional boost suffix `^2.0`
-    let base = raw_tok.split('^').next().unwrap_or(raw_tok);
-    if let Some(prefix) = base.strip_suffix('*') {
-        let p = prefix.trim().to_lowercase();
-        if !p.is_empty() && !p.contains('*') && !p.contains('?') {
-            hl.add_prefix(field, p);
-        }
-        return;
-    }
-    let analyzer = schema
-        .field_spec(field)
-        .and_then(|s| s.analyzer.as_deref())
-        .unwrap_or("standard");
-    for (_, tok) in analyze_terms(index, analyzer, base) {
-        hl.add_term(field, tok);
-    }
-}
-
-fn build_exact_term(
+pub(crate) fn build_exact_term(
     schema: &CompiledSchema,
     field_name: &str,
     val: &Value,
@@ -1745,7 +1532,7 @@ fn clause_list(v: &Value) -> Vec<&Value> {
     }
 }
 
-fn apply_boost(q: Box<dyn Query>, boost: Option<Score>) -> Box<dyn Query> {
+pub(crate) fn apply_boost(q: Box<dyn Query>, boost: Option<Score>) -> Box<dyn Query> {
     match boost {
         Some(b) if (b - 1.0).abs() > f32::EPSILON => Box::new(BoostQuery::new(q, b)),
         _ => q,
@@ -1843,7 +1630,7 @@ fn parse_field_boost(s: &str) -> (&str, Option<f64>) {
     (s, None)
 }
 
-fn escape_regex(s: &str) -> String {
+pub(crate) fn escape_regex(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
         if matches!(
@@ -1857,7 +1644,7 @@ fn escape_regex(s: &str) -> String {
     out
 }
 
-fn wildcard_to_regex(pat: &str, case_insensitive: bool) -> String {
+pub(crate) fn wildcard_to_regex(pat: &str, case_insensitive: bool) -> String {
     let mut out = String::with_capacity(pat.len() * 2 + 4);
     if case_insensitive {
         out.push_str("(?i)");

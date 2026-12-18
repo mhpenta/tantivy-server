@@ -1789,3 +1789,163 @@ async fn source_dates_are_returned_verbatim_as_stored() {
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn query_string_supports_wildcards_and_not_strict_errors_and_slop_highlights() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+
+    let (st, _, _) = send_json(
+        &app,
+        Method::PUT,
+        "/docsearch",
+        Some(json!({
+            "mappings": {
+                "properties": {
+                    "document_id": {
+                        "type": "text",
+                        "index": false,
+                        "fields": { "keyword": { "type": "keyword" } }
+                    },
+                    "category": { "type": "text", "analyzer": "verbatim" },
+                    "text_content": { "type": "text", "analyzer": "verbatim" }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let docs = [
+        ("1", "Financial", "OpenAI committed to purchase 750MW of inference capacity under the MRA."),
+        ("2", "Financial", "In addition to the Committed Capacity, OpenAI has an option for 1.25GW."),
+        ("3", "Financial", "The OpenAI Warrant covers 33,445,026 shares; warrant exercises reduced dilution."),
+        ("4", "Financial", "Warrants and warranties are governed by the agreement; uncured defaults accrue credits."),
+        ("5", "Financial", "We may repay the loan early or make scheduled repayments and repaying offsets."),
+        ("6", "Financial", "Only repayments and repaying obligations appear here without the base verb."),
+        ("7", "Notes", "Refer to Note 8 - Balance Sheets Details for inventory balances."),
+    ];
+    for (id, cat, text) in docs {
+        let (st, _, _) = send_json(
+            &app,
+            Method::PUT,
+            &format!("/docsearch/_doc/{id}?refresh=true"),
+            Some(json!({
+                "document_id": "doc-1",
+                "category": cat,
+                "text_content": text
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    let search = |q: &str| {
+        let app = app.clone();
+        let q = q.to_string();
+        async move {
+            send_json(
+                &app,
+                Method::POST,
+                "/docsearch/_search",
+                Some(json!({
+                    "query": {
+                        "bool": {
+                            "must": [
+                                { "term": { "document_id.keyword": "doc-1" } },
+                                { "query_string": { "default_field": "text_content", "query": q } }
+                            ]
+                        }
+                    },
+                    "highlight": {
+                        "fields": {
+                            "text_content": {
+                                "pre_tags": ["<mark>"],
+                                "post_tags": ["</mark>"]
+                            }
+                        }
+                    },
+                    "size": 10
+                })),
+            )
+            .await
+        }
+    };
+
+    // 1. Lowercase & mixed-case trailing prefixes
+    let (st, res, _) = search("warran*").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["hits"]["total"]["value"], 2);
+    let (st, res, _) = search("Warran*").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["hits"]["total"]["value"], 2);
+    let (st, res, _) = search("OpenA*").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["hits"]["total"]["value"], 3);
+    let (st, res, _) = search("uncur*").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["hits"]["total"]["value"], 1);
+    let (st, res, _) = search("repay*").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["hits"]["total"]["value"], 2);
+
+    // 2. General wildcards (`*` infix and `?`) match and highlight
+    let (st, res, _) = search("warr*t").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["hits"]["total"]["value"], 1);
+    let hl = res["hits"]["hits"][0]["highlight"]["text_content"][0]
+        .as_str()
+        .unwrap();
+    assert!(hl.contains("<mark>Warrant</mark>") || hl.contains("<mark>warrant</mark>"));
+
+    let (st, res, _) = search("warran?").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["hits"]["total"]["value"], 1);
+
+    // 3. Boolean AND NOT, NOT, -, AND -, +... -..., pure NOT
+    for (q, expected) in [
+        ("OpenAI AND NOT warrant", 2),
+        ("OpenAI AND NOT zirconium", 3),
+        ("OpenAI NOT warrant", 2),
+        ("OpenAI -warrant", 2),
+        ("OpenAI AND -warrant", 2),
+        ("+OpenAI -warrant", 2),
+        ("NOT warrant", 6),
+        ("Note 8 - Balance", 1), // standalone hyphen does NOT exclude "Balance"
+        ("category:Notes Balance", 1),
+    ] {
+        let (st, res, _) = search(q).await;
+        assert_eq!(st, StatusCode::OK, "query={q} body={res}");
+        assert_eq!(res["hits"]["total"]["value"], expected, "query={q} body={res}");
+    }
+
+    // 4. Invalid bracket proximity & malformed syntax MUST return HTTP 400 (never silent "8" hits!)
+    for bad in [
+        "[OpenAI capacity]~8",
+        "[zirconium horseradish]~8",
+        "[OpenAI capacity]",
+        "OpenAI AND",
+        "OR OpenAI",
+        "(OpenAI",
+        "OpenAI)",
+        "\"unterminated phrase",
+        "category:",
+        "()",
+    ] {
+        let (st, res, _) = search(bad).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad}, got {res}");
+        assert_eq!(res["error"]["type"], "parsing_exception");
+    }
+
+    // 5. Quoted phrase proximity highlights transposed matches (e.g. "Capacity, OpenAI" for "OpenAI capacity"~2)
+    let (st, res, _) = search("\"OpenAI capacity\"~2").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["hits"]["total"]["value"], 1);
+    let hl = res["hits"]["hits"][0]["highlight"]["text_content"][0]
+        .as_str()
+        .expect("transposed phrase-slop hit must include highlight");
+    assert!(hl.contains("<mark>Capacity</mark>"), "missing Capacity mark in: {hl}");
+    assert!(hl.contains("<mark>OpenAI</mark>"), "missing OpenAI mark in: {hl}");
+
+    engine.shutdown().await;
+}

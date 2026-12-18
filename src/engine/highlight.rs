@@ -258,8 +258,13 @@ fn highlight_text(
 
     let field_terms = spec.terms.get(field);
     let field_prefixes = spec.prefixes.get(field);
+    let field_wildcards = spec.wildcards.get(field);
     let field_phrases = spec.phrases.get(field);
-    if field_terms.is_none() && field_prefixes.is_none() && field_phrases.is_none() {
+    if field_terms.is_none()
+        && field_prefixes.is_none()
+        && field_wildcards.is_none()
+        && field_phrases.is_none()
+    {
         return Vec::new();
     }
 
@@ -284,10 +289,10 @@ fn highlight_text(
         }
         let mut marked = vec![false; tokens.len()];
 
-        // 1. Standalone terms & prefixes (e.g. from non-phrase clauses in a bool/OR query).
-        if field_terms.is_some() || field_prefixes.is_some() {
+        // 1. Standalone terms, prefixes, and wildcards (e.g. from non-phrase clauses in a bool/OR query).
+        if field_terms.is_some() || field_prefixes.is_some() || field_wildcards.is_some() {
             for (idx, tk) in tokens.iter().enumerate() {
-                if is_matched_word(&tk.lower, field_terms, field_prefixes) {
+                if is_matched_word(&tk.lower, field_terms, field_prefixes, field_wildcards) {
                     marked[idx] = true;
                 }
             }
@@ -312,7 +317,7 @@ fn highlight_text(
         while stream.advance() {
             let t = stream.token();
             let word = t.text.to_lowercase();
-            if is_matched_word(&word, field_terms, field_prefixes) {
+            if is_matched_word(&word, field_terms, field_prefixes, field_wildcards) {
                 matches.push(Span {
                     start: t.offset_from,
                     end: t.offset_to,
@@ -398,7 +403,8 @@ fn mark_phrase_matches(tokens: &[TokSpan], phrase: &HighlightPhrase, marked: &mu
         return;
     }
 
-    // Ordered slop > 0: greedily match each subsequent phrase token within remaining gap budget.
+    // Slop > 0:
+    // 1. Ordered pass: greedily match each subsequent phrase token within remaining gap budget.
     let mut positions = Vec::with_capacity(m);
     for start in 0..tokens.len() {
         if !term_matches(&tokens[start].lower, 0) {
@@ -436,12 +442,81 @@ fn mark_phrase_matches(tokens: &[TokSpan], phrase: &HighlightPhrase, marked: &mu
             }
         }
     }
+
+    // 2. Unordered / transposed phrase slop pass (matching Lucene / Tantivy PhraseQuery::set_slop,
+    // where swapping two adjacent terms costs edit distance 2; applies to non-prefix phrases).
+    if !phrase.last_is_prefix && phrase.slop >= 2 {
+        if m == 2 {
+            // Reversed order: term[1] at p1 < p0 where term[0] is at p0.
+            // Lucene/Tantivy transposition distance for (p1, p0) is (p0 - p1) + 1.
+            let max_span = phrase.slop - 1;
+            for p1 in 0..tokens.len() {
+                if !term_matches(&tokens[p1].lower, 1) {
+                    continue;
+                }
+                let max_p0 = (p1 + max_span).min(tokens.len().saturating_sub(1));
+                for p0 in (p1 + 1)..=max_p0 {
+                    if term_matches(&tokens[p0].lower, 0) {
+                        marked[p1] = true;
+                        marked[p0] = true;
+                    }
+                }
+            }
+        } else {
+            // General m >= 3 unordered slop window: find shortest distinct-position match per anchor.
+            let window_span = m + phrase.slop;
+            for anchor in 0..tokens.len() {
+                if !(0..m).any(|j| term_matches(&tokens[anchor].lower, j)) {
+                    continue;
+                }
+                let win_end = (anchor + window_span).min(tokens.len());
+                let mut chosen = vec![usize::MAX; m];
+                let mut used = vec![false; win_end - anchor];
+                let mut ok = true;
+                for j in 0..m {
+                    let mut best = None;
+                    for p in anchor..win_end {
+                        if !used[p - anchor] && term_matches(&tokens[p].lower, j) {
+                            best = Some(p);
+                            break;
+                        }
+                    }
+                    if let Some(p) = best {
+                        chosen[j] = p;
+                        used[p - anchor] = true;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let min_p = *chosen.iter().min().unwrap();
+                    let max_p = *chosen.iter().max().unwrap();
+                    let gaps = (max_p - min_p + 1).saturating_sub(m);
+                    let mut inversions = 0usize;
+                    for a in 0..m {
+                        for b in (a + 1)..m {
+                            if chosen[a] > chosen[b] {
+                                inversions += 1;
+                            }
+                        }
+                    }
+                    if gaps + 2 * inversions <= phrase.slop {
+                        for &p in &chosen {
+                            marked[p] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn is_matched_word(
     word: &str,
     terms: Option<&std::collections::HashSet<String>>,
     prefixes: Option<&Vec<String>>,
+    wildcards: Option<&Vec<String>>,
 ) -> bool {
     if let Some(ts) = terms {
         if ts.contains(word) {
@@ -453,7 +528,41 @@ fn is_matched_word(
             return true;
         }
     }
+    if let Some(ws) = wildcards {
+        if ws.iter().any(|pat| wildcard_matches(pat, word)) {
+            return true;
+        }
+    }
     false
+}
+
+/// Glob wildcard matcher (`*` matches 0+ chars, `?` matches 1 char) for highlight spans.
+fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn snap_boundaries(
