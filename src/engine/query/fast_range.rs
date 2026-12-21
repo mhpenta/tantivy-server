@@ -109,19 +109,19 @@ impl Weight for CachedFastFieldRangeWeight {
         }
         match &self.bounds {
             CachedRangeBounds::I64 { lower, upper } => {
-                let Some(col) = self.fast_field_cache.get_i64(reader, &self.field_name) else {
+                let Some(col) = self.fast_field_cache.get_i64(reader, &self.field_name)? else {
                     return Ok(Box::new(EmptyScorer));
                 };
                 Ok(build_positioned_scorer(col, *lower, *upper, boost))
             }
             CachedRangeBounds::F64 { lower, upper } => {
-                let Some(col) = self.fast_field_cache.get_f64(reader, &self.field_name) else {
+                let Some(col) = self.fast_field_cache.get_f64(reader, &self.field_name)? else {
                     return Ok(Box::new(EmptyScorer));
                 };
                 Ok(build_positioned_scorer(col, *lower, *upper, boost))
             }
             CachedRangeBounds::Date { lower, upper } => {
-                let Some(col) = self.fast_field_cache.get_date(reader, &self.field_name) else {
+                let Some(col) = self.fast_field_cache.get_date(reader, &self.field_name)? else {
                     return Ok(Box::new(EmptyScorer));
                 };
                 Ok(build_positioned_scorer(col, *lower, *upper, boost))
@@ -146,7 +146,7 @@ impl Weight for CachedFastFieldRangeWeight {
         }
         match &self.bounds {
             CachedRangeBounds::I64 { lower, upper } => {
-                let Some(col) = self.fast_field_cache.get_i64(reader, &self.field_name) else {
+                let Some(col) = self.fast_field_cache.get_i64(reader, &self.field_name)? else {
                     return Ok((
                         SeekDangerResult::SeekLowerBound(TERMINATED),
                         Box::new(EmptyScorer),
@@ -155,7 +155,7 @@ impl Weight for CachedFastFieldRangeWeight {
                 Ok(build_danger_scorer(col, *lower, *upper, target, boost))
             }
             CachedRangeBounds::F64 { lower, upper } => {
-                let Some(col) = self.fast_field_cache.get_f64(reader, &self.field_name) else {
+                let Some(col) = self.fast_field_cache.get_f64(reader, &self.field_name)? else {
                     return Ok((
                         SeekDangerResult::SeekLowerBound(TERMINATED),
                         Box::new(EmptyScorer),
@@ -164,7 +164,7 @@ impl Weight for CachedFastFieldRangeWeight {
                 Ok(build_danger_scorer(col, *lower, *upper, target, boost))
             }
             CachedRangeBounds::Date { lower, upper } => {
-                let Some(col) = self.fast_field_cache.get_date(reader, &self.field_name) else {
+                let Some(col) = self.fast_field_cache.get_date(reader, &self.field_name)? else {
                     return Ok((
                         SeekDangerResult::SeekLowerBound(TERMINATED),
                         Box::new(EmptyScorer),

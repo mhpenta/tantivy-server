@@ -5,10 +5,9 @@ use tantivy::aggregation::agg_req::Aggregations;
 use tantivy::aggregation::agg_result::{
     AggregationResult, BucketEntries, BucketResult, MetricResult,
 };
-use tantivy::aggregation::AggregationCollector;
+use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
+use tantivy::aggregation::{AggregationCollector, DistributedAggregationCollector};
 use tantivy::collector::Count;
-use tantivy::query::Query;
-use tantivy::TantivyError;
 
 use super::{terms, AggContext};
 use crate::engine::search::ScoringCollector;
@@ -16,35 +15,31 @@ use crate::error::{AppError, Result};
 
 pub(super) fn execute(
     definitions: Map<String, Value>,
-    base_query: &dyn Query,
-    ctx: AggContext<'_>,
+    shards: &[AggContext<'_>],
     need_count: bool,
     out: &mut Map<String, Value>,
 ) -> Result<Option<u64>> {
-    let AggContext {
-        searcher,
-        force_scoring,
-        ..
-    } = ctx;
     let tantivy_aggs: Aggregations = serde_json::from_value(Value::Object(definitions))
         .map_err(|e| AppError::Invalid(format!("invalid aggregation definition: {e}")))?;
-    let collector = AggregationCollector::from_aggs(tantivy_aggs, Default::default());
-    let (result, count) = if need_count {
-        let (n, result) = if force_scoring {
-            searcher.search(base_query, &ScoringCollector((Count, collector)))
-        } else {
-            searcher.search(base_query, &(Count, collector))
-        }
-        .map_err(aggregation_error)?;
-        (result, Some(n as u64))
+    let (result, count) = if let [ctx] = shards {
+        let collector = AggregationCollector::from_aggs(tantivy_aggs, Default::default());
+        collect(collector, *ctx, need_count)?
     } else {
-        let result = if force_scoring {
-            searcher.search(base_query, &ScoringCollector(collector))
-        } else {
-            searcher.search(base_query, &collector)
+        let mut merged = IntermediateAggregationResults::default();
+        let mut total = 0;
+        for ctx in shards {
+            let collector = DistributedAggregationCollector::from_aggs(
+                tantivy_aggs.clone(),
+                Default::default(),
+            );
+            let (partial, count) = collect(collector, *ctx, need_count)?;
+            total += count.unwrap_or_default();
+            merged.merge_fruits(partial)?;
         }
-        .map_err(aggregation_error)?;
-        (result, None)
+        (
+            merged.into_final_result(tantivy_aggs, Default::default())?,
+            need_count.then_some(total),
+        )
     };
     for (name, aggregation) in result.0 {
         out.insert(name, format_tantivy_agg_result(aggregation));
@@ -52,11 +47,33 @@ pub(super) fn execute(
     Ok(count)
 }
 
-fn aggregation_error(error: TantivyError) -> AppError {
-    match error {
-        TantivyError::InvalidArgument(msg) => AppError::Invalid(msg),
-        other => AppError::from(other),
-    }
+fn collect<C: tantivy::collector::Collector>(
+    collector: C,
+    ctx: AggContext<'_>,
+    need_count: bool,
+) -> Result<(C::Fruit, Option<u64>)> {
+    let AggContext {
+        searcher,
+        query: base_query,
+        force_scoring,
+        ..
+    } = ctx;
+    let (result, count) = if need_count {
+        let (n, result) = if force_scoring {
+            searcher.search(base_query, &ScoringCollector((Count, collector)))
+        } else {
+            searcher.search(base_query, &(Count, collector))
+        }?;
+        (result, Some(n as u64))
+    } else {
+        let result = if force_scoring {
+            searcher.search(base_query, &ScoringCollector(collector))
+        } else {
+            searcher.search(base_query, &collector)
+        }?;
+        (result, None)
+    };
+    Ok((result, count))
 }
 
 pub(super) fn supports(obj: &Map<String, Value>) -> bool {

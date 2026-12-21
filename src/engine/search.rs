@@ -14,7 +14,7 @@ use tantivy::{
     TantivyError,
 };
 
-use crate::engine::fast_field_cache::FastFieldCache;
+use crate::engine::fast_field_cache::{decode_ordinal, FastFieldCache};
 use crate::engine::highlight::HighlightRequest;
 use crate::engine::query::HighlightSpec;
 use crate::engine::schema::{CompiledSchema, FieldKind, FIELD_ID};
@@ -222,7 +222,9 @@ impl SortSpec {
                         }
                         _ => return Err(AppError::Invalid("invalid sort field options".into())),
                     };
-                    specs.push(Self::from_field_and_opts(field, order_str, missing, schema)?);
+                    specs.push(Self::from_field_and_opts(
+                        field, order_str, missing, schema,
+                    )?);
                 }
                 _ => return Err(AppError::Invalid("invalid sort clause".into())),
             }
@@ -452,20 +454,22 @@ impl CollapseSpec {
             if !v.is_null() {
                 let n = v.as_i64().ok_or_else(|| {
                     AppError::Invalid(
-                        "collapse.max_concurrent_group_searches must be an integer in [1,16]".into(),
+                        "collapse.max_concurrent_group_searches must be an integer in [1,16]"
+                            .into(),
                     )
                 })?;
                 if !(1..=16).contains(&n) {
                     return Err(AppError::Invalid(
-                        "collapse.max_concurrent_group_searches must be an integer in [1,16]".into(),
+                        "collapse.max_concurrent_group_searches must be an integer in [1,16]"
+                            .into(),
                     ));
                 }
             }
         }
 
-        let fspec = schema.field_spec(field).ok_or_else(|| {
-            AppError::Invalid(format!("collapse field '{field}' is not mapped"))
-        })?;
+        let fspec = schema
+            .field_spec(field)
+            .ok_or_else(|| AppError::Invalid(format!("collapse field '{field}' is not mapped")))?;
         if !matches!(
             fspec.kind,
             FieldKind::Keyword | FieldKind::I64 | FieldKind::F64 | FieldKind::Date
@@ -857,8 +861,10 @@ pub(super) fn execute_single_index_hits_timed(
     // General path: explicit sort, multi-field sort, `track_scores`, and/or `search_after`.
     // Uses a Tantivy `Collector` with lazy cached fast-field opening, SIMD block-at-a-time
     // `for_each_no_score` when scoring is disabled, and a bounded per-segment top-K heap.
-    let expose_score =
-        track_scores || sort_specs.iter().any(|s| matches!(s, SortSpec::Score { .. }));
+    let expose_score = track_scores
+        || sort_specs
+            .iter()
+            .any(|s| matches!(s, SortSpec::Score { .. }));
     let compute_score = expose_score || force_scoring_for_filter;
     let limit = from + size;
 
@@ -931,14 +937,20 @@ fn execute_collapsed_single_index(
         .inner_hits
         .iter()
         .any(|ih| ih.sort.iter().any(|s| matches!(s, SortSpec::Score { .. })));
-    let expose_score =
-        track_scores || sort_specs.iter().any(|s| matches!(s, SortSpec::Score { .. }));
+    let expose_score = track_scores
+        || sort_specs
+            .iter()
+            .any(|s| matches!(s, SortSpec::Score { .. }));
     let compute_score = expose_score || force_scoring_for_filter || any_inner_needs_score;
 
     let weight = if compute_score {
-        query.weight(tantivy::query::EnableScoring::enabled_from_searcher(searcher))?
+        query.weight(tantivy::query::EnableScoring::enabled_from_searcher(
+            searcher,
+        ))?
     } else {
-        query.weight(tantivy::query::EnableScoring::disabled_from_searcher(searcher))?
+        query.weight(tantivy::query::EnableScoring::disabled_from_searcher(
+            searcher,
+        ))?
     };
 
     struct GroupState {
@@ -984,8 +996,8 @@ fn execute_collapsed_single_index(
                     max_score = Some(max_score.map_or(s64, |m| m.max(s64)));
                 }
                 let addr = DocAddress::new(seg_ord as u32, doc);
-                let keys = sort_readers.extract_keys(doc, score);
-                let ckey = col_reader.extract_key(doc);
+                let keys = sort_readers.extract_keys(doc, score)?;
+                let ckey = col_reader.extract_key(doc)?;
 
                 match groups.get_mut(&ckey) {
                     Some(g) => {
@@ -1108,17 +1120,15 @@ fn build_inner_hits_for_group(
             max_score = Some(max_score.map_or(s64, |m| m.max(s64)));
         }
         let seg_idx = addr.segment_ord as usize;
-        if cached_sort_readers[seg_idx].is_none() {
-            cached_sort_readers[seg_idx] = Some(SegmentSortReaders::open_cached(
+        let readers = match &mut cached_sort_readers[seg_idx] {
+            Some(r) => r,
+            slot => slot.insert(SegmentSortReaders::open_cached(
                 &seg_readers[seg_idx],
                 &ih.sort,
                 fast_field_cache,
-            )?);
-        }
-        let keys = cached_sort_readers[seg_idx]
-            .as_ref()
-            .unwrap()
-            .extract_keys(addr.doc_id, score);
+            )?),
+        };
+        let keys = readers.extract_keys(addr.doc_id, score)?;
         ranked.push((addr, score, keys));
     }
 
@@ -1315,44 +1325,37 @@ struct SortedSegmentFruit {
     candidates: Vec<SortCandidate>,
     total_matches: u64,
     max_score: Option<f64>,
-    error: Option<String>,
+    error: Option<TantivyError>,
+}
+
+struct LazySortReaders {
+    reader: SegmentReader,
+    cache: Option<Arc<FastFieldCache>>,
+    readers: std::cell::OnceCell<tantivy::Result<SegmentSortReaders>>,
+}
+
+impl LazySortReaders {
+    fn get(&self, specs: &[SortSpec]) -> Option<&SegmentSortReaders> {
+        // Surface the original error in harvest even when no keys were collected.
+        self.readers
+            .get_or_init(|| {
+                SegmentSortReaders::open_cached(&self.reader, specs, self.cache.as_deref())
+            })
+            .as_ref()
+            .ok()
+    }
 }
 
 struct SortedTopDocsSegmentCollector {
     segment_ord: SegmentOrdinal,
-    seg_reader: SegmentReader,
     sort_specs: Arc<[SortSpec]>,
     search_after: Option<Arc<[SortValue]>>,
     expose_score: bool,
-    fast_field_cache: Option<Arc<FastFieldCache>>,
-    readers: Option<SegmentSortReaders>,
-    error: Option<String>,
+    readers: LazySortReaders,
+    error: Option<TantivyError>,
     heap: TopKHeap<SortCandidate>,
     total_matches: u64,
     max_score: Option<f64>,
-}
-
-impl SortedTopDocsSegmentCollector {
-    #[inline]
-    fn ensure_readers(&mut self) -> Option<&SegmentSortReaders> {
-        if self.error.is_some() {
-            return None;
-        }
-        if self.readers.is_none() {
-            match SegmentSortReaders::open_cached(
-                &self.seg_reader,
-                &self.sort_specs,
-                self.fast_field_cache.as_deref(),
-            ) {
-                Ok(r) => self.readers = Some(r),
-                Err(e) => {
-                    self.error = Some(e.to_string());
-                    return None;
-                }
-            }
-        }
-        self.readers.as_ref()
-    }
 }
 
 impl Collector for SortedTopDocsCollector {
@@ -1366,12 +1369,15 @@ impl Collector for SortedTopDocsCollector {
     ) -> tantivy::Result<Self::Child> {
         Ok(SortedTopDocsSegmentCollector {
             segment_ord: segment_local_id,
-            seg_reader: segment.clone(),
+
             sort_specs: Arc::clone(&self.sort_specs),
             search_after: self.search_after.clone(),
             expose_score: self.expose_score,
-            fast_field_cache: self.fast_field_cache.clone(),
-            readers: None,
+            readers: LazySortReaders {
+                reader: segment.clone(),
+                cache: self.fast_field_cache.clone(),
+                readers: std::cell::OnceCell::new(),
+            },
             error: None,
             heap: TopKHeap::new(self.limit),
             total_matches: 0,
@@ -1393,7 +1399,7 @@ impl Collector for SortedTopDocsCollector {
 
         for fruit in segment_fruits {
             if let Some(msg) = fruit.error {
-                return Err(TantivyError::InternalError(msg));
+                return Err(msg);
             }
             total_matches += fruit.total_matches;
             if let Some(ms) = fruit.max_score {
@@ -1432,7 +1438,7 @@ impl SegmentCollector for SortedTopDocsSegmentCollector {
 
     #[inline]
     fn collect(&mut self, doc: DocId, score: Score) {
-        if self.ensure_readers().is_none() {
+        if self.error.is_some() {
             return;
         }
         self.total_matches += 1;
@@ -1440,11 +1446,16 @@ impl SegmentCollector for SortedTopDocsSegmentCollector {
             let s64 = score as f64;
             self.max_score = Some(self.max_score.map_or(s64, |m| m.max(s64)));
         }
-        let keys = self
-            .readers
-            .as_ref()
-            .unwrap()
-            .extract_sort_keys(doc, score);
+        let Some(readers) = self.readers.get(&self.sort_specs) else {
+            return;
+        };
+        let keys = match readers.extract_sort_keys(doc, score) {
+            Ok(keys) => keys,
+            Err(err) => {
+                self.error = Some(err.into());
+                return;
+            }
+        };
         if let Some(after) = &self.search_after {
             if keys.cmp_slice(after, &self.sort_specs) != Ordering::Greater {
                 return;
@@ -1461,19 +1472,27 @@ impl SegmentCollector for SortedTopDocsSegmentCollector {
     }
 
     fn collect_block(&mut self, docs: &[DocId]) {
-        if docs.is_empty() || self.ensure_readers().is_none() {
+        if docs.is_empty() || self.error.is_some() {
             return;
         }
         self.total_matches += docs.len() as u64;
         if self.expose_score {
             self.max_score = Some(self.max_score.map_or(0.0, |m| m.max(0.0)));
         }
-        let readers = self.readers.as_ref().unwrap();
+        let Some(readers) = self.readers.get(&self.sort_specs) else {
+            return;
+        };
         let specs = &self.sort_specs;
         let after = self.search_after.as_deref();
         let seg_ord = self.segment_ord;
         for &doc in docs {
-            let keys = readers.extract_sort_keys(doc, 0.0);
+            let keys = match readers.extract_sort_keys(doc, 0.0) {
+                Ok(keys) => keys,
+                Err(err) => {
+                    self.error = Some(err.into());
+                    return;
+                }
+            };
             if let Some(after_slice) = after {
                 if keys.cmp_slice(after_slice, specs) != Ordering::Greater {
                     continue;
@@ -1494,7 +1513,9 @@ impl SegmentCollector for SortedTopDocsSegmentCollector {
             candidates: self.heap.into_vec(),
             total_matches: self.total_matches,
             max_score: self.max_score,
-            error: self.error,
+            error: self
+                .error
+                .or_else(|| self.readers.readers.into_inner().and_then(|r| r.err())),
         }
     }
 }
@@ -1526,16 +1547,16 @@ impl SegmentCollapseReader {
         let ff = seg.fast_fields();
         Ok(match kind {
             FieldKind::I64 => Self::I64(match cache {
-                Some(c) => c.get_i64(seg, field),
-                None => ff.i64(field).ok(),
+                Some(c) => c.get_i64(seg, field)?,
+                None => ff.column_opt(field)?,
             }),
             FieldKind::F64 => Self::F64(match cache {
-                Some(c) => c.get_f64(seg, field),
-                None => ff.f64(field).ok(),
+                Some(c) => c.get_f64(seg, field)?,
+                None => ff.column_opt(field)?,
             }),
             FieldKind::Date => Self::Date(match cache {
-                Some(c) => c.get_date(seg, field),
-                None => ff.date(field).ok(),
+                Some(c) => c.get_date(seg, field)?,
+                None => ff.column_opt(field)?,
             }),
             FieldKind::Keyword | FieldKind::Text => Self::Str(match cache {
                 Some(c) => c.get_str(seg, field)?,
@@ -1545,8 +1566,8 @@ impl SegmentCollapseReader {
         })
     }
 
-    fn extract_key(&self, doc: DocId) -> CollapseKey {
-        match self {
+    fn extract_key(&self, doc: DocId) -> tantivy::Result<CollapseKey> {
+        Ok(match self {
             Self::I64(Some(c)) => c
                 .first(doc)
                 .map(CollapseKey::I64)
@@ -1562,15 +1583,11 @@ impl SegmentCollapseReader {
             Self::Str(Some(c)) => c
                 .term_ords(doc)
                 .next()
-                .and_then(|ord| {
-                    let mut buf = String::new();
-                    c.ord_to_str(ord, &mut buf)
-                        .ok()
-                        .map(|_| CollapseKey::Str(buf))
-                })
-                .unwrap_or(CollapseKey::Missing),
+                .map(|ord| decode_ordinal(c, ord))
+                .transpose()?
+                .map_or(CollapseKey::Missing, CollapseKey::Str),
             _ => CollapseKey::Missing,
-        }
+        })
     }
 }
 
@@ -1593,7 +1610,7 @@ impl SegmentSortReaders {
         seg: &SegmentReader,
         specs: &[SortSpec],
         cache: Option<&FastFieldCache>,
-    ) -> Result<Self> {
+    ) -> tantivy::Result<Self> {
         let ff = seg.fast_fields();
         let mut cols = Vec::with_capacity(specs.len());
         for spec in specs {
@@ -1606,20 +1623,20 @@ impl SegmentSortReaders {
                 }),
                 SortSpec::Field { name, kind, .. } => match kind {
                     FieldKind::I64 => SegmentSortCol::I64(match cache {
-                        Some(c) => c.get_i64(seg, name),
-                        None => ff.i64(name).ok(),
+                        Some(c) => c.get_i64(seg, name)?,
+                        None => ff.column_opt(name)?,
                     }),
                     FieldKind::F64 => SegmentSortCol::F64(match cache {
-                        Some(c) => c.get_f64(seg, name),
-                        None => ff.f64(name).ok(),
+                        Some(c) => c.get_f64(seg, name)?,
+                        None => ff.column_opt(name)?,
                     }),
                     FieldKind::Bool => SegmentSortCol::Bool(match cache {
-                        Some(c) => c.get_bool(seg, name),
-                        None => ff.bool(name).ok(),
+                        Some(c) => c.get_bool(seg, name)?,
+                        None => ff.column_opt(name)?,
                     }),
                     FieldKind::Date => SegmentSortCol::Date(match cache {
-                        Some(c) => c.get_date(seg, name),
-                        None => ff.date(name).ok(),
+                        Some(c) => c.get_date(seg, name)?,
+                        None => ff.column_opt(name)?,
                     }),
                     FieldKind::Keyword | FieldKind::Text => SegmentSortCol::Str(match cache {
                         Some(c) => c.get_str(seg, name)?,
@@ -1633,8 +1650,12 @@ impl SegmentSortReaders {
     }
 
     #[inline]
-    fn extract_col_value(col: &SegmentSortCol, doc: DocId, score: Score) -> SortValue {
-        match col {
+    fn extract_col_value(
+        col: &SegmentSortCol,
+        doc: DocId,
+        score: Score,
+    ) -> std::io::Result<SortValue> {
+        Ok(match col {
             SegmentSortCol::Score => SortValue::F64(score as f64),
             SegmentSortCol::Doc => SortValue::I64(doc as i64),
             SegmentSortCol::I64(Some(c)) => c
@@ -1656,30 +1677,26 @@ impl SegmentSortReaders {
             SegmentSortCol::Str(Some(c)) => c
                 .term_ords(doc)
                 .next()
-                .and_then(|ord| {
-                    let mut buf = String::new();
-                    c.ord_to_str(ord, &mut buf).ok().map(|_| SortValue::Str(buf))
-                })
-                .unwrap_or(SortValue::Missing),
+                .map(|ord| decode_ordinal(c, ord))
+                .transpose()?
+                .map_or(SortValue::Missing, SortValue::Str),
             _ => SortValue::Missing,
-        }
+        })
     }
 
     #[inline]
-    pub(super) fn extract_sort_keys(&self, doc: DocId, score: Score) -> SortKeys {
-        if self.cols.len() == 1 {
-            SortKeys::Single(Self::extract_col_value(&self.cols[0], doc, score))
-        } else {
-            SortKeys::Multi(self.extract_keys(doc, score))
+    pub(super) fn extract_sort_keys(&self, doc: DocId, score: Score) -> std::io::Result<SortKeys> {
+        match self.cols.as_slice() {
+            [col] => Ok(SortKeys::Single(Self::extract_col_value(col, doc, score)?)),
+            _ => Ok(SortKeys::Multi(self.extract_keys(doc, score)?)),
         }
     }
 
-    pub(crate) fn extract_keys(&self, doc: DocId, score: Score) -> Vec<SortValue> {
-        let mut keys = Vec::with_capacity(self.cols.len());
-        for col in &self.cols {
-            keys.push(Self::extract_col_value(col, doc, score));
-        }
-        keys
+    pub(crate) fn extract_keys(&self, doc: DocId, score: Score) -> std::io::Result<Vec<SortValue>> {
+        self.cols
+            .iter()
+            .map(|col| Self::extract_col_value(col, doc, score))
+            .collect()
     }
 }
 
@@ -1703,13 +1720,15 @@ pub(super) fn hydrate_hit(
     let id = doc
         .get_first(schema.id_field)
         .and_then(|v| v.as_str())
-        .unwrap_or("")
+        .ok_or_else(|| AppError::Internal(format!("missing stored id in {index_name}")))?
         .to_string();
 
     let raw_source = doc
         .get_first(schema.source_field)
         .and_then(|v| v.as_str())
-        .unwrap_or("{}");
+        .ok_or_else(|| {
+            AppError::Internal(format!("missing stored source for {index_name}/{id}"))
+        })?;
 
     let source_error = |err| {
         AppError::Internal(format!(

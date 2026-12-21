@@ -209,31 +209,15 @@ enum StoredAggAcc<'a> {
 
 pub(super) fn execute(
     aggs: &[(&str, StoredTarget<'_>)],
-    base_query: &dyn Query,
-    ctx: AggContext<'_>,
+    shards: &[AggContext<'_>],
 ) -> Result<(Map<String, Value>, u64)> {
-    let AggContext {
-        searcher,
-        schema,
-        force_scoring,
-        ..
-    } = ctx;
-    let collector = DocAddressCollector {
-        force_scoring,
-        max_docs: MAX_STORED_AGG_DOCS,
-    };
-    let (addrs, total_matches) = searcher.search(base_query, &collector)?;
-    if total_matches as usize > MAX_STORED_AGG_DOCS {
-        return Err(AppError::Invalid(format!(
-            "stored-field aggregation exceeded {MAX_STORED_AGG_DOCS} matching documents; enable doc_values on the target field"
-        )));
-    }
-
+    let mut total_matches = 0u64;
     let mut accs: Vec<(&str, StoredAggAcc<'_>)> = Vec::with_capacity(aggs.len());
     for (name, target) in aggs {
         let field = target.field;
-        let source_path = schema
-            .field_spec(field)
+        let source_path = shards
+            .iter()
+            .find_map(|ctx| ctx.schema.field_spec(field))
             .map(|s| s.source_path.as_str())
             .unwrap_or_else(|| field.strip_suffix(".keyword").unwrap_or(field))
             .split('.')
@@ -265,60 +249,71 @@ pub(super) fn execute(
         accs.push((name, acc));
     }
 
-    for (ordinal, addr) in addrs.into_iter().enumerate() {
-        let doc: TantivyDocument = searcher.doc(addr)?;
-        let Some(raw) = doc
-            .get_first(schema.source_field)
-            .and_then(|v| tantivy::schema::Value::as_str(&v))
-        else {
-            continue;
+    for ctx in shards {
+        let collector = DocAddressCollector {
+            force_scoring: ctx.force_scoring,
+            max_docs: MAX_STORED_AGG_DOCS,
         };
-        let Ok(source) = serde_json::from_str::<Value>(raw) else {
-            continue;
-        };
-        for (_, acc) in &mut accs {
-            match acc {
-                StoredAggAcc::Cardinality { source_path, seen } => {
-                    visit_json_leaves(&source, source_path, &mut |v| seen.visit(v, |_| {}));
-                }
-                StoredAggAcc::ValueCount { source_path, count } => {
-                    visit_json_leaves(&source, source_path, &mut |_| *count += 1);
-                }
-                StoredAggAcc::Terms {
-                    source_path,
-                    counts,
-                    ..
-                } => {
-                    visit_json_leaves(&source, source_path, &mut |v| {
-                        counts.visit(v, |(count, last)| {
-                            if *count == 0 || *last != ordinal {
+        let (addrs, n) = ctx.searcher.search(ctx.query, &collector)?;
+        let start = total_matches as usize;
+        total_matches += n;
+        if total_matches as usize > MAX_STORED_AGG_DOCS {
+            return Err(AppError::Invalid(format!(
+                "stored-field aggregation exceeded {MAX_STORED_AGG_DOCS} matching documents; enable doc_values on the target field"
+            )));
+        }
+
+        for (offset, addr) in addrs.into_iter().enumerate() {
+            let ordinal = start + offset;
+            let doc: TantivyDocument = ctx.searcher.doc(addr)?;
+            let raw = doc
+                .get_first(ctx.schema.source_field)
+                .and_then(|v| tantivy::schema::Value::as_str(&v))
+                .ok_or_else(|| AppError::Internal("missing stored source".into()))?;
+            let source: Value = serde_json::from_str(raw).map_err(AppError::StoredJson)?;
+            for (_, acc) in &mut accs {
+                match acc {
+                    StoredAggAcc::Cardinality { source_path, seen } => {
+                        visit_json_leaves(&source, source_path, &mut |v| seen.visit(v, |_| {}));
+                    }
+                    StoredAggAcc::ValueCount { source_path, count } => {
+                        visit_json_leaves(&source, source_path, &mut |_| *count += 1);
+                    }
+                    StoredAggAcc::Terms {
+                        source_path,
+                        counts,
+                        ..
+                    } => {
+                        visit_json_leaves(&source, source_path, &mut |v| {
+                            counts.visit(v, |(count, last)| {
+                                if *count == 0 || *last != ordinal {
+                                    *count += 1;
+                                    *last = ordinal;
+                                }
+                            });
+                        });
+                    }
+                    StoredAggAcc::NumericMetric {
+                        source_path,
+                        count,
+                        sum,
+                        min,
+                        max,
+                        ..
+                    } => {
+                        visit_json_leaves(&source, source_path, &mut |v| {
+                            if let Some(f) = value_as_f64(v) {
                                 *count += 1;
-                                *last = ordinal;
+                                *sum += f;
+                                *min = Some(min.map_or(f, |m| m.min(f)));
+                                *max = Some(max.map_or(f, |m| m.max(f)));
                             }
                         });
-                    });
-                }
-                StoredAggAcc::NumericMetric {
-                    source_path,
-                    count,
-                    sum,
-                    min,
-                    max,
-                    ..
-                } => {
-                    visit_json_leaves(&source, source_path, &mut |v| {
-                        if let Some(f) = value_as_f64(v) {
-                            *count += 1;
-                            *sum += f;
-                            *min = Some(min.map_or(f, |m| m.min(f)));
-                            *max = Some(max.map_or(f, |m| m.max(f)));
-                        }
-                    });
+                    }
                 }
             }
         }
     }
-
     let mut out = Map::new();
     for (name, acc) in accs {
         let val = match acc {
@@ -333,11 +328,14 @@ pub(super) fn execute(
                 let counts = counts
                     .into_entries()
                     .map(|(value, (n, _))| (StoredKey::new(value), n));
-                options.finish(counts, base_query, ctx, StoredKey::compare, |key| {
-                    let query: Box<dyn Query> = match build_exact_term(schema, field, &key.value)? {
-                        Some(term) => Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)),
-                        None => Box::new(EmptyQuery),
-                    };
+                options.finish(counts, shards, StoredKey::compare, |key, ctx| {
+                    let query: Box<dyn Query> =
+                        match build_exact_term(ctx.schema, field, &key.value)? {
+                            Some(term) => {
+                                Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs))
+                            }
+                            None => Box::new(EmptyQuery),
+                        };
                     Ok(query)
                 })?
             }

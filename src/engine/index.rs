@@ -24,7 +24,7 @@ use crate::engine::search::{
     execute_single_index_hits_timed, run_search_with_executor, CollapseSpec, HitContext,
     ScoringCollector, SearchContext, SearchHit, SortSpec, SortValue, SourceFilter,
 };
-use crate::engine::writer::{GroupCommitWriter, RefreshPolicy, WriteOp};
+use crate::engine::writer::{GroupCommitWriter, MutationResult, RefreshPolicy, WriterHandle};
 use crate::error::{AppError, Result};
 
 pub const META_FILE_NAME: &str = "tantivy_server_meta.json";
@@ -121,10 +121,22 @@ pub struct IndexInfo {
 
 #[derive(Debug, Clone)]
 pub enum BulkAction {
-    Index { id: String, source: Value },
-    Create { id: String, source: Value },
-    Delete { id: String },
-    Update { id: String, doc: Value, upsert: bool },
+    Index {
+        id: String,
+        source: Value,
+    },
+    Create {
+        id: String,
+        source: Value,
+    },
+    Delete {
+        id: String,
+    },
+    Update {
+        id: String,
+        doc: Value,
+        upsert: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -165,9 +177,37 @@ impl OpenHandle {
 // Metadata and the live handle form a single lifecycle state. Readers should
 // never see a handle published separately from its persisted open/closed flag.
 pub(super) struct IndexState {
-    meta: IndexMetadata,
-    handle: Option<OpenHandle>,
-    retired: bool,
+    pub(super) meta: IndexMetadata,
+    lifecycle: Lifecycle,
+}
+
+// The persisted flag controls startup. A process shutdown or a temporary
+// pause must leave that flag alone.
+enum Lifecycle {
+    Open(Box<OpenHandle>),
+    Closed,
+    Paused,
+    Stopped,
+    Retired,
+}
+
+impl Lifecycle {
+    fn handle(&self) -> Option<&OpenHandle> {
+        match self {
+            Self::Open(handle) => Some(handle),
+            _ => None,
+        }
+    }
+
+    fn take_open(&mut self, next: Self) -> Option<Box<OpenHandle>> {
+        match std::mem::replace(self, next) {
+            Self::Open(handle) => Some(handle),
+            previous => {
+                *self = previous;
+                None
+            }
+        }
+    }
 }
 
 impl IndexState {
@@ -208,17 +248,18 @@ pub(super) struct PausedIndex {
 
 impl PausedIndex {
     pub(super) fn retire(mut self) {
-        self.state.retired = true;
+        self.state.lifecycle = Lifecycle::Retired;
     }
 }
 
 impl Drop for PausedIndex {
     fn drop(&mut self) {
-        if !self.state.retired && !self.state.meta.closed && self.state.handle.is_none() {
+        if matches!(self.state.lifecycle, Lifecycle::Paused) {
             let idx = &self.index;
             match open_handle(&idx.dir, &idx.schema, &idx.writer_cfg) {
-                Ok(handle) => self.state.handle = Some(handle),
+                Ok(handle) => self.state.lifecycle = Lifecycle::Open(Box::new(handle)),
                 Err(error) => {
+                    self.state.lifecycle = Lifecycle::Stopped;
                     tracing::error!(index = %idx.name, %error, "failed to reopen previous index")
                 }
             }
@@ -235,20 +276,28 @@ pub struct ManagedIndex {
     in_flight_searches: Arc<AtomicUsize>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct RawSearch<'a> {
-    pub(super) query_val: Option<&'a Value>,
+pub(super) struct RawSearch {
+    pub(super) query_val: Option<Value>,
     pub(super) from: usize,
     pub(super) size: usize,
     pub(super) track_total_hits: bool,
     pub(super) track_scores: bool,
     pub(super) min_score: Option<f64>,
-    pub(super) sort_raw: Option<&'a Value>,
-    pub(super) search_after_raw: Option<&'a [Value]>,
-    pub(super) source_filter: &'a SourceFilter,
-    pub(super) hl_req: Option<&'a HighlightRequest>,
-    pub(super) collapse_raw: Option<&'a Value>,
-    pub(super) aggs_raw: Option<&'a Map<String, Value>>,
+    pub(super) sort_raw: Option<Value>,
+    pub(super) search_after_raw: Option<Vec<Value>>,
+    pub(super) source_filter: SourceFilter,
+    pub(super) hl_req: Option<HighlightRequest>,
+    pub(super) collapse_raw: Option<Value>,
+    pub(super) aggs_raw: Option<Map<String, Value>>,
+}
+
+/// Pinned readers allow hits and aggregations to share the same view even
+/// when a commit occurs between searches on different indexes.
+pub(super) struct SearchShard {
+    managed: Arc<ManagedIndex>,
+    searcher: Searcher,
+    index: Index,
+    cache: Arc<FastFieldCache>,
 }
 
 #[derive(Default)]
@@ -265,21 +314,17 @@ impl ManagedIndex {
         let meta = load_metadata(&dir)?;
         let schema = Arc::new(CompiledSchema::from_spec(meta.schema_spec.clone())?);
         let name = meta.name.clone();
-        let handle = if meta.closed {
-            None
+        let lifecycle = if meta.closed {
+            Lifecycle::Closed
         } else {
-            Some(open_handle(&dir, &schema, &writer_cfg)?)
+            Lifecycle::Open(Box::new(open_handle(&dir, &schema, &writer_cfg)?))
         };
         Ok(Self {
             name,
             dir,
             schema,
             writer_cfg,
-            state: Arc::new(RwLock::new(IndexState {
-                meta,
-                handle,
-                retired: false,
-            })),
+            state: Arc::new(RwLock::new(IndexState { meta, lifecycle })),
             in_flight_searches: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -299,8 +344,7 @@ impl ManagedIndex {
             writer_cfg,
             state: Arc::new(RwLock::new(IndexState {
                 meta,
-                handle: Some(handle),
-                retired: false,
+                lifecycle: Lifecycle::Open(Box::new(handle)),
             })),
             in_flight_searches: Arc::new(AtomicUsize::new(0)),
         })
@@ -308,9 +352,9 @@ impl ManagedIndex {
 
     pub async fn info(&self) -> IndexInfo {
         let guard = self.state.clone().read_owned().await;
-        let searcher = guard.handle.as_ref().map(|h| h.reader.searcher());
+        let searcher = guard.lifecycle.handle().map(|h| h.reader.searcher());
         let mut info = guard.info(0, searcher.as_ref());
-        if guard.retired {
+        if matches!(guard.lifecycle, Lifecycle::Retired) {
             // The path may already belong to a different index.
             return info;
         }
@@ -328,7 +372,7 @@ impl ManagedIndex {
     }
 
     pub async fn is_open(&self) -> bool {
-        self.state.read().await.handle.is_some()
+        self.state.read().await.lifecycle.handle().is_some()
     }
 
     pub async fn aliases(&self) -> Vec<String> {
@@ -339,7 +383,7 @@ impl ManagedIndex {
         let state = Arc::clone(&self.state).write_owned().await;
         // An in-flight request may still hold an Arc after replacement. It must
         // never reopen or modify the directory now belonging to a new index.
-        if state.retired {
+        if matches!(state.lifecycle, Lifecycle::Retired) {
             return Err(AppError::IndexNotFound(self.name.clone()));
         }
         Ok(state)
@@ -353,7 +397,7 @@ impl ManagedIndex {
 
     pub async fn open(&self) -> Result<IndexInfo> {
         let mut state = self.writable_state().await?;
-        if state.handle.is_none() {
+        if state.lifecycle.handle().is_none() {
             let dir = self.dir.clone();
             let schema = self.schema.clone();
             let cfg = self.writer_cfg.clone();
@@ -363,7 +407,7 @@ impl ManagedIndex {
                 meta.closed = false;
                 save_metadata(&dir, &meta)?;
                 state.meta = meta;
-                state.handle = Some(opened);
+                state.lifecycle = Lifecycle::Open(Box::new(opened));
                 Ok(())
             })
             .await?;
@@ -387,20 +431,19 @@ impl ManagedIndex {
             index: Arc::clone(self),
             state: self.writable_state().await?,
         };
-        let Some(handle) = paused.state.handle.take() else {
+        let Some(handle) = paused.state.lifecycle.take_open(Lifecycle::Paused) else {
             return Ok(paused);
         };
         tokio::task::spawn_blocking(move || {
             handle.shutdown()?;
             Ok(paused)
         })
-        .await
-        .map_err(|e| AppError::Internal(format!("writer shutdown failed: {e}")))?
+        .await?
     }
 
     async fn stop_writer(&self, persist_close: bool) -> Result<()> {
         let mut state = self.writable_state().await?;
-        if state.handle.is_none() {
+        if state.lifecycle.handle().is_none() {
             return Ok(());
         }
         let dir = self.dir.clone();
@@ -413,7 +456,15 @@ impl ManagedIndex {
                 save_metadata(&dir, &meta)?;
                 state.meta = meta;
             }
-            state.handle.take().expect("checked open handle").shutdown()
+            let next = if persist_close {
+                Lifecycle::Closed
+            } else {
+                Lifecycle::Stopped
+            };
+            if let Some(handle) = state.lifecycle.take_open(next) {
+                handle.shutdown()?;
+            }
+            Ok(())
         })
         .await
     }
@@ -427,10 +478,10 @@ impl ManagedIndex {
     /// consistent Tantivy segment and metadata files into `dest_dir`.
     pub async fn snapshot_copy(&self, dest_dir: &Path) -> Result<IndexInfo> {
         let state = Arc::clone(&self.state).read_owned().await;
-        if state.retired {
+        if matches!(state.lifecycle, Lifecycle::Retired) {
             return Err(AppError::IndexNotFound(self.name.clone()));
         }
-        let pinned_searcher = match &state.handle {
+        let pinned_searcher = match state.lifecycle.handle() {
             Some(h) => {
                 h.writer.flush().await?;
                 Some(h.reader.searcher())
@@ -447,17 +498,16 @@ impl ManagedIndex {
             copy_index_dir(&src_dir, &dst_dir)?;
             Ok(info)
         })
-        .await
-        .map_err(|e| AppError::Internal(format!("snapshot copy task panicked: {e}")))?
+        .await?
     }
 
     async fn read_handle(&self) -> Result<RwLockReadGuard<'_, OpenHandle>> {
-        RwLockReadGuard::try_map(self.state.read().await, |state| state.handle.as_ref())
+        RwLockReadGuard::try_map(self.state.read().await, |state| state.lifecycle.handle())
             .map_err(|_| AppError::IndexClosed(self.name.clone()))
     }
 
-    async fn clone_writer(&self) -> Result<GroupCommitWriter> {
-        Ok(self.read_handle().await?.writer.clone())
+    async fn clone_writer(&self) -> Result<WriterHandle> {
+        Ok(self.read_handle().await?.writer.handle.clone())
     }
 
     pub async fn searcher_and_index(&self) -> Result<(Searcher, Index)> {
@@ -489,7 +539,7 @@ impl ManagedIndex {
     /// Returns `(hits, misses, cached_entries)` for this index's `FastFieldCache`, if open.
     pub async fn fast_field_cache_stats(&self) -> Option<(u64, u64, usize)> {
         let guard = self.state.read().await;
-        guard.handle.as_ref().map(|h| {
+        guard.lifecycle.handle().map(|h| {
             (
                 h.fast_field_cache.hit_count(),
                 h.fast_field_cache.miss_count(),
@@ -515,7 +565,7 @@ impl ManagedIndex {
         crate::blocking(move || Self::read_document(&searcher, &schema, &id)).await
     }
 
-    fn read_document(
+    pub(super) fn read_document(
         searcher: &Searcher,
         schema: &CompiledSchema,
         id: &str,
@@ -530,9 +580,16 @@ impl ManagedIndex {
         let raw = doc
             .get_first(schema.source_field)
             .and_then(|v| v.as_str())
-            .unwrap_or("{}");
-        let parsed: Value = serde_json::from_str(raw)?;
+            .ok_or_else(|| AppError::Internal("missing stored source".into()))?;
+        let parsed: Value = serde_json::from_str(raw).map_err(AppError::StoredJson)?;
         Ok(Some(parsed))
+    }
+
+    async fn mutate(&self, action: BulkAction, refresh: RefreshPolicy) -> Result<MutationResult> {
+        self.clone_writer()
+            .await?
+            .mutate(self.name.clone(), Arc::clone(&self.schema), action, refresh)
+            .await
     }
 
     pub async fn put_document(
@@ -542,27 +599,19 @@ impl ManagedIndex {
         create_only: bool,
         refresh: RefreshPolicy,
     ) -> Result<bool> {
-        let existed = self.get_document(id).await?.is_some();
-        if create_only && existed {
-            return Err(AppError::DocumentExists(self.name.clone(), id.to_string()));
-        }
-        let doc = self.schema.build_document(id, &source)?;
-        let id_term = Term::from_field_text(self.schema.id_field, id);
-        let writer = self.clone_writer().await?;
-        writer
-            .apply(vec![WriteOp::Upsert { id_term, doc }], refresh)
-            .await?;
-        Ok(!existed)
+        let id = id.to_owned();
+        let action = if create_only {
+            BulkAction::Create { id, source }
+        } else {
+            BulkAction::Index { id, source }
+        };
+        self.mutate(action, refresh).await?.created()
     }
 
     pub async fn delete_document(&self, id: &str, refresh: RefreshPolicy) -> Result<bool> {
-        let existed = self.get_document(id).await?.is_some();
-        let id_term = Term::from_field_text(self.schema.id_field, id);
-        let writer = self.clone_writer().await?;
-        writer
-            .apply(vec![WriteOp::Delete { id_term }], refresh)
-            .await?;
-        Ok(existed)
+        self.mutate(BulkAction::Delete { id: id.to_owned() }, refresh)
+            .await?
+            .deleted()
     }
 
     pub async fn update_document(
@@ -572,22 +621,16 @@ impl ManagedIndex {
         upsert: bool,
         refresh: RefreshPolicy,
     ) -> Result<bool> {
-        let existing = self.get_document(id).await?;
-        let (merged, created) = match existing {
-            Some(mut base) => {
-                merge_json_patch(&mut base, patch)?;
-                (base, false)
-            }
-            None if upsert => (patch, true),
-            None => return Err(AppError::DocumentNotFound(self.name.clone(), id.to_string())),
-        };
-        let doc = self.schema.build_document(id, &merged)?;
-        let id_term = Term::from_field_text(self.schema.id_field, id);
-        let writer = self.clone_writer().await?;
-        writer
-            .apply(vec![WriteOp::Upsert { id_term, doc }], refresh)
-            .await?;
-        Ok(created)
+        self.mutate(
+            BulkAction::Update {
+                id: id.to_owned(),
+                doc: patch,
+                upsert,
+            },
+            refresh,
+        )
+        .await?
+        .created()
     }
 
     pub async fn bulk(
@@ -595,191 +638,36 @@ impl ManagedIndex {
         actions: Vec<BulkAction>,
         refresh: RefreshPolicy,
     ) -> Result<Vec<BulkItemResult>> {
-        let (writer, reader) = {
-            let h = self.read_handle().await?;
-            (h.writer.clone(), h.reader.clone())
-        };
-        let schema = self.schema.clone();
-        let name = self.name.clone();
-        // Batch the lookups and document builds together. Keep enqueueing the
-        // writes in the caller so cancelling preparation cannot submit a batch.
-        let (ops, results) =
-            crate::blocking(move || Self::prepare_bulk(&name, &schema, &reader, actions)).await?;
-        if !ops.is_empty() {
-            writer.apply(ops, refresh).await?;
-        }
-        Ok(results)
-    }
-
-    fn prepare_bulk(
-        name: &str,
-        schema: &CompiledSchema,
-        reader: &IndexReader,
-        actions: Vec<BulkAction>,
-    ) -> Result<(Vec<WriteOp>, Vec<BulkItemResult>)> {
-        let mut ops = Vec::with_capacity(actions.len());
-        let mut results = Vec::with_capacity(actions.len());
-
-        for action in actions {
-            let create = matches!(action, BulkAction::Create { .. });
-            match action {
-                BulkAction::Index { id, source } | BulkAction::Create { id, source } => {
-                    if create && Self::read_document(&reader.searcher(), schema, &id)?.is_some() {
-                        results.push(BulkItemResult {
-                            action: if create { "create" } else { "index" }.into(),
-                            index: name.to_owned(),
-                            id,
-                            status: 409,
-                            result: None,
-                            error: Some(serde_json::json!({
-                                "type": "version_conflict_engine_exception",
-                                "reason": "document already exists"
-                            })),
-                        });
-                        continue;
-                    }
-                    match schema.build_document(&id, &source) {
-                        Ok(doc) => {
-                            ops.push(WriteOp::Upsert {
-                                id_term: Term::from_field_text(schema.id_field, &id),
-                                doc,
-                            });
-                            results.push(BulkItemResult {
-                                action: if create { "create" } else { "index" }.into(),
-                                index: name.to_owned(),
-                                id,
-                                status: 201,
-                                result: Some("created".into()),
-                                error: None,
-                            });
-                        }
-                        Err(e) => results.push(BulkItemResult {
-                            action: if create { "create" } else { "index" }.into(),
-                            index: name.to_owned(),
-                            id,
-                            status: 400,
-                            result: None,
-                            error: Some(serde_json::json!({
-                                "type": "mapper_parsing_exception",
-                                "reason": e.to_string()
-                            })),
-                        }),
-                    }
-                }
-                BulkAction::Delete { id } => {
-                    ops.push(WriteOp::Delete {
-                        id_term: Term::from_field_text(schema.id_field, &id),
-                    });
-                    results.push(BulkItemResult {
-                        action: "delete".into(),
-                        index: name.to_owned(),
-                        id,
-                        status: 200,
-                        result: Some("deleted".into()),
-                        error: None,
-                    });
-                }
-                BulkAction::Update { id, doc, upsert } => {
-                    let existing = Self::read_document(&reader.searcher(), schema, &id)?;
-                    let merged = match existing {
-                        Some(mut base) => {
-                            if let Err(e) = merge_json_patch(&mut base, doc) {
-                                results.push(BulkItemResult {
-                                    action: "update".into(),
-                                    index: name.to_owned(),
-                                    id,
-                                    status: 400,
-                                    result: None,
-                                    error: Some(serde_json::json!({
-                                        "type": "parsing_exception",
-                                        "reason": e.to_string()
-                                    })),
-                                });
-                                continue;
-                            }
-                            base
-                        }
-                        None if upsert => doc,
-                        None => {
-                            results.push(BulkItemResult {
-                                action: "update".into(),
-                                index: name.to_owned(),
-                                id,
-                                status: 404,
-                                result: None,
-                                error: Some(serde_json::json!({
-                                    "type": "document_missing_exception",
-                                    "reason": "document missing"
-                                })),
-                            });
-                            continue;
-                        }
-                    };
-                    match schema.build_document(&id, &merged) {
-                        Ok(tdoc) => {
-                            ops.push(WriteOp::Upsert {
-                                id_term: Term::from_field_text(schema.id_field, &id),
-                                doc: tdoc,
-                            });
-                            results.push(BulkItemResult {
-                                action: "update".into(),
-                                index: name.to_owned(),
-                                id,
-                                status: 200,
-                                result: Some("updated".into()),
-                                error: None,
-                            });
-                        }
-                        Err(e) => results.push(BulkItemResult {
-                            action: "update".into(),
-                            index: name.to_owned(),
-                            id,
-                            status: 400,
-                            result: None,
-                            error: Some(serde_json::json!({
-                                "type": "mapper_parsing_exception",
-                                "reason": e.to_string()
-                            })),
-                        }),
-                    }
-                }
-            }
-        }
-
-        Ok((ops, results))
+        self.clone_writer()
+            .await?
+            .bulk(
+                self.name.clone(),
+                Arc::clone(&self.schema),
+                actions,
+                refresh,
+            )
+            .await
     }
 
     pub async fn delete_by_query(&self, query_val: &Value, refresh: RefreshPolicy) -> Result<u64> {
-        let (searcher, index, fast_field_cache) = self.searcher_index_and_cache().await?;
+        let (writer, index, cache) = {
+            let h = self.read_handle().await?;
+            (
+                h.writer.handle.clone(),
+                h.index.clone(),
+                Arc::clone(&h.fast_field_cache),
+            )
+        };
         let schema = Arc::clone(&self.schema);
-        let query_owned = query_val.clone();
-        let (count, delete_query) = tokio::task::spawn_blocking(
-            move || -> Result<(u64, Box<dyn tantivy::query::Query>)> {
-                let compiled = compile_es_query_with_cache(
-                    &query_owned,
-                    &schema,
-                    &index,
-                    Some(fast_field_cache),
-                )?;
-                let count = if query_needs_scoring_for_filter(Some(&query_owned)) {
-                    searcher.search(&*compiled.query, &ScoringCollector(Count))? as u64
-                } else {
-                    searcher.search(&*compiled.query, &Count)? as u64
-                };
-                compiled.check_runtime_error()?;
-                Ok((count, compiled.query))
-            },
-        )
-        .await
-        .map_err(|e| AppError::Internal(format!("delete_by_query task panicked: {e}")))??;
-
-        if count > 0 {
-            let writer = self.clone_writer().await?;
-            writer
-                .apply(vec![WriteOp::DeleteQuery { query: delete_query }], refresh)
-                .await?;
-        }
-        Ok(count)
+        let query = query_val.clone();
+        let (compiled, scoring) = crate::blocking(move || {
+            Ok((
+                compile_es_query_with_cache(&query, &schema, &index, Some(cache))?,
+                query_needs_scoring_for_filter(Some(&query)),
+            ))
+        })
+        .await?;
+        writer.delete_query(compiled, scoring, refresh).await
     }
 
     pub async fn count(&self, query_val: Option<&Value>) -> Result<u64> {
@@ -789,279 +677,264 @@ impl ManagedIndex {
         let in_flight = Arc::clone(&self.in_flight_searches);
         tokio::task::spawn_blocking(move || -> Result<u64> {
             let (_guard, active) = InFlightGuard::enter(&in_flight);
-            let exec_opt = if active <= adaptive_multithread_limit()
-                && searcher.segment_readers().len() > 1
-            {
-                shared_search_executor()
-            } else {
-                None
-            };
+            let exec_opt =
+                if active <= adaptive_multithread_limit() && searcher.segment_readers().len() > 1 {
+                    shared_search_executor()
+                } else {
+                    None
+                };
             let count = match &query_owned {
                 Some(q) => {
-                    let compiled = compile_es_query_with_cache(
-                        q,
-                        &schema,
-                        &index,
-                        Some(fast_field_cache),
-                    )?;
-                    let c = if query_needs_scoring_for_filter(Some(q)) {
-                        run_search_with_executor(
-                            &searcher,
-                            &*compiled.query,
-                            &ScoringCollector(Count),
-                            exec_opt.as_ref(),
-                        )? as u64
-                    } else {
-                        run_search_with_executor(
-                            &searcher,
-                            &*compiled.query,
-                            &Count,
-                            exec_opt.as_ref(),
-                        )? as u64
-                    };
-                    compiled.check_runtime_error()?;
-                    c
+                    let compiled =
+                        compile_es_query_with_cache(q, &schema, &index, Some(fast_field_cache))?;
+                    compiled.execute(|query| {
+                        Ok(if query_needs_scoring_for_filter(Some(q)) {
+                            run_search_with_executor(
+                                &searcher,
+                                query,
+                                &ScoringCollector(Count),
+                                exec_opt.as_ref(),
+                            )? as u64
+                        } else {
+                            run_search_with_executor(&searcher, query, &Count, exec_opt.as_ref())?
+                                as u64
+                        })
+                    })?
                 }
-                None => run_search_with_executor(
-                    &searcher,
-                    &AllQuery,
-                    &Count,
-                    exec_opt.as_ref(),
-                )? as u64,
+                None => run_search_with_executor(&searcher, &AllQuery, &Count, exec_opt.as_ref())?
+                    as u64,
             };
             Ok(count)
         })
-        .await
-        .map_err(|e| AppError::Internal(format!("count task panicked: {e}")))?
+        .await?
     }
 
-    pub(super) async fn search_raw(&self, request: RawSearch<'_>) -> Result<SearchResult> {
-        let RawSearch {
-            query_val,
-            from,
-            size,
-            track_total_hits,
-            track_scores,
-            min_score,
-            sort_raw,
-            search_after_raw,
-            source_filter,
-            hl_req,
-            collapse_raw,
-            aggs_raw,
-        } = request;
-        let (searcher, index, fast_field_cache) = self.searcher_index_and_cache().await?;
-        let schema = Arc::clone(&self.schema);
-        let index_name = self.name.clone();
-        let in_flight = Arc::clone(&self.in_flight_searches);
-        let query_owned = query_val.cloned();
-        let sort_owned = sort_raw.cloned();
-        let search_after_owned = search_after_raw.map(|s| s.to_vec());
-        let source_filter = source_filter.clone();
-        let hl_req = hl_req.cloned();
-        let collapse_owned = collapse_raw.cloned();
-        let aggs_owned = aggs_raw.cloned();
+    pub(super) async fn pin_search(self: &Arc<Self>) -> Result<SearchShard> {
+        let (searcher, index, cache) = self.searcher_index_and_cache().await?;
+        Ok(SearchShard {
+            managed: Arc::clone(self),
+            searcher,
+            index,
+            cache,
+        })
+    }
+}
 
-        // Offload CPU-bound Tantivy search execution to Tokio's blocking pool.
-        tokio::task::spawn_blocking(move || {
-            let t_total = Instant::now();
-            let (_guard, active_searches) = InFlightGuard::enter(&in_flight);
-            let num_segments = searcher.segment_readers().len();
-            // Use the multi-thread segment executor when concurrency is low so a single
-            // query fans out across CPU cores; fall back to single-thread per-query execution
-            // under high concurrency to prevent Rayon queue head-of-line blocking.
-            let exec_opt = if active_searches <= adaptive_multithread_limit() && num_segments > 1 {
-                shared_search_executor()
-            } else {
-                None
-            };
-            let parallel_segments = exec_opt.is_some();
+impl SearchShard {
+    fn compile(&self, request: &RawSearch) -> Result<CompiledQuery> {
+        let mut compiled = match &request.query_val {
+            Some(q) => compile_es_query_with_cache(
+                q,
+                &self.managed.schema,
+                &self.index,
+                Some(Arc::clone(&self.cache)),
+            )?,
+            None => CompiledQuery {
+                query: Box::new(AllQuery),
+                highlight: Default::default(),
+                runtime_error: Default::default(),
+            },
+        };
+        if let Some(ms) = request.min_score {
+            compiled.query = Box::new(MinScoreQuery::new(compiled.query, ms));
+        }
+        Ok(compiled)
+    }
 
-            let t_compile = Instant::now();
-            let compiled = match &query_owned {
-                Some(q) => compile_es_query_with_cache(
-                    q,
-                    &schema,
-                    &index,
-                    Some(Arc::clone(&fast_field_cache)),
-                )?,
-                None => CompiledQuery {
-                    query: Box::new(AllQuery),
-                    highlight: Default::default(),
-                    runtime_error: Default::default(),
-                },
-            };
+    pub(super) fn agg_context<'a>(
+        &'a self,
+        compiled: &'a CompiledQuery,
+        force_scoring: bool,
+    ) -> AggContext<'a> {
+        AggContext {
+            query: &*compiled.query,
+            searcher: &self.searcher,
+            schema: &self.managed.schema,
+            index: &self.index,
+            index_name: &self.managed.name,
+            hl_spec: Some(&compiled.highlight),
+            force_scoring,
+            fast_field_cache: Some(&self.cache),
+        }
+    }
 
-            let force_scoring_for_filter =
-                min_score.is_some() || query_needs_scoring_for_filter(query_owned.as_ref());
-            let effective_query: Box<dyn tantivy::query::Query> = match min_score {
-                Some(ms) => Box::new(MinScoreQuery::new(compiled.query, ms)),
-                None => compiled.query,
-            };
+    pub(super) fn search_raw(
+        &self,
+        request: &RawSearch,
+        force_scoring_for_filter: bool,
+        multi: bool,
+    ) -> Result<(SearchResult, CompiledQuery)> {
+        let t_total = Instant::now();
+        let compiled = self.compile(request)?;
+        let searcher = &self.searcher;
+        let schema = &self.managed.schema;
+        let fast_field_cache = &self.cache;
+        let index_name = &self.managed.name;
+        let track_total_hits = request.track_total_hits;
+        let track_scores = request.track_scores;
+        let (from, size) = if multi {
+            (0, request.from + request.size)
+        } else {
+            (request.from, request.size)
+        };
+        let aggs_owned = request.aggs_raw.as_ref().filter(|_| !multi);
+        let agg_ctx = self.agg_context(&compiled, force_scoring_for_filter);
+        let (_guard, active_searches) = InFlightGuard::enter(&self.managed.in_flight_searches);
+        let num_segments = searcher.segment_readers().len();
+        // Use the multi-thread segment executor when concurrency is low so a single
+        // query fans out across CPU cores; fall back to single-thread per-query execution
+        // under high concurrency to prevent Rayon queue head-of-line blocking.
+        let exec_opt = if active_searches <= adaptive_multithread_limit() && num_segments > 1 {
+            shared_search_executor()
+        } else {
+            None
+        };
+        let parallel_segments = exec_opt.is_some();
 
-            let has_explicit_sort = sort_owned.is_some();
-            let sort_specs = match &sort_owned {
-                Some(s) => SortSpec::parse_es_sort(s, &schema)?,
-                None => vec![SortSpec::Score { desc: true }],
-            };
+        let has_explicit_sort = request.sort_raw.is_some();
+        let sort_specs = match &request.sort_raw {
+            Some(s) => SortSpec::parse_es_sort(s, schema)?,
+            None => vec![SortSpec::Score { desc: true }],
+        };
 
-            let search_after: Option<Vec<SortValue>> = match &search_after_owned {
-                Some(arr) => {
-                    if arr.len() != sort_specs.len() {
-                        return Err(AppError::Invalid(format!(
-                            "search_after length ({}) must match sort length ({})",
-                            arr.len(),
-                            sort_specs.len()
-                        )));
-                    }
-                    let mut parsed = Vec::with_capacity(arr.len());
-                    for (val, spec) in arr.iter().zip(sort_specs.iter()) {
-                        parsed.push(SortValue::from_json(val, spec)?);
-                    }
-                    Some(parsed)
+        let search_after: Option<Vec<SortValue>> = match &request.search_after_raw {
+            Some(arr) => {
+                if arr.len() != sort_specs.len() {
+                    return Err(AppError::Invalid(format!(
+                        "search_after length ({}) must match sort length ({})",
+                        arr.len(),
+                        sort_specs.len()
+                    )));
                 }
-                None => None,
-            };
-
-            let collapse_spec = match &collapse_owned {
-                Some(c) if !c.is_null() => Some(CollapseSpec::from_es(c, size, &schema)?),
-                _ => None,
-            };
-            let compile_ms = t_compile.elapsed().as_millis() as u64;
-
-            let agg_ctx = AggContext {
-                searcher: &searcher,
-                schema: &schema,
-                index: &index,
-                index_name: &index_name,
-                hl_spec: Some(&compiled.highlight),
-                force_scoring: force_scoring_for_filter,
-                fast_field_cache: Some(&fast_field_cache),
-            };
-            // Fast single-pass path for aggregation-only queries (`size: 0` + `aggs` without
-            // `collapse`): avoid scanning the index twice (once for `Count`, once for `aggs`).
-            if let Some(aggs_map) = aggs_owned
-                .as_ref()
-                .filter(|aggs| size == 0 && collapse_spec.is_none() && !aggs.is_empty())
-            {
-                let t_aggs = Instant::now();
-                let (aggs, total) = execute_aggregations_with_count(
-                    aggs_map,
-                    &*effective_query,
-                    agg_ctx,
-                    track_total_hits,
-                )?;
-                let aggs_ms = t_aggs.elapsed().as_millis() as u64;
-                if let Some(msg) = compiled.runtime_error.get() {
-                    return Err(AppError::Invalid(msg.clone()));
+                let mut parsed = Vec::with_capacity(arr.len());
+                for (val, spec) in arr.iter().zip(sort_specs.iter()) {
+                    parsed.push(SortValue::from_json(val, spec)?);
                 }
-                let total_ms = t_total.elapsed().as_millis() as u64;
-                if total_ms >= slow_query_threshold_ms() {
-                    tracing::warn!(
-                        index = %index_name,
-                        total_ms,
-                        compile_ms,
-                        search_ms = 0u64,
-                        hydrate_ms = 0u64,
-                        aggs_ms,
-                        total_hits = total,
-                        returned_hits = 0usize,
-                        segments = num_segments,
-                        active_searches,
-                        parallel_segments = false,
-                        track_total_hits,
-                        has_sort = has_explicit_sort,
-                        has_highlight = hl_req.is_some(),
-                        has_aggs = true,
-                        ff_cache_hits = fast_field_cache.hit_count(),
-                        ff_cache_misses = fast_field_cache.miss_count(),
-                        "slow search query"
-                    );
-                }
-                return Ok(SearchResult {
-                    total,
-                    aggs: Some(aggs),
-                    sort_specs,
-                    ..Default::default()
-                });
+                Some(parsed)
             }
+            None => None,
+        };
 
-            let (hits, total, max_score, hit_timings) = execute_single_index_hits_timed(
-                SearchContext {
-                    hit: HitContext {
-                        searcher: &searcher,
-                        schema: &schema,
-                        index_name: &index_name,
-                        source_filter: &source_filter,
-                        hl_req: hl_req.as_ref(),
-                        hl_spec: Some(&compiled.highlight),
-                    },
-                    query: &*effective_query,
-                    from,
-                    size,
-                    track_total_hits,
-                    track_scores,
-                    force_scoring_for_filter,
-                    sort_specs: &sort_specs,
-                    has_explicit_sort,
-                    search_after: search_after.as_deref(),
-                    collapse: collapse_spec.as_ref(),
-                    fast_field_cache: Some(&fast_field_cache),
-                },
-                exec_opt.as_ref(),
-            )?;
+        let collapse_spec = match &request.collapse_raw {
+            Some(c) if !c.is_null() => Some(CollapseSpec::from_es(c, size, schema)?),
+            _ => None,
+        };
+        let compile_ms = t_total.elapsed().as_millis() as u64;
 
-            if let Some(msg) = compiled.runtime_error.get() {
-                return Err(AppError::Invalid(msg.clone()));
-            }
-
+        // Fast single-pass path for aggregation-only queries (`size: 0` + `aggs` without
+        // `collapse`): avoid scanning the index twice (once for `Count`, once for `aggs`).
+        if let Some(aggs_map) =
+            aggs_owned.filter(|aggs| size == 0 && collapse_spec.is_none() && !aggs.is_empty())
+        {
             let t_aggs = Instant::now();
-            let aggs = match &aggs_owned {
-                Some(a) if !a.is_empty() => {
-                    Some(execute_aggregations(a, &*effective_query, agg_ctx)?)
-                }
-                _ => None,
-            };
+            let (aggs, total) =
+                execute_aggregations_with_count(aggs_map, &[agg_ctx], track_total_hits)?;
             let aggs_ms = t_aggs.elapsed().as_millis() as u64;
-
-            if let Some(msg) = compiled.runtime_error.get() {
-                return Err(AppError::Invalid(msg.clone()));
-            }
-
+            compiled.check_runtime_error()?;
             let total_ms = t_total.elapsed().as_millis() as u64;
             if total_ms >= slow_query_threshold_ms() {
                 tracing::warn!(
                     index = %index_name,
                     total_ms,
                     compile_ms,
-                    search_ms = hit_timings.search_ms,
-                    hydrate_ms = hit_timings.hydrate_ms,
+                    search_ms = 0u64,
+                    hydrate_ms = 0u64,
                     aggs_ms,
                     total_hits = total,
-                    returned_hits = hits.len(),
+                    returned_hits = 0usize,
                     segments = num_segments,
                     active_searches,
-                    parallel_segments,
+                    parallel_segments = false,
                     track_total_hits,
                     has_sort = has_explicit_sort,
-                    has_highlight = hl_req.is_some(),
-                    has_aggs = aggs_owned.as_ref().is_some_and(|a| !a.is_empty()),
+                    has_highlight = request.hl_req.is_some(),
+                    has_aggs = true,
                     ff_cache_hits = fast_field_cache.hit_count(),
                     ff_cache_misses = fast_field_cache.miss_count(),
                     "slow search query"
                 );
             }
+            return Ok((
+                SearchResult {
+                    total,
+                    aggs: Some(aggs),
+                    sort_specs,
+                    ..Default::default()
+                },
+                compiled,
+            ));
+        }
 
-            Ok(SearchResult {
+        let (hits, total, max_score, hit_timings) = execute_single_index_hits_timed(
+            SearchContext {
+                hit: HitContext {
+                    searcher,
+                    schema,
+                    index_name,
+                    source_filter: &request.source_filter,
+                    hl_req: request.hl_req.as_ref(),
+                    hl_spec: Some(&compiled.highlight),
+                },
+                query: &*compiled.query,
+                from,
+                size,
+                track_total_hits,
+                track_scores,
+                force_scoring_for_filter,
+                sort_specs: &sort_specs,
+                has_explicit_sort,
+                search_after: search_after.as_deref(),
+                collapse: collapse_spec.as_ref(),
+                fast_field_cache: Some(fast_field_cache),
+            },
+            exec_opt.as_ref(),
+        )?;
+
+        compiled.check_runtime_error()?;
+
+        let t_aggs = Instant::now();
+        let aggs = match aggs_owned {
+            Some(a) if !a.is_empty() => Some(execute_aggregations(a, &[agg_ctx])?),
+            _ => None,
+        };
+        let aggs_ms = t_aggs.elapsed().as_millis() as u64;
+
+        compiled.check_runtime_error()?;
+
+        let total_ms = t_total.elapsed().as_millis() as u64;
+        if total_ms >= slow_query_threshold_ms() {
+            tracing::warn!(
+                index = %index_name,
+                total_ms,
+                compile_ms,
+                search_ms = hit_timings.search_ms,
+                hydrate_ms = hit_timings.hydrate_ms,
+                aggs_ms,
+                total_hits = total,
+                returned_hits = hits.len(),
+                segments = num_segments,
+                active_searches,
+                parallel_segments,
+                track_total_hits,
+                has_sort = has_explicit_sort,
+                has_highlight = request.hl_req.is_some(),
+                has_aggs = aggs_owned.as_ref().is_some_and(|a| !a.is_empty()),
+                ff_cache_hits = fast_field_cache.hit_count(),
+                ff_cache_misses = fast_field_cache.miss_count(),
+                "slow search query"
+            );
+        }
+
+        Ok((
+            SearchResult {
                 hits,
                 total,
                 max_score,
                 aggs,
                 sort_specs,
-            })
-        })
-        .await
-        .map_err(|e| AppError::Internal(format!("search task panicked: {e}")))?
+            },
+            compiled,
+        ))
     }
 }
 
@@ -1074,7 +947,8 @@ pub fn query_needs_scoring_for_filter(raw: Option<&Value>) -> bool {
             if map.contains_key("function_score") {
                 return true;
             }
-            map.values().any(|child| query_needs_scoring_for_filter(Some(child)))
+            map.values()
+                .any(|child| query_needs_scoring_for_filter(Some(child)))
         }
         Value::Array(arr) => arr
             .iter()
@@ -1126,19 +1000,23 @@ fn open_handle(
     })
 }
 
-pub fn save_metadata(dir: &Path, meta: &IndexMetadata) -> Result<()> {
+pub(super) fn stage_metadata(dir: &Path, meta: &IndexMetadata) -> Result<tempfile::TempPath> {
     let tmp = dir.join(format!("{META_FILE_NAME}.tmp"));
-    let target = dir.join(META_FILE_NAME);
     let bytes = serde_json::to_vec_pretty(meta)?;
     fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, &target)?;
+    Ok(tempfile::TempPath::try_from_path(tmp)?)
+}
+
+pub fn save_metadata(dir: &Path, meta: &IndexMetadata) -> Result<()> {
+    let tmp = stage_metadata(dir, meta)?;
+    fs::rename(tmp, dir.join(META_FILE_NAME))?;
     Ok(())
 }
 
 pub fn load_metadata(dir: &Path) -> Result<IndexMetadata> {
     let path = dir.join(META_FILE_NAME);
-    let bytes = fs::read(&path)
-        .map_err(|e| AppError::Internal(format!("read {}: {e}", path.display())))?;
+    let bytes =
+        fs::read(&path).map_err(|e| AppError::Internal(format!("read {}: {e}", path.display())))?;
     let meta: IndexMetadata = serde_json::from_slice(&bytes)
         .map_err(|e| AppError::Internal(format!("parse {}: {e}", path.display())))?;
     Ok(meta)
@@ -1179,19 +1057,6 @@ pub fn copy_index_dir(src: &Path, dst: &Path) -> Result<()> {
         } else if ft.is_file() {
             fs::copy(&src_path, &dst_path)?;
         }
-    }
-    Ok(())
-}
-
-fn merge_json_patch(base: &mut Value, patch: Value) -> Result<()> {
-    let Some(base_obj) = base.as_object_mut() else {
-        return Err(AppError::Invalid("existing document is not an object".into()));
-    };
-    let Some(patch_obj) = patch.as_object() else {
-        return Err(AppError::Invalid("update doc must be an object".into()));
-    };
-    for (k, v) in patch_obj {
-        base_obj.insert(k.clone(), v.clone());
     }
     Ok(())
 }

@@ -77,7 +77,9 @@ pub async fn create_document(
     let refresh = RefreshPolicy::from_param(q.refresh.as_deref(), true)?;
     let managed = state.engine.get_index(&index).await?;
     managed.put_document(&id, source, true, refresh).await?;
-    state.metrics.record_index_operation(&managed.name, "create");
+    state
+        .metrics
+        .record_index_operation(&managed.name, "create");
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -118,7 +120,9 @@ pub async fn delete_document(
     let managed = state.engine.get_index(&index).await?;
     let existed = managed.delete_document(&id, refresh).await?;
     if existed {
-        state.metrics.record_index_operation(&managed.name, "delete");
+        state
+            .metrics
+            .record_index_operation(&managed.name, "delete");
     }
     let status = if existed {
         StatusCode::OK
@@ -192,35 +196,35 @@ async fn execute_bulk(
     // (guarantees durability by default while letting backfills opt into refresh=false).
     let refresh = RefreshPolicy::from_param(refresh_param, true)?;
 
-    let grouped = crate::blocking(move || parse_bulk(body, default_index)).await?;
+    let engine = state.engine.clone();
+    let ParsedBulk { grouped, positions } =
+        crate::blocking(move || parse_bulk(body, default_index, &engine)).await?;
     let results = state.engine.bulk_multi(grouped, refresh).await?;
     crate::blocking(move || {
         let mut has_errors = false;
-        let items: Vec<Value> = results
-            .into_iter()
-            .map(|r| {
-                if r.error.is_some() {
-                    has_errors = true;
-                } else {
-                    state
-                        .metrics
-                        .record_index_operation(&r.index, &format!("bulk_{}", r.action));
-                }
-                let mut inner = Map::new();
-                inner.insert("_index".into(), Value::String(r.index));
-                inner.insert("_id".into(), Value::String(r.id));
-                inner.insert("status".into(), json!(r.status));
-                if let Some(res) = r.result {
-                    inner.insert("result".into(), Value::String(res));
-                }
-                if let Some(err) = r.error {
-                    inner.insert("error".into(), err);
-                }
-                let mut wrapper = Map::new();
-                wrapper.insert(r.action, Value::Object(inner));
-                Value::Object(wrapper)
-            })
-            .collect();
+        let mut items = vec![Value::Null; positions.len()];
+        for (r, position) in results.into_iter().zip(positions) {
+            if r.error.is_some() {
+                has_errors = true;
+            } else {
+                state
+                    .metrics
+                    .record_index_operation(&r.index, &format!("bulk_{}", r.action));
+            }
+            let mut inner = Map::new();
+            inner.insert("_index".into(), Value::String(r.index));
+            inner.insert("_id".into(), Value::String(r.id));
+            inner.insert("status".into(), json!(r.status));
+            if let Some(res) = r.result {
+                inner.insert("result".into(), Value::String(res));
+            }
+            if let Some(err) = r.error {
+                inner.insert("error".into(), err);
+            }
+            let mut wrapper = Map::new();
+            wrapper.insert(r.action, Value::Object(inner));
+            items[position] = Value::Object(wrapper);
+        }
 
         let mut response =
             json!({"took": started.elapsed().as_millis() as u64, "errors": has_errors});
@@ -230,10 +234,22 @@ async fn execute_bulk(
     .await
 }
 
+struct ParsedBulk {
+    grouped: Vec<(String, Vec<BulkAction>)>,
+    positions: Vec<usize>,
+}
+
+#[derive(Default)]
+struct IndexBatch {
+    actions: Vec<BulkAction>,
+    positions: Vec<usize>,
+}
+
 fn parse_bulk(
     body: Bytes,
     default_index: Option<String>,
-) -> Result<Vec<(String, Vec<BulkAction>)>> {
+    engine: &crate::engine::Engine,
+) -> Result<ParsedBulk> {
     let text = std::str::from_utf8(&body)
         .map_err(|_| AppError::Invalid("bulk payload must be valid UTF-8".into()))?;
     let mut lines = text
@@ -245,7 +261,9 @@ fn parse_bulk(
         return Err(AppError::Invalid("bulk payload is empty".into()));
     }
 
-    let mut grouped: BTreeMap<String, Vec<BulkAction>> = BTreeMap::new();
+    let mut routes = BTreeMap::<String, usize>::new();
+    let mut grouped = Vec::new();
+    let mut position = 0;
 
     while let Some((i, line)) = lines.next() {
         let mut meta_val: Value = serde_json::from_str(line)
@@ -274,10 +292,21 @@ fn parse_bulk(
             .ok_or_else(|| {
                 AppError::Invalid(format!("bulk action line {} missing _index", i + 1))
             })?;
-        let actions = match grouped.get_mut(idx_name) {
-            Some(actions) => actions,
-            None => grouped.entry(idx_name.to_owned()).or_default(),
+        // Keep the operations in input order even if a request alternates
+        // between an alias and the concrete name of the same index.
+        let slot = match routes.get(idx_name) {
+            Some(&slot) => slot,
+            None => {
+                let target = engine.bulk_write_target(idx_name);
+                let slot = *routes.entry(target.clone()).or_insert_with(|| {
+                    grouped.push((target, IndexBatch::default()));
+                    grouped.len() - 1
+                });
+                routes.insert(idx_name.to_owned(), slot);
+                slot
+            }
         };
+        let batch = &mut grouped[slot].1;
         let id = match spec_obj.get_mut("_id").map(Value::take) {
             Some(Value::String(id)) => id,
             _ => Uuid::new_v4().to_string(),
@@ -323,10 +352,20 @@ fn parse_bulk(
                 )))
             }
         };
-        actions.push(action);
+        batch.actions.push(action);
+        batch.positions.push(position);
+        position += 1;
     }
 
-    Ok(grouped.into_iter().collect())
+    let mut positions = Vec::with_capacity(position);
+    let grouped = grouped
+        .into_iter()
+        .map(|(index, batch)| {
+            positions.extend(batch.positions);
+            (index, batch.actions)
+        })
+        .collect();
+    Ok(ParsedBulk { grouped, positions })
 }
 
 #[derive(Deserialize)]

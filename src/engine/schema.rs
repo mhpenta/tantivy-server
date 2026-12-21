@@ -283,6 +283,15 @@ impl CompiledSchema {
 
     /// Convert a JSON document + ID into a `TantivyDocument` ready for indexing.
     pub fn build_document(&self, id: &str, source: &Value) -> Result<TantivyDocument> {
+        self.build_document_with_source(id, source)
+            .map(|(doc, _)| doc)
+    }
+
+    pub(super) fn build_document_with_source(
+        &self,
+        id: &str,
+        source: &Value,
+    ) -> Result<(TantivyDocument, String)> {
         let obj = source
             .as_object()
             .ok_or_else(|| AppError::Invalid("document source must be a JSON object".into()))?;
@@ -308,7 +317,7 @@ impl CompiledSchema {
             doc.add_text(self.exists_field, &path);
         }
 
-        Ok(doc)
+        Ok((doc, raw_source))
     }
 
     fn index_object(

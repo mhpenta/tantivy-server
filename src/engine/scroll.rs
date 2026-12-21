@@ -149,7 +149,7 @@ impl ScrollContext {
                                 )?),
                             };
                             let pos = ScrollCursor {
-                                keys: readers_ref.extract_sort_keys(doc, score),
+                                keys: readers_ref.extract_sort_keys(doc, score)?,
                                 shard_idx,
                                 addr: DocAddress::new(seg_ord as u32, doc),
                             };
@@ -263,6 +263,21 @@ pub(super) struct ScrollManager {
     scrolls: Mutex<HashMap<String, ScrollEntry>>,
 }
 
+// Keep the capacity reservation until the first page is ready to return.
+// A dropped request or failed blocking task must release the unpublished ID.
+struct Registration<'a> {
+    manager: &'a ScrollManager,
+    id: Option<String>,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = &self.id {
+            self.manager.scrolls.lock().remove(id);
+        }
+    }
+}
+
 impl Default for ScrollManager {
     fn default() -> Self {
         Self::new()
@@ -342,18 +357,13 @@ impl ScrollManager {
             map.insert(id.clone(), entry);
         }
 
-        let res = tokio::task::spawn_blocking(move || {
-            let mut guard = ctx.lock();
-            guard.next_page(None)
-        })
-        .await
-        .map_err(|e| AppError::Internal(format!("scroll task panicked: {e}")))?;
-
-        if res.is_err() {
-            let mut map = self.scrolls.lock();
-            map.remove(&id);
-        }
-        res
+        let mut registration = Registration {
+            manager: self,
+            id: Some(id),
+        };
+        let page = crate::blocking(move || ctx.lock().next_page(None)).await?;
+        registration.id = None;
+        Ok(page)
     }
 
     pub async fn continue_scroll(
@@ -374,15 +384,14 @@ impl ScrollManager {
         }
         .ok_or(AppError::ScrollNotFound)?;
 
-        let result = tokio::task::spawn_blocking(move || {
+        let result = crate::blocking(move || {
             let mut guard = ctx.lock();
             if Instant::now() > guard.expires_at {
                 return Err(AppError::ScrollNotFound);
             }
             guard.next_page(ttl_override)
         })
-        .await
-        .map_err(|e| AppError::Internal(format!("scroll task panicked: {e}")))?;
+        .await;
 
         if matches!(result, Err(AppError::ScrollNotFound)) {
             let mut map = self.scrolls.lock();

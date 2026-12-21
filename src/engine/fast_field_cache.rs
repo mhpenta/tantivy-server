@@ -1,13 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use tantivy::columnar::{Column, StrColumn};
 use tantivy::index::SegmentId;
-use tantivy::{DateTime, Searcher, SegmentReader};
+use tantivy::{DateTime, Result, Searcher, SegmentReader};
 
 use crate::engine::schema::{CompiledSchema, FieldKind};
-use crate::error::Result;
 
 /// Upper bound on cached `(segment_id, field, kind)` entries per index to avoid
 /// unbounded growth on schemas with thousands of distinct fast fields.
@@ -67,49 +66,102 @@ impl std::fmt::Debug for FastFieldCache {
     }
 }
 
+// SegmentCollector::collect cannot return an error. Open the column only
+// on the first match, then return any opening failure from harvest.
+pub(super) struct LazyColumn<T> {
+    reader: SegmentReader,
+    field: String,
+    cache: Option<Arc<FastFieldCache>>,
+    column: std::cell::OnceCell<Result<Option<T>>>,
+}
+
+impl<T> LazyColumn<T> {
+    pub(super) fn new(
+        reader: &SegmentReader,
+        field: &str,
+        cache: Option<Arc<FastFieldCache>>,
+    ) -> Self {
+        Self {
+            reader: reader.clone(),
+            field: field.to_owned(),
+            cache,
+            column: std::cell::OnceCell::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(
+        &self,
+        open: impl FnOnce(&SegmentReader, &str, Option<&FastFieldCache>) -> Result<Option<T>>,
+    ) -> Option<&T> {
+        match self
+            .column
+            .get_or_init(|| open(&self.reader, &self.field, self.cache.as_deref()))
+        {
+            Ok(col) => col.as_ref(),
+            Err(_) => None,
+        }
+    }
+
+    pub(super) fn finish(self) -> Result<Option<T>> {
+        self.column.into_inner().unwrap_or(Ok(None))
+    }
+}
+
+pub(super) fn decode_ordinal(column: &StrColumn, ord: u64) -> std::io::Result<String> {
+    let mut value = String::new();
+    if !column.ord_to_str(ord, &mut value)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown string ordinal {ord}"),
+        ));
+    }
+    Ok(value)
+}
+
 impl FastFieldCache {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn get_i64(&self, seg: &SegmentReader, field: &str) -> Option<Column<i64>> {
+    pub fn get_i64(&self, seg: &SegmentReader, field: &str) -> Result<Option<Column<i64>>> {
         let key = (seg.segment_id(), CacheColKind::I64);
         if let Some(CachedCol::I64(col)) = self.lookup(key, field) {
-            return col;
+            return Ok(col);
         }
-        let opened = seg.fast_fields().i64(field).ok();
+        let opened = seg.fast_fields().column_opt(field)?;
         self.insert(key, field, CachedCol::I64(opened.clone()));
-        opened
+        Ok(opened)
     }
 
-    pub fn get_f64(&self, seg: &SegmentReader, field: &str) -> Option<Column<f64>> {
+    pub fn get_f64(&self, seg: &SegmentReader, field: &str) -> Result<Option<Column<f64>>> {
         let key = (seg.segment_id(), CacheColKind::F64);
         if let Some(CachedCol::F64(col)) = self.lookup(key, field) {
-            return col;
+            return Ok(col);
         }
-        let opened = seg.fast_fields().f64(field).ok();
+        let opened = seg.fast_fields().column_opt(field)?;
         self.insert(key, field, CachedCol::F64(opened.clone()));
-        opened
+        Ok(opened)
     }
 
-    pub fn get_bool(&self, seg: &SegmentReader, field: &str) -> Option<Column<bool>> {
+    pub fn get_bool(&self, seg: &SegmentReader, field: &str) -> Result<Option<Column<bool>>> {
         let key = (seg.segment_id(), CacheColKind::Bool);
         if let Some(CachedCol::Bool(col)) = self.lookup(key, field) {
-            return col;
+            return Ok(col);
         }
-        let opened = seg.fast_fields().bool(field).ok();
+        let opened = seg.fast_fields().column_opt(field)?;
         self.insert(key, field, CachedCol::Bool(opened.clone()));
-        opened
+        Ok(opened)
     }
 
-    pub fn get_date(&self, seg: &SegmentReader, field: &str) -> Option<Column<DateTime>> {
+    pub fn get_date(&self, seg: &SegmentReader, field: &str) -> Result<Option<Column<DateTime>>> {
         let key = (seg.segment_id(), CacheColKind::Date);
         if let Some(CachedCol::Date(col)) = self.lookup(key, field) {
-            return col;
+            return Ok(col);
         }
-        let opened = seg.fast_fields().date(field).ok();
+        let opened = seg.fast_fields().column_opt(field)?;
         self.insert(key, field, CachedCol::Date(opened.clone()));
-        opened
+        Ok(opened)
     }
 
     pub fn get_str(&self, seg: &SegmentReader, field: &str) -> Result<Option<StrColumn>> {
@@ -130,17 +182,14 @@ impl FastFieldCache {
                 continue;
             }
             for seg in searcher.segment_readers() {
-                match spec.kind {
-                    FieldKind::Date => {
-                        let _ = self.get_date(seg, name);
-                    }
-                    FieldKind::I64 => {
-                        let _ = self.get_i64(seg, name);
-                    }
-                    FieldKind::F64 => {
-                        let _ = self.get_f64(seg, name);
-                    }
-                    FieldKind::Bool | FieldKind::Keyword | FieldKind::Text => {}
+                let result = match spec.kind {
+                    FieldKind::Date => self.get_date(seg, name).map(drop),
+                    FieldKind::I64 => self.get_i64(seg, name).map(drop),
+                    FieldKind::F64 => self.get_f64(seg, name).map(drop),
+                    _ => continue,
+                };
+                if let Err(error) = result {
+                    tracing::warn!(%error, field = %name, "could not warm fast field");
                 }
             }
         }
@@ -214,6 +263,34 @@ impl FastFieldCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_misses_and_failed_column_opens_are_distinct() {
+        use tantivy::schema::{Schema, STORED};
+
+        let mut builder = Schema::builder();
+        let stored = builder.add_i64_field("stored", STORED);
+        let index = tantivy::Index::create_in_ram(builder.build());
+        let mut writer = index.writer_with_num_threads(1, 20_000_000).unwrap();
+        writer.add_document(tantivy::doc!(stored => 1i64)).unwrap();
+        writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        let segment = searcher.segment_reader(0);
+        let cache = Arc::new(FastFieldCache::new());
+        assert!(cache.get_i64(segment, "absent").unwrap().is_none());
+        assert_eq!(cache.len(), 1);
+
+        let col = LazyColumn::new(segment, "stored", Some(Arc::clone(&cache)));
+        assert!(col
+            .get(|reader, field, _| cache.get_i64(reader, field))
+            .is_none());
+        assert!(matches!(
+            col.finish(),
+            Err(tantivy::TantivyError::InvalidArgument(_))
+        ));
+        assert!(cache.get_i64(segment, "stored").is_err());
+        assert_eq!(cache.len(), 1);
+    }
 
     #[test]
     fn cache_cap_counts_columns_across_fields_and_kinds() {

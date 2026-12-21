@@ -2153,3 +2153,54 @@ async fn query_string_supports_wildcards_and_not_strict_errors_and_slop_highligh
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn bulk_responses_follow_input_order_across_indexes() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    for name in ["z", "a"] {
+        engine.create_index(name, Default::default()).await.unwrap();
+    }
+    let payload = r#"{"index":{"_index":"z","_id":"first"}}
+{}
+{"index":{"_index":"a","_id":"second"}}
+{}
+{"index":{"_index":"z","_id":"third"}}
+{}
+"#;
+    let (status, body) = send_raw(&app, Method::POST, "/_bulk", payload).await;
+    assert_eq!(status, StatusCode::OK);
+    let ids: Vec<_> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["index"]["_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["first", "second", "third"]);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn bulk_actions_through_an_alias_share_the_concrete_index_order() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    engine.create_index("z", Default::default()).await.unwrap();
+    let index = engine.get_index("z").await.unwrap();
+    let (status, _, _) = send_json(&app, Method::PUT, "/z/_alias/a", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = r#"{"create":{"_index":"z","_id":"same"}}
+{"a":1}
+{"update":{"_index":"a","_id":"same"}}
+{"doc":{"b":2}}
+{"create":{"_index":"z","_id":"same"}}
+{}
+"#;
+    let (status, body) = send_raw(&app, Method::POST, "/_bulk", payload).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["items"][0]["create"]["status"], 201);
+    assert_eq!(body["items"][1]["update"]["status"], 200);
+    assert_eq!(body["items"][2]["create"]["status"], 409);
+    let doc = index.get_document("same").await.unwrap();
+    assert_eq!(doc, Some(json!({"a":1, "b":2})));
+    engine.shutdown().await;
+}

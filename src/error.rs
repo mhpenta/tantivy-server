@@ -49,6 +49,18 @@ pub enum AppError {
     #[error("payload too large: {0}")]
     PayloadTooLarge(String),
 
+    #[error("corrupt stored document: {0}")]
+    StoredJson(#[source] serde_json::Error),
+
+    #[error("filesystem error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("index error: {0}")]
+    Tantivy(#[source] std::sync::Arc<tantivy::TantivyError>),
+
+    #[error("worker failed: {0}")]
+    Worker(#[from] tokio::task::JoinError),
+
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -57,14 +69,8 @@ impl From<tantivy::TantivyError> for AppError {
     fn from(err: tantivy::TantivyError) -> Self {
         match err {
             tantivy::TantivyError::InvalidArgument(msg) => AppError::Invalid(msg),
-            other => AppError::Internal(other.to_string()),
+            other => AppError::Tantivy(other.into()),
         }
-    }
-}
-
-impl From<std::io::Error> for AppError {
-    fn from(err: std::io::Error) -> Self {
-        AppError::Internal(err.to_string())
     }
 }
 
@@ -129,12 +135,7 @@ impl AppError {
                 None,
                 false,
             ),
-            AppError::Conflict(_) => (
-                StatusCode::CONFLICT,
-                "illegal_state_exception",
-                None,
-                false,
-            ),
+            AppError::Conflict(_) => (StatusCode::CONFLICT, "illegal_state_exception", None, false),
             AppError::ScrollNotFound => (
                 StatusCode::NOT_FOUND,
                 "search_context_missing_exception",
@@ -159,19 +160,18 @@ impl AppError {
                 None,
                 false,
             ),
-            AppError::Unauthorized => (
-                StatusCode::UNAUTHORIZED,
-                "security_exception",
-                None,
-                false,
-            ),
+            AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "security_exception", None, false),
             AppError::PayloadTooLarge(_) => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "content_too_long_exception",
                 None,
                 false,
             ),
-            AppError::Internal(_) => (
+            AppError::StoredJson(_)
+            | AppError::Io(_)
+            | AppError::Tantivy(_)
+            | AppError::Worker(_)
+            | AppError::Internal(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_server_error",
                 None,

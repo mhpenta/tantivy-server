@@ -11,7 +11,5 @@ pub mod metrics;
 pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> error::Result<T> + Send + 'static,
 ) -> error::Result<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|err| error::AppError::Internal(format!("blocking task failed: {err}")))?
+    tokio::task::spawn_blocking(work).await?
 }

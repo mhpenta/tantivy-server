@@ -1,4 +1,3 @@
-use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -12,7 +11,7 @@ use tantivy::schema::Field;
 use tantivy::{DateTime, DocId, Score, SegmentOrdinal, SegmentReader, Term};
 
 use super::{sub_aggs, AggContext};
-use crate::engine::fast_field_cache::FastFieldCache;
+use crate::engine::fast_field_cache::{FastFieldCache, LazyColumn};
 use crate::engine::schema::{datetime_from_millis_clamped, FieldKind};
 use crate::engine::tz::{format_es_date, TimeZone};
 use crate::error::{AppError, Result};
@@ -31,15 +30,15 @@ fn bucket_filter(field: Field, from: Option<i64>, to: Option<i64>) -> Box<dyn Qu
 fn date_field<'a>(
     definition: &'a Map<String, Value>,
     name: &str,
-    ctx: AggContext<'_>,
+    shards: &[AggContext<'_>],
 ) -> Result<&'a str> {
     let field = definition
         .get("field")
         .and_then(Value::as_str)
         .ok_or_else(|| AppError::Invalid(format!("{name} requires 'field'")))?;
-    if ctx
-        .schema
-        .field_spec(field)
+    if shards
+        .iter()
+        .find_map(|ctx| ctx.schema.field_spec(field))
         .is_some_and(|spec| spec.kind != FieldKind::Date)
     {
         return Err(AppError::Invalid(format!(
@@ -153,32 +152,14 @@ impl CalendarInterval {
     }
 }
 
-// Avoid opening a column for segments that have no matches.
-struct DateColumn {
-    reader: SegmentReader,
-    field: String,
-    cache: Option<Arc<FastFieldCache>>,
-    column: OnceCell<Option<Column<DateTime>>>,
-}
-
-impl DateColumn {
-    fn new(reader: &SegmentReader, field: &str, cache: Option<Arc<FastFieldCache>>) -> Self {
-        Self {
-            reader: reader.clone(),
-            field: field.to_owned(),
-            cache,
-            column: OnceCell::new(),
-        }
-    }
-
-    #[inline]
-    fn get(&self) -> Option<&Column<DateTime>> {
-        self.column
-            .get_or_init(|| match &self.cache {
-                Some(c) => c.get_date(&self.reader, &self.field),
-                None => self.reader.fast_fields().date(&self.field).ok(),
-            })
-            .as_ref()
+fn date_column(
+    reader: &SegmentReader,
+    field: &str,
+    cache: Option<&FastFieldCache>,
+) -> tantivy::Result<Option<Column<DateTime>>> {
+    match cache {
+        Some(c) => c.get_date(reader, field),
+        None => reader.fast_fields().column_opt(field),
     }
 }
 
@@ -191,7 +172,7 @@ struct CalendarDateHistogramCollector {
 }
 
 struct CalendarDateHistogramSegmentCollector {
-    column: DateColumn,
+    column: LazyColumn<Column<DateTime>>,
     interval: CalendarInterval,
     tz: Arc<TimeZone>,
     counts: BTreeMap<i64, u64>,
@@ -209,7 +190,7 @@ impl Collector for CalendarDateHistogramCollector {
         segment_reader: &SegmentReader,
     ) -> tantivy::Result<Self::Child> {
         Ok(CalendarDateHistogramSegmentCollector {
-            column: DateColumn::new(segment_reader, &self.field, self.fast_field_cache.clone()),
+            column: LazyColumn::new(segment_reader, &self.field, self.fast_field_cache.clone()),
             interval: self.interval,
             tz: Arc::clone(&self.tz),
             counts: BTreeMap::new(),
@@ -222,10 +203,14 @@ impl Collector for CalendarDateHistogramCollector {
         self.force_scoring
     }
 
-    fn merge_fruits(&self, segment_fruits: Vec<Self::Fruit>) -> tantivy::Result<Self::Fruit> {
+    fn merge_fruits(
+        &self,
+        segment_fruits: Vec<tantivy::Result<Self::Fruit>>,
+    ) -> tantivy::Result<Self::Fruit> {
         let mut merged = BTreeMap::new();
         let mut total = 0u64;
-        for (fruit, seg_total) in segment_fruits {
+        for partial in segment_fruits {
+            let (fruit, seg_total) = partial?;
             total += seg_total;
             for (k, v) in fruit {
                 *merged.entry(k).or_insert(0) += v;
@@ -236,11 +221,11 @@ impl Collector for CalendarDateHistogramCollector {
 }
 
 impl SegmentCollector for CalendarDateHistogramSegmentCollector {
-    type Fruit = (BTreeMap<i64, u64>, u64);
+    type Fruit = tantivy::Result<(BTreeMap<i64, u64>, u64)>;
 
     fn collect(&mut self, doc: DocId, _score: Score) {
         self.total_matches += 1;
-        let Some(col) = self.column.get() else {
+        let Some(col) = self.column.get(date_column) else {
             return;
         };
         self.doc_seen.clear();
@@ -258,24 +243,18 @@ impl SegmentCollector for CalendarDateHistogramSegmentCollector {
     }
 
     fn harvest(self) -> Self::Fruit {
-        (self.counts, self.total_matches)
+        self.column.finish()?;
+        Ok((self.counts, self.total_matches))
     }
 }
 
 pub(super) fn histogram(
     dh: &Map<String, Value>,
     outer: &Map<String, Value>,
-    base_query: &dyn Query,
-    ctx: AggContext<'_>,
+    shards: &[AggContext<'_>],
 ) -> Result<(Value, Option<u64>)> {
-    let AggContext {
-        searcher,
-        schema,
-        force_scoring,
-        fast_field_cache,
-        ..
-    } = ctx;
-    let field = date_field(dh, "date_histogram", ctx)?;
+    let ctx = shards[0];
+    let field = date_field(dh, "date_histogram", shards)?;
     let raw_interval = dh
         .get("calendar_interval")
         .and_then(|v| v.as_str())
@@ -317,14 +296,24 @@ pub(super) fn histogram(
         None
     };
 
-    let collector = CalendarDateHistogramCollector {
+    let mut partials = Vec::with_capacity(shards.len());
+    let mut collector = CalendarDateHistogramCollector {
         field: field.to_string(),
         interval,
         tz: Arc::clone(&tz),
-        force_scoring,
-        fast_field_cache: fast_field_cache.cloned(),
+        force_scoring: ctx.force_scoring,
+        fast_field_cache: ctx.fast_field_cache.cloned(),
     };
-    let (counts, total_matches) = searcher.search(base_query, &collector)?;
+    for ctx in shards {
+        collector.fast_field_cache = ctx.fast_field_cache.cloned();
+        collector.force_scoring = ctx.force_scoring;
+        partials.push(ctx.searcher.search(ctx.query, &collector)?);
+    }
+    let (counts, total_matches) = if partials.len() == 1 {
+        partials.pop().unwrap_or_default()
+    } else {
+        collector.merge_fruits(partials.into_iter().map(Ok).collect())?
+    };
 
     let mut bucket_entries: Vec<(i64, u64)> = Vec::new();
     if min_doc_count == 0 {
@@ -403,11 +392,13 @@ pub(super) fn histogram(
 
         if let Some(subs) = children.filter(|_| doc_count > 0) {
             if let Some(next_ms) = interval.next_bucket_ms(key_ms, &tz) {
-                let handle = schema
-                    .field_handle(field)
-                    .ok_or_else(|| AppError::Invalid(format!("unknown field '{field}'")))?;
-                let filter = bucket_filter(handle, Some(key_ms), Some(next_ms));
-                ctx.add_sub_aggs(&mut b, subs, base_query, filter)?;
+                b.extend(date_children(
+                    shards,
+                    subs,
+                    field,
+                    Some(key_ms),
+                    Some(next_ms),
+                )?);
             }
         }
         out_buckets.push(Value::Object(b));
@@ -433,7 +424,7 @@ struct DateRangeCollector {
 }
 
 struct DateRangeSegmentCollector {
-    column: DateColumn,
+    column: LazyColumn<Column<DateTime>>,
     ranges: Vec<DateRangeBound>,
     counts: Vec<u64>,
     total_matches: u64,
@@ -451,7 +442,7 @@ impl Collector for DateRangeCollector {
     ) -> tantivy::Result<Self::Child> {
         let n = self.ranges.len();
         Ok(DateRangeSegmentCollector {
-            column: DateColumn::new(segment_reader, &self.field, self.fast_field_cache.clone()),
+            column: LazyColumn::new(segment_reader, &self.field, self.fast_field_cache.clone()),
             ranges: self.ranges.clone(),
             counts: vec![0; n],
             total_matches: 0,
@@ -463,10 +454,14 @@ impl Collector for DateRangeCollector {
         self.force_scoring
     }
 
-    fn merge_fruits(&self, segment_fruits: Vec<Self::Fruit>) -> tantivy::Result<Self::Fruit> {
+    fn merge_fruits(
+        &self,
+        segment_fruits: Vec<tantivy::Result<Self::Fruit>>,
+    ) -> tantivy::Result<Self::Fruit> {
         let mut merged = vec![0u64; self.ranges.len()];
         let mut total = 0u64;
-        for (fruit, seg_total) in segment_fruits {
+        for partial in segment_fruits {
+            let (fruit, seg_total) = partial?;
             total += seg_total;
             for (i, c) in fruit.into_iter().enumerate() {
                 merged[i] += c;
@@ -477,11 +472,11 @@ impl Collector for DateRangeCollector {
 }
 
 impl SegmentCollector for DateRangeSegmentCollector {
-    type Fruit = (Vec<u64>, u64);
+    type Fruit = tantivy::Result<(Vec<u64>, u64)>;
 
     fn collect(&mut self, doc: DocId, _score: Score) {
         self.total_matches += 1;
-        let Some(col) = self.column.get() else {
+        let Some(col) = self.column.get(date_column) else {
             return;
         };
         // The match ordinal starts at one. Repeated dates in a document count once per range.
@@ -500,24 +495,18 @@ impl SegmentCollector for DateRangeSegmentCollector {
     }
 
     fn harvest(self) -> Self::Fruit {
-        (self.counts, self.total_matches)
+        self.column.finish()?;
+        Ok((self.counts, self.total_matches))
     }
 }
 
 pub(super) fn range(
     dr: &Map<String, Value>,
     outer: &Map<String, Value>,
-    base_query: &dyn Query,
-    ctx: AggContext<'_>,
+    shards: &[AggContext<'_>],
 ) -> Result<(Value, Option<u64>)> {
-    let AggContext {
-        searcher,
-        schema,
-        force_scoring,
-        fast_field_cache,
-        ..
-    } = ctx;
-    let field = date_field(dr, "date_range", ctx)?;
+    let ctx = shards[0];
+    let field = date_field(dr, "date_range", shards)?;
     let tz = TimeZone::parse(dr.get("time_zone").and_then(|v| v.as_str()))?;
     let format = dr.get("format").and_then(|v| v.as_str());
     let _ = format_es_date(0, &tz, format)?;
@@ -594,13 +583,23 @@ pub(super) fn range(
         })
     });
 
-    let collector = DateRangeCollector {
+    let mut partials = Vec::with_capacity(shards.len());
+    let mut collector = DateRangeCollector {
         field: field.to_string(),
         ranges: ranges.clone(),
-        force_scoring,
-        fast_field_cache: fast_field_cache.cloned(),
+        force_scoring: ctx.force_scoring,
+        fast_field_cache: ctx.fast_field_cache.cloned(),
     };
-    let (counts, total_matches) = searcher.search(base_query, &collector)?;
+    for ctx in shards {
+        collector.fast_field_cache = ctx.fast_field_cache.cloned();
+        collector.force_scoring = ctx.force_scoring;
+        partials.push(ctx.searcher.search(ctx.query, &collector)?);
+    }
+    let (counts, total_matches) = if partials.len() == 1 {
+        partials.pop().unwrap_or_default()
+    } else {
+        collector.merge_fruits(partials.into_iter().map(Ok).collect())?
+    };
 
     let children = sub_aggs(outer);
 
@@ -625,13 +624,25 @@ pub(super) fn range(
         b.insert("doc_count".into(), json!(doc_count));
 
         if let Some(subs) = children.filter(|_| doc_count > 0) {
-            if let Some(handle) = schema.field_handle(field) {
-                let filter = bucket_filter(handle, r.from_ms, r.to_ms);
-                ctx.add_sub_aggs(&mut b, subs, base_query, filter)?;
-            }
+            b.extend(date_children(shards, subs, field, r.from_ms, r.to_ms)?);
         }
         out_buckets.push(Value::Object(b));
     }
 
     Ok((super::bucket_response(out_buckets), Some(total_matches)))
+}
+
+fn date_children(
+    shards: &[AggContext<'_>],
+    subs: &Map<String, Value>,
+    field: &str,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> Result<Map<String, Value>> {
+    super::children(shards, subs, |ctx| {
+        Ok(match ctx.schema.field_handle(field) {
+            Some(handle) => bucket_filter(handle, from, to),
+            None => Box::new(tantivy::query::EmptyQuery),
+        })
+    })
 }

@@ -25,7 +25,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::config::{DataConfig, WriterConfig};
-use crate::engine::agg::merge_multi_index_aggs;
+use crate::engine::agg::execute_aggregations;
 use crate::engine::highlight::HighlightRequest;
 use crate::engine::index::{
     query_needs_scoring_for_filter, save_metadata, BulkAction, BulkItemResult, IndexInfo,
@@ -251,11 +251,7 @@ impl Engine {
         self.scrolls.active_count()
     }
 
-    pub async fn continue_scroll(
-        &self,
-        scroll_id: &str,
-        ttl: Option<Duration>,
-    ) -> Result<Value> {
+    pub async fn continue_scroll(&self, scroll_id: &str, ttl: Option<Duration>) -> Result<Value> {
         self.scrolls.continue_scroll(scroll_id, ttl).await
     }
 
@@ -414,6 +410,26 @@ impl Engine {
         target
             .cloned()
             .ok_or_else(|| AppError::IndexNotFound(name.to_owned()))
+    }
+
+    // Called on the blocking bulk parser, once per distinct request name.
+    // Match get_index's first-target semantics before batching by index.
+    pub(crate) fn bulk_write_target(&self, name: &str) -> String {
+        if matches!(name, "_all" | "*") {
+            return self
+                .indexes
+                .blocking_read()
+                .keys()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| name.to_owned());
+        }
+        self.aliases
+            .blocking_read()
+            .get(name)
+            .and_then(BTreeSet::first)
+            .cloned()
+            .unwrap_or_else(|| name.to_owned())
     }
 
     async fn lookup_index(&self, name: &str) -> Result<Arc<ManagedIndex>> {
@@ -649,7 +665,7 @@ impl Engine {
                 }
             }
 
-            let mut aliases_map = engine.aliases.blocking_write();
+            let mut aliases_map = engine.aliases.blocking_read().clone();
             for op in ops {
                 match op {
                     AliasOp::Add { index, alias } => {
@@ -666,14 +682,34 @@ impl Engine {
                 }
             }
 
-            for (idx, mut state) in locked {
-                let aliases = aliases_map
+            // No other publisher can change the registry while we prepare
+            // the files. All affected index states stay locked until publication.
+            let mut staged = Vec::with_capacity(locked.len());
+            for (idx, state) in &locked {
+                let mut meta = state.meta.clone();
+                meta.aliases = aliases_map
                     .iter()
-                    .filter(|(_, set)| set.contains(&idx.name))
-                    .map(|(a, _)| a.clone())
+                    .filter(|(_, targets)| targets.contains(&idx.name))
+                    .map(|(name, _)| name.clone())
                     .collect();
-                state.set_aliases(&idx.dir, aliases)?;
+                let file = index::stage_metadata(&idx.dir, &meta)?;
+                staged.push((meta, file));
             }
+            for (i, (_, file)) in staged.iter().enumerate() {
+                if let Err(error) = fs::rename(file, locked[i].0.dir.join(META_FILE_NAME)) {
+                    for (idx, state) in &locked[..i] {
+                        if let Err(rollback) = save_metadata(&idx.dir, &state.meta) {
+                            tracing::error!(index = %idx.name, %rollback, "failed to roll back aliases");
+                        }
+                    }
+                    return Err(error.into());
+                }
+            }
+            let mut registry = engine.aliases.blocking_write();
+            for ((_, state), (meta, _)) in locked.iter_mut().zip(staged) {
+                state.meta = meta;
+            }
+            *registry = aliases_map;
             Ok(())
         })
         .await
@@ -790,7 +826,9 @@ impl Engine {
         let from = options.from.unwrap_or(0);
         let size = options.size.unwrap_or(10);
         if from.saturating_add(size) > 10_000 {
-            return Err(AppError::Invalid("from + size must not exceed 10000".into()));
+            return Err(AppError::Invalid(
+                "from + size must not exceed 10000".into(),
+            ));
         }
         let track_total_hits = options.track_total_hits;
         let track_scores = options.track_scores.unwrap_or_default();
@@ -863,8 +901,7 @@ impl Engine {
             }
 
             let has_explicit_sort = sort_raw.is_some();
-            let force_scoring =
-                min_score.is_some() || query_needs_scoring_for_filter(query_val);
+            let force_scoring = min_score.is_some() || query_needs_scoring_for_filter(query_val);
             let mut pinned_shards = Vec::with_capacity(handles.len());
             for h in &handles {
                 let (searcher, index, fast_field_cache, lifetime) = h.pin_for_scroll().await?;
@@ -929,61 +966,68 @@ impl Engine {
         }
 
         let request = RawSearch {
-            query_val,
+            query_val: query_val.cloned(),
             from,
             size,
             track_total_hits: track_total_hits.enabled(),
             track_scores,
             min_score,
-            sort_raw,
-            search_after_raw,
-            source_filter: &source_filter,
-            hl_req: hl_req.as_ref(),
-            collapse_raw,
-            aggs_raw,
+            sort_raw: sort_raw.cloned(),
+            search_after_raw: search_after_raw.map(<[Value]>::to_vec),
+            source_filter,
+            hl_req,
+            collapse_raw: collapse_raw.cloned(),
+            aggs_raw: aggs_raw.cloned(),
         };
-        if handles.len() == 1 {
-            let result = handles[0].search_raw(request).await?;
-            return Ok(format_search_response(
-                started.elapsed().as_millis() as u64,
-                result,
-                track_total_hits,
-                1,
-            ));
+        let mut shards = Vec::with_capacity(handles.len());
+        for handle in handles {
+            shards.push(handle.pin_search().await?);
         }
+        let count = shards.len();
+        let result = crate::blocking(move || Self::search_pinned(&shards, &request)).await?;
+        Ok(format_search_response(
+            started.elapsed().as_millis() as u64,
+            result,
+            track_total_hits,
+            count,
+        ))
+    }
 
+    fn search_pinned(shards: &[index::SearchShard], request: &RawSearch) -> Result<SearchResult> {
+        let scoring = request.min_score.is_some()
+            || query_needs_scoring_for_filter(request.query_val.as_ref());
+        if let [shard] = shards {
+            return shard
+                .search_raw(request, scoring, false)
+                .map(|(result, _)| result);
+        }
+        let from = request.from;
+        let size = request.size;
+        let collapse_raw = request.collapse_raw.as_ref();
+        let mut queries = Vec::with_capacity(shards.len());
         // Multi-index fan-out and merge.
         let mut all_hits: Vec<SearchHit> = Vec::new();
         let mut total_all = 0u64;
         let mut max_score_all: Option<f64> = None;
         let mut last_sort_specs: Vec<SortSpec> = vec![SortSpec::Score { desc: true }];
-        let mut per_index_aggs: Vec<Map<String, Value>> = Vec::new();
 
-        for h in &handles {
+        for shard in shards {
+            let (result, query) = shard.search_raw(request, scoring, true)?;
             let SearchResult {
                 hits,
                 total,
                 max_score,
-                aggs,
                 sort_specs: specs,
-            } = h
-                .search_raw(RawSearch {
-                    from: 0,
-                    size: from + size,
-                    ..request
-                })
-                .await?;
+                ..
+            } = result;
             total_all += total;
             if let Some(ms) = max_score {
                 max_score_all = Some(max_score_all.map_or(ms, |cur| cur.max(ms)));
             }
             all_hits.extend(hits);
             last_sort_specs = specs;
-            if let Some(a) = aggs {
-                per_index_aggs.push(a);
-            }
+            queries.push(query);
         }
-
         all_hits.sort_by(|a, b| match (&a.sort, &b.sort) {
             (Some(sa), Some(sb)) => cmp_sort_keys(sa, sb, &last_sort_specs),
             _ => {
@@ -1006,25 +1050,28 @@ impl Engine {
         }
 
         let page: Vec<SearchHit> = all_hits.into_iter().skip(from).take(size).collect();
-        let merged_aggs = match aggs_raw {
-            Some(raw) if !per_index_aggs.is_empty() => {
-                Some(merge_multi_index_aggs(per_index_aggs, raw))
-            }
-            _ => None,
-        };
-
-        Ok(format_search_response(
-            started.elapsed().as_millis() as u64,
-            SearchResult {
-                hits: page,
-                total: total_all,
-                max_score: max_score_all,
-                aggs: merged_aggs,
-                ..Default::default()
-            },
-            track_total_hits,
-            handles.len(),
-        ))
+        let merged_aggs = CompiledQuery::execute_all(&queries, || {
+            request
+                .aggs_raw
+                .as_ref()
+                .filter(|a| !a.is_empty())
+                .map(|raw| {
+                    let contexts = shards
+                        .iter()
+                        .zip(&queries)
+                        .map(|(shard, query)| shard.agg_context(query, scoring))
+                        .collect::<Vec<_>>();
+                    execute_aggregations(raw, &contexts)
+                })
+                .transpose()
+        })?;
+        Ok(SearchResult {
+            hits: page,
+            total: total_all,
+            max_score: max_score_all,
+            aggs: merged_aggs,
+            ..Default::default()
+        })
     }
 
     pub async fn health(&self) -> (bool, Value) {

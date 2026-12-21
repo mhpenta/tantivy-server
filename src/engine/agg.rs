@@ -1,7 +1,6 @@
 //! Route each aggregation to its collector and scope nested queries to their parent buckets.
 
 mod dates;
-mod merge;
 mod native;
 mod stored;
 mod terms;
@@ -16,17 +15,16 @@ use tantivy::{Index, Searcher};
 
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::highlight::HighlightRequest;
-use crate::engine::query::{compile_es_query_with_cache, HighlightSpec};
+use crate::engine::query::{compile_es_query_with_cache, CompiledQuery, HighlightSpec};
 use crate::engine::schema::CompiledSchema;
 use crate::engine::search::{
     execute_single_index_hits, HitContext, ScoringCollector, SearchContext, SortSpec, SourceFilter,
 };
 use crate::error::{AppError, Result};
 
-pub use merge::merge_multi_index_aggs;
-
 #[derive(Clone, Copy)]
 pub(super) struct AggContext<'a> {
+    pub(super) query: &'a dyn Query,
     pub(super) searcher: &'a Searcher,
     pub(super) schema: &'a CompiledSchema,
     pub(super) index: &'a Index,
@@ -36,13 +34,12 @@ pub(super) struct AggContext<'a> {
     pub(super) fast_field_cache: Option<&'a Arc<FastFieldCache>>,
 }
 
-/// Execute ES-style `aggs` / `aggregations` on a single index and return ES-formatted JSON map.
+/// Reduce all matching shards before formatting the response.
 pub(super) fn execute_aggregations(
     aggs_raw: &Map<String, Value>,
-    base_query: &dyn Query,
-    ctx: AggContext<'_>,
+    shards: &[AggContext<'_>],
 ) -> Result<Map<String, Value>> {
-    let (out, _) = execute_aggregations_inner(aggs_raw, base_query, ctx, false)?;
+    let (out, _) = execute_aggregations_inner(aggs_raw, shards, false)?;
     Ok(out)
 }
 
@@ -50,26 +47,27 @@ pub(super) fn execute_aggregations(
 /// search pass whenever possible (used when `size == 0` and `track_total_hits == true`).
 pub(super) fn execute_aggregations_with_count(
     aggs_raw: &Map<String, Value>,
-    base_query: &dyn Query,
-    ctx: AggContext<'_>,
+    shards: &[AggContext<'_>],
     track_total_hits: bool,
 ) -> Result<(Map<String, Value>, u64)> {
-    let (out, counted) = execute_aggregations_inner(aggs_raw, base_query, ctx, track_total_hits)?;
+    let (out, counted) = execute_aggregations_inner(aggs_raw, shards, track_total_hits)?;
     let total = match (track_total_hits, counted) {
         (false, _) => 0,
         (true, Some(count)) => count,
-        (true, None) => ctx.count(base_query)?,
+        (true, None) => count_shards(shards)?,
     };
     Ok((out, total))
 }
 
 fn execute_aggregations_inner(
     aggs_raw: &Map<String, Value>,
-    base_query: &dyn Query,
-    ctx: AggContext<'_>,
+    shards: &[AggContext<'_>],
     need_count: bool,
 ) -> Result<(Map<String, Value>, Option<u64>)> {
-    let schema = ctx.schema;
+    let first_schema = shards
+        .first()
+        .ok_or_else(|| AppError::Invalid("no aggregation targets".into()))?
+        .schema;
     let mut fast_terms_aggs = Vec::new();
     let mut stored_fallback_aggs = Vec::new();
     let mut native_aggs_json = Map::new();
@@ -79,9 +77,14 @@ fn execute_aggregations_inner(
         let obj = def
             .as_object()
             .ok_or_else(|| AppError::Invalid(format!("aggregation '{name}' must be an object")))?;
+        let schema = if shards.len() > 1 {
+            aggregation_schema(obj, shards)?.unwrap_or(first_schema)
+        } else {
+            first_schema
+        };
         if is_custom(obj) {
             custom_aggs.push((name, obj));
-        } else if let Some(terms) = terms::fast_terms(obj, schema) {
+        } else if let Some(terms) = terms::fast_terms(obj, schema, shards.len() > 1) {
             fast_terms_aggs.push((name, terms));
         } else if let Some(target) = stored::target(obj, schema) {
             stored_fallback_aggs.push((name.as_str(), target));
@@ -100,7 +103,7 @@ fn execute_aggregations_inner(
     // 1. Run cached fast-field `terms` aggregations (avoids Tantivy's uncached column opens
     //    and counts `total_matches` in the same pass).
     for (name, terms) in fast_terms_aggs {
-        let (val, total) = terms.execute(base_query, ctx)?;
+        let (val, total) = terms.execute(shards)?;
         counted_total.get_or_insert(total);
         out.insert(name.clone(), val);
     }
@@ -109,8 +112,7 @@ fn execute_aggregations_inner(
     if !native_aggs_json.is_empty() {
         let count = native::execute(
             native_aggs_json,
-            base_query,
-            ctx,
+            shards,
             need_count && counted_total.is_none(),
             &mut out,
         )?;
@@ -120,14 +122,14 @@ fn execute_aggregations_inner(
     // 3. Run stored-`_source` fallback aggregations for fields without fast fields (e.g. `fid`
     //    with `doc_values: false`) in a single stored-doc pass.
     if !stored_fallback_aggs.is_empty() {
-        let (fallback_out, total) = stored::execute(&stored_fallback_aggs, base_query, ctx)?;
+        let (fallback_out, total) = stored::execute(&stored_fallback_aggs, shards)?;
         counted_total.get_or_insert(total);
         out.extend(fallback_out);
     }
 
     // 4. Run custom aggregations (`filter`, `top_hits`, calendar `date_histogram`, `date_range`).
     for (name, def) in custom_aggs {
-        let (val, maybe_total) = execute_custom_agg(def, base_query, ctx)?;
+        let (val, maybe_total) = execute_custom_agg(def, shards)?;
         if let Some(t) = maybe_total {
             counted_total.get_or_insert(t);
         }
@@ -135,6 +137,35 @@ fn execute_aggregations_inner(
     }
 
     Ok((out, counted_total))
+}
+
+// A field may be unmapped on the first shard. Pick its mapped schema
+// independently of index order. A stored-only mapping needs the source
+// fallback across the whole request, even if another shard has doc values.
+fn aggregation_schema<'a>(
+    obj: &Map<String, Value>,
+    shards: &[AggContext<'a>],
+) -> Result<Option<&'a CompiledSchema>> {
+    let Some(field) = obj.values().find_map(|opts| opts.get("field")?.as_str()) else {
+        return Ok(None);
+    };
+    let mut mapped = shards
+        .iter()
+        .filter_map(|ctx| ctx.schema.field_spec(field).map(|spec| (ctx.schema, spec)));
+    let Some((mut schema, first)) = mapped.next() else {
+        return Ok(None);
+    };
+    for (other, spec) in mapped {
+        if spec.kind != first.kind || spec.source_path != first.source_path {
+            return Err(AppError::Invalid(format!(
+                "incompatible mappings for aggregation field '{field}'"
+            )));
+        }
+        if !spec.fast {
+            schema = other;
+        }
+    }
+    Ok(Some(schema))
 }
 
 fn fast_field(schema: &CompiledSchema, name: &str) -> Option<Field> {
@@ -182,59 +213,99 @@ fn bucket_query(parent: &dyn Query, filter: Box<dyn Query>) -> BooleanQuery {
     ])
 }
 
-impl AggContext<'_> {
-    fn count(self, query: &dyn Query) -> Result<u64> {
-        let count = if self.force_scoring {
-            self.searcher.search(query, &ScoringCollector(Count))?
+fn count_shards(shards: &[AggContext<'_>]) -> Result<u64> {
+    shards.iter().try_fold(0, |total, ctx| {
+        let count = if ctx.force_scoring {
+            ctx.searcher.search(ctx.query, &ScoringCollector(Count))?
         } else {
-            self.searcher.search(query, &Count)?
+            ctx.searcher.search(ctx.query, &Count)?
         };
-        Ok(count as u64)
-    }
+        Ok(total + count as u64)
+    })
+}
 
-    fn add_sub_aggs(
-        self,
-        bucket: &mut Map<String, Value>,
-        subs: &Map<String, Value>,
-        parent: &dyn Query,
-        filter: Box<dyn Query>,
-    ) -> Result<()> {
-        let query = bucket_query(parent, filter);
-        bucket.extend(execute_aggregations(subs, &query, self)?);
-        Ok(())
+// A bucket must use the field handles and parent query of each shard. Only
+// the reduced bucket set is paged, so no shard can drop a global winner.
+fn children(
+    shards: &[AggContext<'_>],
+    subs: &Map<String, Value>,
+    filter: impl Fn(AggContext<'_>) -> Result<Box<dyn Query>>,
+) -> Result<Map<String, Value>> {
+    if let [ctx] = shards {
+        let query = bucket_query(ctx.query, filter(*ctx)?);
+        return execute_aggregations(
+            subs,
+            &[AggContext {
+                query: &query,
+                ..*ctx
+            }],
+        );
     }
+    let queries = shards
+        .iter()
+        .map(|ctx| Ok(bucket_query(ctx.query, filter(*ctx)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let scoped = shards
+        .iter()
+        .zip(&queries)
+        .map(|(ctx, query)| AggContext { query, ..*ctx })
+        .collect::<Vec<_>>();
+    execute_aggregations(subs, &scoped)
 }
 
 fn execute_custom_agg(
     obj: &Map<String, Value>,
-    base_query: &dyn Query,
-    ctx: AggContext<'_>,
+    shards: &[AggContext<'_>],
 ) -> Result<(Value, Option<u64>)> {
-    let AggContext {
-        searcher,
-        schema,
-        index,
-        index_name,
-        hl_spec,
-        force_scoring,
-        fast_field_cache,
-    } = ctx;
     if let Some(dh_obj) = obj.get("date_histogram").and_then(|v| v.as_object()) {
-        return dates::histogram(dh_obj, obj, base_query, ctx);
+        return dates::histogram(dh_obj, obj, shards);
     }
 
     if let Some(dr_obj) = obj.get("date_range").and_then(|v| v.as_object()) {
-        return dates::range(dr_obj, obj, base_query, ctx);
+        return dates::range(dr_obj, obj, shards);
     }
 
     if let Some(filter_q_raw) = obj.get("filter") {
-        let compiled_filter =
-            compile_es_query_with_cache(filter_q_raw, schema, index, fast_field_cache.cloned())?;
-        let query = bucket_query(base_query, compiled_filter.query);
-        // Reuse a child collector's count for this filter when available.
-        let (children, doc_count) = match sub_aggs(obj) {
-            Some(subs) => execute_aggregations_with_count(subs, &query, ctx, true)?,
-            None => (Map::new(), ctx.count(&query)?),
+        let scoring = super::index::query_needs_scoring_for_filter(Some(filter_q_raw));
+        let compile = |ctx: &AggContext<'_>| {
+            compile_es_query_with_cache(
+                filter_q_raw,
+                ctx.schema,
+                ctx.index,
+                ctx.fast_field_cache.cloned(),
+            )
+        };
+        let collect = |scoped: &[AggContext<'_>]| match sub_aggs(obj) {
+            Some(subs) => execute_aggregations_with_count(subs, scoped, true),
+            None => Ok((Map::new(), count_shards(scoped)?)),
+        };
+        let (children, doc_count) = if let [ctx] = shards {
+            let filter = compile(ctx)?;
+            filter.execute(|query| {
+                let query = bucket_query(ctx.query, query.box_clone());
+                collect(&[AggContext {
+                    query: &query,
+                    force_scoring: ctx.force_scoring || scoring,
+                    ..*ctx
+                }])
+            })?
+        } else {
+            let filters = shards.iter().map(compile).collect::<Result<Vec<_>>>()?;
+            let queries = shards
+                .iter()
+                .zip(&filters)
+                .map(|(ctx, filter)| bucket_query(ctx.query, filter.query.box_clone()))
+                .collect::<Vec<_>>();
+            let scoped = shards
+                .iter()
+                .zip(&queries)
+                .map(|(ctx, query)| AggContext {
+                    query,
+                    force_scoring: ctx.force_scoring || scoring,
+                    ..*ctx
+                })
+                .collect::<Vec<_>>();
+            CompiledQuery::execute_all(&filters, || collect(&scoped))?
         };
         let mut bucket = Map::new();
         bucket.insert("doc_count".into(), json!(doc_count));
@@ -249,8 +320,9 @@ fn execute_custom_agg(
             .unwrap_or(3)
             .min(100) as usize;
         let from = th.get("from").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let window = from.saturating_add(size);
         let (sort_specs, has_explicit_sort) = match th.get("sort") {
-            Some(s) => (SortSpec::parse_es_sort(s, schema)?, true),
+            Some(s) => (SortSpec::parse_es_sort(s, shards[0].schema)?, true),
             None => (vec![SortSpec::Score { desc: true }], false),
         };
         let source_filter = SourceFilter::from_es(th.get("_source"))?;
@@ -259,29 +331,64 @@ fn execute_custom_agg(
             _ => None,
         };
 
-        let (hits, total, max_score) = execute_single_index_hits(SearchContext {
-            hit: HitContext {
-                searcher,
-                schema,
-                index_name,
-                source_filter: &source_filter,
-                hl_req: th_hl_req.as_ref(),
-                hl_spec,
-            },
-            query: base_query,
-            from,
-            size,
-            track_total_hits: true,
-            track_scores: false,
-            force_scoring_for_filter: force_scoring,
-            sort_specs: &sort_specs,
-            has_explicit_sort,
-            search_after: None,
-            collapse: None,
+        let mut hits = Vec::new();
+        let mut total = 0;
+        let mut max_score: Option<f64> = None;
+        for &AggContext {
+            searcher,
+            schema,
+            index_name,
+            hl_spec,
+            query,
+            force_scoring,
             fast_field_cache,
-        })?;
+            ..
+        } in shards
+        {
+            let (part, n, score) = execute_single_index_hits(SearchContext {
+                hit: HitContext {
+                    searcher,
+                    schema,
+                    index_name,
+                    source_filter: &source_filter,
+                    hl_req: th_hl_req.as_ref(),
+                    hl_spec,
+                },
+                query,
+                from: 0,
+                size: window.min(searcher.num_docs() as usize),
+                track_total_hits: true,
+                track_scores: false,
+                force_scoring_for_filter: force_scoring,
+                sort_specs: &sort_specs,
+                has_explicit_sort,
+                search_after: None,
+                collapse: None,
+                fast_field_cache,
+            })?;
 
-        let hits_json: Vec<Value> = hits.into_iter().map(|h| h.to_es_json()).collect();
+            total += n;
+            if let Some(s) = score {
+                max_score = Some(max_score.map_or(s, |m| m.max(s)));
+            }
+            hits.extend(part);
+        }
+        if shards.len() > 1 {
+            hits.sort_by(|a, b| match (&a.sort, &b.sort) {
+                (Some(a), Some(b)) => super::search::cmp_sort_keys(a, b, &sort_specs),
+                _ => b
+                    .score
+                    .unwrap_or_default()
+                    .total_cmp(&a.score.unwrap_or_default())
+                    .then_with(|| a.id.cmp(&b.id)),
+            });
+        }
+        let hits_json: Vec<Value> = hits
+            .into_iter()
+            .skip(from)
+            .take(size)
+            .map(|h| h.to_es_json())
+            .collect();
         return Ok((
             json!({
                 "hits": {

@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::Value;
-use tantivy::columnar::Column;
+use tantivy::columnar::{Cardinality, Column};
 use tantivy::query::{AllQuery, EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::{DateTime, DocId, DocSet, Score, SegmentReader, TERMINATED};
 
@@ -373,27 +373,27 @@ impl Weight for FunctionScoreWeight {
                 ScoreFuncSpec::WeightOnly => FastCol::None,
                 ScoreFuncSpec::FieldValueFactor { field, kind, .. } => match kind {
                     FieldKind::I64 => FastCol::I64(match cache {
-                        Some(c) => c.get_i64(reader, field),
-                        None => ff.i64(field).ok(),
+                        Some(c) => c.get_i64(reader, field)?,
+                        None => ff.column_opt(field)?,
                     }),
                     FieldKind::F64 => FastCol::F64(match cache {
-                        Some(c) => c.get_f64(reader, field),
-                        None => ff.f64(field).ok(),
+                        Some(c) => c.get_f64(reader, field)?,
+                        None => ff.column_opt(field)?,
                     }),
                     _ => FastCol::None,
                 },
                 ScoreFuncSpec::Decay { field, origin, .. } => match origin {
                     DecayOrigin::I64(_) => FastCol::I64(match cache {
-                        Some(c) => c.get_i64(reader, field),
-                        None => ff.i64(field).ok(),
+                        Some(c) => c.get_i64(reader, field)?,
+                        None => ff.column_opt(field)?,
                     }),
                     DecayOrigin::F64(_) => FastCol::F64(match cache {
-                        Some(c) => c.get_f64(reader, field),
-                        None => ff.f64(field).ok(),
+                        Some(c) => c.get_f64(reader, field)?,
+                        None => ff.column_opt(field)?,
                     }),
                     DecayOrigin::DateNanos(_) => FastCol::Date(match cache {
-                        Some(c) => c.get_date(reader, field),
-                        None => ff.date(field).ok(),
+                        Some(c) => c.get_date(reader, field)?,
+                        None => ff.column_opt(field)?,
                     }),
                 },
             };
@@ -625,19 +625,17 @@ fn eval_raw(func: &CompiledSegmentFunc, doc: DocId) -> ScoreResult<f64> {
             ..
         } => {
             let distance = match (&func.col, origin) {
-                (FastCol::Date(Some(c)), DecayOrigin::DateNanos(origin_ns)) => aggregate_distances(
-                    c.values_for_doc(doc)
-                        .map(|v| abs_i64_diff(v.into_timestamp_nanos(), *origin_ns)),
-                    *mv_mode,
-                ),
-                (FastCol::I64(Some(c)), DecayOrigin::I64(origin_num)) => aggregate_distances(
-                    c.values_for_doc(doc).map(|v| (v as f64 - origin_num).abs()),
-                    *mv_mode,
-                ),
-                (FastCol::F64(Some(c)), DecayOrigin::F64(origin_num)) => aggregate_distances(
-                    c.values_for_doc(doc).map(|v| (v - origin_num).abs()),
-                    *mv_mode,
-                ),
+                (FastCol::Date(Some(c)), DecayOrigin::DateNanos(origin_ns)) => {
+                    column_distance(c, doc, *mv_mode, |v| {
+                        abs_i64_diff(v.into_timestamp_nanos(), *origin_ns)
+                    })
+                }
+                (FastCol::I64(Some(c)), DecayOrigin::I64(origin_num)) => {
+                    column_distance(c, doc, *mv_mode, |v| (v as f64 - origin_num).abs())
+                }
+                (FastCol::F64(Some(c)), DecayOrigin::F64(origin_num)) => {
+                    column_distance(c, doc, *mv_mode, |v| (v - origin_num).abs())
+                }
                 _ => None,
             };
             let Some(dist) = distance else { return Ok(1.0) };
@@ -718,6 +716,23 @@ fn apply_fvf_modifier(field: &str, modifier: FvfModifier, v: f64) -> ScoreResult
             Ok(1.0 / v)
         }
     }
+}
+
+#[inline]
+fn column_distance<T>(
+    column: &Column<T>,
+    doc: DocId,
+    mode: MultiValueMode,
+    distance: impl Fn(T) -> f64,
+) -> Option<f64>
+where
+    T: Copy + PartialOrd + fmt::Debug + Send + Sync + 'static,
+{
+    // All four modes give the same result for a single value.
+    if column.get_cardinality() == Cardinality::Full {
+        return Some(distance(column.values.get_val(doc)));
+    }
+    aggregate_distances(column.values_for_doc(doc).map(distance), mode)
 }
 
 fn aggregate_distances(

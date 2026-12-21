@@ -113,6 +113,21 @@ pub struct CompiledQuery {
 }
 
 impl CompiledQuery {
+    /// Some scorers can only report errors while visiting documents.
+    pub(crate) fn execute<T>(&self, run: impl FnOnce(&dyn Query) -> Result<T>) -> Result<T> {
+        let value = run(&*self.query)?;
+        self.check_runtime_error()?;
+        Ok(value)
+    }
+
+    pub(crate) fn execute_all<T>(queries: &[Self], run: impl FnOnce() -> Result<T>) -> Result<T> {
+        let value = run()?;
+        for query in queries {
+            query.check_runtime_error()?;
+        }
+        Ok(value)
+    }
+
     pub fn check_runtime_error(&self) -> Result<()> {
         if let Some(msg) = self.runtime_error.get() {
             return Err(AppError::Invalid(msg.clone()));
