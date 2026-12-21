@@ -8,9 +8,9 @@ use tantivy::query::{
 use tantivy::schema::IndexRecordOption;
 use tantivy::{Index, Score, Term};
 
+use crate::engine::query::range::build_range_bound_term;
 use crate::engine::query::{
-    apply_boost, build_exact_term, build_range_bound_term, escape_regex, wildcard_to_regex,
-    HighlightSpec,
+    apply_boost, build_exact_term, escape_regex, wildcard_to_regex, HighlightSpec,
 };
 use crate::engine::schema::{analyze_terms, CompiledSchema, FieldKind};
 use crate::error::{AppError, Result};

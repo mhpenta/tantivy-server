@@ -3,24 +3,22 @@ pub mod function_score;
 pub mod intervals;
 pub mod phrase_prefix;
 pub mod query_string;
+mod range;
 pub mod seek_union;
 
 use std::collections::{BTreeMap, HashSet};
-use std::ops::Bound;
 use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
 use serde_json::Value;
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery,
-    FuzzyTermQuery, Occur, PhraseQuery, Query, RangeQuery,
-    RegexQuery, TermQuery, TermSetQuery,
+    FuzzyTermQuery, Occur, PhraseQuery, Query, RegexQuery, TermQuery, TermSetQuery,
 };
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DateTime, Index, Score, Term};
 
 use crate::engine::fast_field_cache::FastFieldCache;
-use crate::engine::query::fast_range::{CachedFastFieldRangeQuery, CachedRangeBounds};
 use crate::engine::query::function_score::compile_function_score;
 use crate::engine::query::intervals::{IntervalLeafTerm, IntervalsQuery};
 use crate::engine::query::phrase_prefix::ScoredPhrasePrefixQuery;
@@ -173,12 +171,7 @@ fn compile_clause_inner(
     hl: &mut HighlightSpec,
     ctx: CompileContext<'_>,
 ) -> Result<Box<dyn Query>> {
-    let CompileContext {
-        schema,
-        index,
-        fast_field_cache,
-        ..
-    } = ctx;
+    let CompileContext { schema, index, .. } = ctx;
     let obj = raw
         .as_object()
         .ok_or_else(|| AppError::Invalid("query clause must be a JSON object".into()))?;
@@ -199,7 +192,7 @@ fn compile_clause_inner(
         "term" => compile_term(val, schema, filter_context, hl)?,
         "terms" => compile_terms(val, schema, filter_context)?,
         "ids" => compile_ids(val, schema)?,
-        "range" => compile_range(val, schema, fast_field_cache)?,
+        "range" => range::compile(val, ctx)?,
         "exists" => compile_exists(val, schema)?,
         "prefix" => compile_prefix(val, schema, filter_context, hl)?,
         "wildcard" => compile_wildcard(val, schema, filter_context)?,
@@ -489,208 +482,6 @@ fn compile_ids(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
         return Ok(Box::new(EmptyQuery));
     }
     Ok(Box::new(TermSetQuery::new(terms)))
-}
-
-fn compile_range(
-    val: &Value,
-    schema: &CompiledSchema,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
-) -> Result<Box<dyn Query>> {
-    let (field_name, raw_v) = single_entry(val, "range")?;
-    let obj = raw_v
-        .as_object()
-        .ok_or_else(|| AppError::Invalid("range clause must be an object".into()))?;
-    let boost = obj
-        .get("boost")
-        .and_then(|v| v.as_f64())
-        .map(|b| b as Score);
-
-    let Some(spec) = schema.field_spec(field_name) else {
-        return Ok(Box::new(EmptyQuery));
-    };
-    let Some(handle) = schema.field_handle(field_name) else {
-        return Ok(Box::new(EmptyQuery));
-    };
-
-    // Fast path: for fast-field Date / I64 / F64 fields, use CachedFastFieldRangeQuery with
-    // O(1) segment min/max pruning, cached columnar handles, and lazy `scorer_danger` point
-    // lookups (avoiding both eager doc_id=0 scans and full-segment bitset materialization).
-    if spec.fast {
-        if let Some(cache) = fast_field_cache {
-            match spec.kind {
-                FieldKind::Date => {
-                    let lower = if let Some(v) = obj.get("gte") {
-                        Bound::Included(
-                            parse_date_value(v, false).ok_or_else(|| {
-                                AppError::Invalid(format!("invalid date range bound: {v}"))
-                            })?,
-                        )
-                    } else if let Some(v) = obj.get("gt") {
-                        Bound::Excluded(
-                            parse_date_value(v, true).ok_or_else(|| {
-                                AppError::Invalid(format!("invalid date range bound: {v}"))
-                            })?,
-                        )
-                    } else {
-                        Bound::Unbounded
-                    };
-                    let upper = if let Some(v) = obj.get("lte") {
-                        Bound::Included(
-                            parse_date_value(v, true).ok_or_else(|| {
-                                AppError::Invalid(format!("invalid date range bound: {v}"))
-                            })?,
-                        )
-                    } else if let Some(v) = obj.get("lt") {
-                        Bound::Excluded(
-                            parse_date_value(v, false).ok_or_else(|| {
-                                AppError::Invalid(format!("invalid date range bound: {v}"))
-                            })?,
-                        )
-                    } else {
-                        Bound::Unbounded
-                    };
-                    let q: Box<dyn Query> = Box::new(CachedFastFieldRangeQuery::new(
-                        field_name,
-                        CachedRangeBounds::Date { lower, upper },
-                        Arc::clone(cache),
-                    ));
-                    return Ok(apply_boost(q, boost));
-                }
-                FieldKind::I64 => {
-                    let lower = if let Some(v) = obj.get("gte") {
-                        Bound::Included(
-                            value_as_i64(v).ok_or_else(|| {
-                                AppError::Invalid(format!("invalid i64 range bound: {v}"))
-                            })?,
-                        )
-                    } else if let Some(v) = obj.get("gt") {
-                        Bound::Excluded(
-                            value_as_i64(v).ok_or_else(|| {
-                                AppError::Invalid(format!("invalid i64 range bound: {v}"))
-                            })?,
-                        )
-                    } else {
-                        Bound::Unbounded
-                    };
-                    let upper = if let Some(v) = obj.get("lte") {
-                        Bound::Included(
-                            value_as_i64(v).ok_or_else(|| {
-                                AppError::Invalid(format!("invalid i64 range bound: {v}"))
-                            })?,
-                        )
-                    } else if let Some(v) = obj.get("lt") {
-                        Bound::Excluded(
-                            value_as_i64(v).ok_or_else(|| {
-                                AppError::Invalid(format!("invalid i64 range bound: {v}"))
-                            })?,
-                        )
-                    } else {
-                        Bound::Unbounded
-                    };
-                    let q: Box<dyn Query> = Box::new(CachedFastFieldRangeQuery::new(
-                        field_name,
-                        CachedRangeBounds::I64 { lower, upper },
-                        Arc::clone(cache),
-                    ));
-                    return Ok(apply_boost(q, boost));
-                }
-                FieldKind::F64 => {
-                    let lower = if let Some(v) = obj.get("gte") {
-                        Bound::Included(
-                            value_as_f64(v).ok_or_else(|| {
-                                AppError::Invalid(format!("invalid f64 range bound: {v}"))
-                            })?,
-                        )
-                    } else if let Some(v) = obj.get("gt") {
-                        Bound::Excluded(
-                            value_as_f64(v).ok_or_else(|| {
-                                AppError::Invalid(format!("invalid f64 range bound: {v}"))
-                            })?,
-                        )
-                    } else {
-                        Bound::Unbounded
-                    };
-                    let upper = if let Some(v) = obj.get("lte") {
-                        Bound::Included(
-                            value_as_f64(v).ok_or_else(|| {
-                                AppError::Invalid(format!("invalid f64 range bound: {v}"))
-                            })?,
-                        )
-                    } else if let Some(v) = obj.get("lt") {
-                        Bound::Excluded(
-                            value_as_f64(v).ok_or_else(|| {
-                                AppError::Invalid(format!("invalid f64 range bound: {v}"))
-                            })?,
-                        )
-                    } else {
-                        Bound::Unbounded
-                    };
-                    let q: Box<dyn Query> = Box::new(CachedFastFieldRangeQuery::new(
-                        field_name,
-                        CachedRangeBounds::F64 { lower, upper },
-                        Arc::clone(cache),
-                    ));
-                    return Ok(apply_boost(q, boost));
-                }
-                FieldKind::Bool => {
-                    return Err(AppError::Invalid("range not supported on boolean field".into()));
-                }
-                FieldKind::Keyword | FieldKind::Text => {}
-            }
-        }
-    }
-
-    let lower = if let Some(v) = obj.get("gte") {
-        Bound::Included(build_range_bound_term(handle, spec.kind, v, false)?)
-    } else if let Some(v) = obj.get("gt") {
-        // For bare YYYY-MM-DD dates, `gt: "2026-11-04"` starts after end of Nov 4.
-        Bound::Excluded(build_range_bound_term(handle, spec.kind, v, true)?)
-    } else {
-        Bound::Unbounded
-    };
-
-    let upper = if let Some(v) = obj.get("lte") {
-        // For bare YYYY-MM-DD dates, `lte: "2026-11-04"` includes the full UTC day.
-        Bound::Included(build_range_bound_term(handle, spec.kind, v, true)?)
-    } else if let Some(v) = obj.get("lt") {
-        Bound::Excluded(build_range_bound_term(handle, spec.kind, v, false)?)
-    } else {
-        Bound::Unbounded
-    };
-
-    let q: Box<dyn Query> = Box::new(RangeQuery::new(lower, upper));
-    Ok(apply_boost(q, boost))
-}
-
-pub(crate) fn build_range_bound_term(
-    field: tantivy::schema::Field,
-    kind: FieldKind,
-    val: &Value,
-    end_of_day: bool,
-) -> Result<Term> {
-    match kind {
-        FieldKind::I64 => {
-            let n = value_as_i64(val)
-                .ok_or_else(|| AppError::Invalid(format!("invalid i64 range bound: {val}")))?;
-            Ok(Term::from_field_i64(field, n))
-        }
-        FieldKind::F64 => {
-            let n = value_as_f64(val)
-                .ok_or_else(|| AppError::Invalid(format!("invalid f64 range bound: {val}")))?;
-            Ok(Term::from_field_f64(field, n))
-        }
-        FieldKind::Date => {
-            let dt = parse_date_value(val, end_of_day)
-                .ok_or_else(|| AppError::Invalid(format!("invalid date range bound: {val}")))?;
-            Ok(Term::from_field_date(field, dt))
-        }
-        FieldKind::Keyword | FieldKind::Text => {
-            let s = value_as_string(val)
-                .ok_or_else(|| AppError::Invalid(format!("invalid string range bound: {val}")))?;
-            Ok(Term::from_field_text(field, &s))
-        }
-        FieldKind::Bool => Err(AppError::Invalid("range not supported on boolean field".into())),
-    }
 }
 
 fn compile_exists(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
