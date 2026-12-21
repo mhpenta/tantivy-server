@@ -2,6 +2,8 @@ use std::backtrace::Backtrace;
 
 use tracing_subscriber::EnvFilter;
 
+use crate::config::LogFormat;
+
 /// Response extension attached by `AppError` or panic recovery so the HTTP request
 /// logging middleware records the internal error reason alongside request metadata.
 #[derive(Clone, Debug)]
@@ -11,15 +13,11 @@ pub struct LoggedError(pub String);
 #[derive(Clone, Debug)]
 pub struct RequestId(pub String);
 
-/// Initializes the global `tracing` subscriber.
-///
-/// - `format == "text"` emits compact, non-ANSI text logs for local development.
-/// - Any other value (default `"json"`) emits flat JSON lines with top-level
-///   `timestamp`, `level`, `message`, `target`, and event fields so log collectors
-///   such as VictoriaLogs, Vector, Fluent Bit, and Cloud Logging parse fields directly.
-pub fn init(level: &str, format: &str) {
+/// Initializes the global tracing subscriber. JSON logs use flat top-level
+/// event fields, while text output is compact and disables ANSI escapes.
+pub fn init(level: &str, format: LogFormat) {
     let filter = build_filter(level);
-    if format.eq_ignore_ascii_case("text") {
+    if format == LogFormat::Text {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_ansi(false)
@@ -38,14 +36,14 @@ pub fn init(level: &str, format: &str) {
 /// Builds a non-global subscriber writing to `writer` (useful for tests).
 pub fn build_subscriber<W>(
     level: &str,
-    format: &str,
+    format: LogFormat,
     writer: W,
 ) -> Box<dyn tracing::Subscriber + Send + Sync>
 where
     W: for<'a> tracing_subscriber::fmt::writer::MakeWriter<'a> + Send + Sync + 'static,
 {
     let filter = build_filter(level);
-    if format.eq_ignore_ascii_case("text") {
+    if format == LogFormat::Text {
         Box::new(
             tracing_subscriber::fmt()
                 .with_env_filter(filter)
@@ -103,23 +101,17 @@ pub fn is_quiet_path(path: &str) -> bool {
 }
 
 /// Best-effort extraction of the target index name from an ES or `/v1` request path.
-pub fn extract_index_name(path: &str) -> &str {
-    let trimmed = path.trim_start_matches('/');
-    if trimmed.is_empty() {
-        return "";
+pub fn extract_index_name(path: &str) -> Option<&str> {
+    let mut parts = path.trim_start_matches('/').split('/');
+    match parts.next()? {
+        "" => None,
+        "v1" => match parts.next()? {
+            "indexes" => parts.next().filter(|s| !s.is_empty()),
+            _ => None,
+        },
+        first if first.starts_with('_') => None,
+        first => Some(first),
     }
-    let mut parts = trimmed.split('/');
-    let first = parts.next().unwrap_or("");
-    if first.starts_with('_') {
-        return "";
-    }
-    if first == "v1" {
-        if parts.next() == Some("indexes") {
-            return parts.next().unwrap_or("");
-        }
-        return "";
-    }
-    first
 }
 
 #[cfg(test)]
@@ -157,7 +149,7 @@ mod tests {
     #[test]
     fn json_logging_emits_flat_top_level_fields() {
         let buf = BufWriter::default();
-        let sub = build_subscriber("info", "json", buf.clone());
+        let sub = build_subscriber("info", LogFormat::Json, buf.clone());
         tracing::subscriber::with_default(sub, || {
             tracing::error!(
                 request_id = "req-123",
@@ -184,7 +176,7 @@ mod tests {
     #[test]
     fn text_logging_disables_ansi_and_includes_fields() {
         let buf = BufWriter::default();
-        let sub = build_subscriber("info", "text", buf.clone());
+        let sub = build_subscriber("info", LogFormat::Text, buf.clone());
         tracing::subscriber::with_default(sub, || {
             tracing::info!(addr = "0.0.0.0:9200", "tantivy-server listening");
         });
@@ -204,12 +196,15 @@ mod tests {
         assert!(!is_quiet_path("/_search"));
         assert!(!is_quiet_path("/docs/_search"));
 
-        assert_eq!(extract_index_name("/"), "");
-        assert_eq!(extract_index_name("/_search"), "");
-        assert_eq!(extract_index_name("/_cluster/health"), "");
-        assert_eq!(extract_index_name("/docs/_search"), "docs");
-        assert_eq!(extract_index_name("/docs/_doc/123"), "docs");
-        assert_eq!(extract_index_name("/v1/indexes/docs/documents/1"), "docs");
-        assert_eq!(extract_index_name("/v1/search"), "");
+        assert_eq!(extract_index_name("/"), None);
+        assert_eq!(extract_index_name("/_search"), None);
+        assert_eq!(extract_index_name("/_cluster/health"), None);
+        assert_eq!(extract_index_name("/docs/_search"), Some("docs"));
+        assert_eq!(extract_index_name("/docs/_doc/123"), Some("docs"));
+        assert_eq!(
+            extract_index_name("/v1/indexes/docs/documents/1"),
+            Some("docs")
+        );
+        assert_eq!(extract_index_name("/v1/search"), None);
     }
 }

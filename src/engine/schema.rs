@@ -31,6 +31,30 @@ pub enum FieldKind {
     Date,
 }
 
+/// The concrete tokenizer stored in the schema after resolving mapping aliases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Analyzer {
+    #[default]
+    Standard,
+    Verbatim,
+    English,
+    Raw,
+    KeywordLowercase,
+}
+
+impl Analyzer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Verbatim => "verbatim",
+            Self::English => "english",
+            Self::Raw => "raw",
+            Self::KeywordLowercase => "keyword_lowercase",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FieldSpec {
     /// Tantivy field name (e.g. "text_content", "category.keyword", "tickers.ticker").
@@ -42,7 +66,7 @@ pub struct FieldSpec {
     pub fast: bool,
     pub positions: bool,
     #[serde(default)]
-    pub analyzer: Option<String>,
+    pub analyzer: Option<Analyzer>,
     #[serde(default)]
     pub lowercase_normalizer: bool,
     #[serde(default)]
@@ -145,7 +169,7 @@ impl CompiledSchema {
             }
             let handle = match fs.kind {
                 FieldKind::Text => {
-                    let analyzer = fs.analyzer.as_deref().unwrap_or("standard");
+                    let analyzer = fs.analyzer.unwrap_or_default().as_str();
                     let record_opt = if fs.positions {
                         IndexRecordOption::WithFreqsAndPositions
                     } else {
@@ -584,7 +608,7 @@ pub fn parse_es_duration(raw: &str) -> Result<std::time::Duration> {
     Ok(std::time::Duration::from_nanos(nanos_f.round() as u64))
 }
 
-fn analysis_section<'a>(settings: Option<&'a Value>) -> Option<&'a Value> {
+fn analysis_section(settings: Option<&Value>) -> Option<&Value> {
     let s = settings?;
     s.get("analysis")
         .or_else(|| s.get("index").and_then(|idx| idx.get("analysis")))
@@ -618,7 +642,7 @@ fn extract_lowercase_normalizers(settings: Option<&Value>) -> Result<HashSet<Str
     Ok(names)
 }
 
-fn extract_custom_analyzers(settings: Option<&Value>) -> BTreeMap<String, String> {
+fn extract_custom_analyzers(settings: Option<&Value>) -> BTreeMap<String, Analyzer> {
     let mut map = BTreeMap::new();
     let Some(analyzers) = analysis_section(settings)
         .and_then(|a| a.get("analyzer"))
@@ -645,18 +669,18 @@ fn extract_custom_analyzers(settings: Option<&Value>) -> BTreeMap<String, String
 
         let target = if tokenizer == "keyword" {
             if filters.iter().any(|f| f == "lowercase") {
-                "keyword_lowercase"
+                Analyzer::KeywordLowercase
             } else {
-                "raw"
+                Analyzer::Raw
             }
         } else if filters.iter().any(|f| {
             f.contains("stem") || f.contains("snowball") || f.contains("porter") || f.contains("stop")
         }) {
-            "english"
+            Analyzer::English
         } else {
-            "standard"
+            Analyzer::Standard
         };
-        map.insert(name.to_ascii_lowercase(), target.to_string());
+        map.insert(name.to_ascii_lowercase(), target);
     }
     map
 }
@@ -665,7 +689,7 @@ fn parse_properties(
     props: &serde_json::Map<String, Value>,
     prefix: &str,
     lowercase_normalizers: &HashSet<String>,
-    custom_analyzers: &BTreeMap<String, String>,
+    custom_analyzers: &BTreeMap<String, Analyzer>,
     default_analyzer: Option<&str>,
     out: &mut BTreeMap<String, FieldSpec>,
 ) -> Result<()> {
@@ -755,7 +779,7 @@ fn parse_leaf_field(
     field_type: &str,
     def: &serde_json::Map<String, Value>,
     lowercase_normalizers: &HashSet<String>,
-    custom_analyzers: &BTreeMap<String, String>,
+    custom_analyzers: &BTreeMap<String, Analyzer>,
     default_analyzer: Option<&str>,
 ) -> Result<FieldSpec> {
     let indexed = def.get("index").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -890,21 +914,21 @@ fn parse_leaf_field(
 
 pub fn resolve_analyzer_name(
     name: &str,
-    custom_analyzers: &BTreeMap<String, String>,
-) -> Result<String> {
+    custom_analyzers: &BTreeMap<String, Analyzer>,
+) -> Result<Analyzer> {
     let lower = name.trim().to_ascii_lowercase();
     if let Some(mapped) = custom_analyzers.get(&lower) {
-        return Ok(mapped.clone());
+        return Ok(*mapped);
     }
     normalize_analyzer_name(&lower)
 }
 
-pub fn normalize_analyzer_name(name: &str) -> Result<String> {
+pub fn normalize_analyzer_name(name: &str) -> Result<Analyzer> {
     match name.trim().to_ascii_lowercase().as_str() {
-        "" | "standard" | "default" => Ok("standard".to_string()),
-        "verbatim" | "simple" => Ok("verbatim".to_string()),
-        "en" | "english" => Ok("english".to_string()),
-        "keyword" | "raw" => Ok("raw".to_string()),
+        "" | "standard" | "default" => Ok(Analyzer::Standard),
+        "verbatim" | "simple" => Ok(Analyzer::Verbatim),
+        "en" | "english" => Ok(Analyzer::English),
+        "keyword" | "raw" => Ok(Analyzer::Raw),
         other => Err(AppError::Invalid(format!("unsupported analyzer '{other}'"))),
     }
 }
@@ -918,14 +942,14 @@ pub fn register_analyzers(index: &Index) {
         .filter(RemoveLongFilter::limit(256))
         .filter(LowerCaser)
         .build();
-    reg.register("verbatim", verbatim);
+    reg.register(Analyzer::Verbatim.as_str(), verbatim);
 
     // `standard`: matches Elasticsearch standard analyzer (UAX #29 + lowercase).
     let standard = TextAnalyzer::builder(Uax29Tokenizer)
         .filter(RemoveLongFilter::limit(256))
         .filter(LowerCaser)
         .build();
-    reg.register("standard", standard);
+    reg.register(Analyzer::Standard.as_str(), standard);
 
     // `english`: UAX #29 + lowercase + English stop words + Snowball stemmer.
     let english = TextAnalyzer::builder(Uax29Tokenizer)
@@ -934,13 +958,13 @@ pub fn register_analyzers(index: &Index) {
         .filter(StopWordFilter::new(Language::English).expect("english stop words"))
         .filter(Stemmer::new(Language::English))
         .build();
-    reg.register("english", english);
+    reg.register(Analyzer::English.as_str(), english);
 
     // `keyword_lowercase`: full string preserved as one lowercased token.
     let kw_lower = TextAnalyzer::builder(RawTokenizer::default())
         .filter(LowerCaser)
         .build();
-    reg.register("keyword_lowercase", kw_lower);
+    reg.register(Analyzer::KeywordLowercase.as_str(), kw_lower);
 }
 
 /// Tokenize input text using the specified named analyzer on `index`.

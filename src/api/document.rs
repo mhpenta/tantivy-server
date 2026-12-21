@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use super::json::EsJson;
 use crate::api::{decode_path_segment, SharedState};
 use crate::engine::index::BulkAction;
 use crate::engine::writer::RefreshPolicy;
@@ -134,28 +135,28 @@ pub async fn delete_document(
     ))
 }
 
+#[derive(Deserialize)]
+pub(super) struct UpdateRequest {
+    doc: Value,
+    #[serde(default)]
+    doc_as_upsert: bool,
+}
+
 pub async fn update_document(
     State(state): State<SharedState>,
     Path((index, raw_id)): Path<(String, String)>,
     Query(q): Query<RefreshQuery>,
-    Json(body): Json<Value>,
+    EsJson(body): EsJson<UpdateRequest>,
 ) -> Result<Json<Value>> {
     let id = decode_path_segment(&raw_id);
     let refresh = RefreshPolicy::from_param(q.refresh.as_deref(), true)?;
-    let obj = body
-        .as_object()
-        .ok_or_else(|| AppError::Invalid("update body must be an object".into()))?;
-    let doc = obj
-        .get("doc")
-        .cloned()
-        .ok_or_else(|| AppError::Invalid("update body requires 'doc'".into()))?;
-    let upsert = obj
-        .get("doc_as_upsert")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
     let managed = state.engine.get_index(&index).await?;
-    let created = managed.update_document(&id, doc, upsert, refresh).await?;
-    state.metrics.record_index_operation(&managed.name, "update");
+    let created = managed
+        .update_document(&id, body.doc, body.doc_as_upsert, refresh)
+        .await?;
+    state
+        .metrics
+        .record_index_operation(&managed.name, "update");
     Ok(Json(json!({
         "_index": managed.name,
         "_id": id,
@@ -328,19 +329,21 @@ fn parse_bulk(
     Ok(grouped.into_iter().collect())
 }
 
+#[derive(Deserialize)]
+pub(super) struct DeleteByQuery {
+    query: Value,
+}
+
 pub async fn delete_by_query(
     State(state): State<SharedState>,
     Path(index): Path<String>,
     Query(q): Query<RefreshQuery>,
-    Json(body): Json<Value>,
+    EsJson(body): EsJson<DeleteByQuery>,
 ) -> Result<Json<Value>> {
     let started = Instant::now();
     let refresh = RefreshPolicy::from_param(q.refresh.as_deref(), true)?;
-    let query_val = body
-        .get("query")
-        .ok_or_else(|| AppError::Invalid("delete_by_query requires 'query'".into()))?;
     let managed = state.engine.get_index(&index).await?;
-    let deleted = managed.delete_by_query(query_val, refresh).await?;
+    let deleted = managed.delete_by_query(&body.query, refresh).await?;
     if deleted > 0 {
         state
             .metrics

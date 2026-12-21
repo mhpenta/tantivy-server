@@ -25,7 +25,7 @@ use crate::engine::schema::{
     datetime_from_millis_clamped, value_as_f64, CompiledSchema, FieldKind,
 };
 use crate::engine::search::{
-    execute_single_index_hits, ScoringCollector, SortSpec, SourceFilter,
+    execute_single_index_hits, HitContext, ScoringCollector, SearchContext, SortSpec, SourceFilter,
 };
 use crate::engine::tz::{format_es_date, TimeZone};
 use crate::error::{AppError, Result};
@@ -34,61 +34,41 @@ const MAX_DATE_BUCKETS: usize = 10_000;
 const MAX_DATE_RANGES: usize = 100;
 const MAX_STORED_AGG_DOCS: usize = 500_000;
 
+#[derive(Clone, Copy)]
+pub(super) struct AggContext<'a> {
+    pub(super) searcher: &'a Searcher,
+    pub(super) schema: &'a CompiledSchema,
+    pub(super) index: &'a Index,
+    pub(super) index_name: &'a str,
+    pub(super) hl_spec: Option<&'a HighlightSpec>,
+    pub(super) force_scoring: bool,
+    pub(super) fast_field_cache: Option<&'a Arc<FastFieldCache>>,
+}
+
 /// Execute ES-style `aggs` / `aggregations` on a single index and return ES-formatted JSON map.
-#[allow(clippy::too_many_arguments)]
-pub fn execute_aggregations(
+pub(super) fn execute_aggregations(
     aggs_raw: &Map<String, Value>,
     base_query: &dyn Query,
-    searcher: &Searcher,
-    schema: &CompiledSchema,
-    index: &Index,
-    index_name: &str,
-    hl_spec: Option<&HighlightSpec>,
-    force_scoring: bool,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    ctx: AggContext<'_>,
 ) -> Result<Map<String, Value>> {
-    let (out, _) = execute_aggregations_inner(
-        aggs_raw,
-        base_query,
-        searcher,
-        schema,
-        index,
-        index_name,
-        hl_spec,
-        force_scoring,
-        fast_field_cache,
-        false,
-    )?;
+    let (out, _) = execute_aggregations_inner(aggs_raw, base_query, ctx, false)?;
     Ok(out)
 }
 
 /// Execute aggregations AND return the total document count for `base_query` in a single
 /// search pass whenever possible (used when `size == 0` and `track_total_hits == true`).
-#[allow(clippy::too_many_arguments)]
-pub fn execute_aggregations_with_count(
+pub(super) fn execute_aggregations_with_count(
     aggs_raw: &Map<String, Value>,
     base_query: &dyn Query,
-    searcher: &Searcher,
-    schema: &CompiledSchema,
-    index: &Index,
-    index_name: &str,
-    hl_spec: Option<&HighlightSpec>,
-    force_scoring: bool,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    ctx: AggContext<'_>,
     track_total_hits: bool,
 ) -> Result<(Map<String, Value>, u64)> {
-    let (out, counted) = execute_aggregations_inner(
-        aggs_raw,
-        base_query,
+    let AggContext {
         searcher,
-        schema,
-        index,
-        index_name,
-        hl_spec,
         force_scoring,
-        fast_field_cache,
-        track_total_hits,
-    )?;
+        ..
+    } = ctx;
+    let (out, counted) = execute_aggregations_inner(aggs_raw, base_query, ctx, track_total_hits)?;
     let total = if !track_total_hits {
         0
     } else if let Some(c) = counted {
@@ -101,21 +81,20 @@ pub fn execute_aggregations_with_count(
     Ok((out, total))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_aggregations_inner(
     aggs_raw: &Map<String, Value>,
     base_query: &dyn Query,
-    searcher: &Searcher,
-    schema: &CompiledSchema,
-    index: &Index,
-    index_name: &str,
-    hl_spec: Option<&HighlightSpec>,
-    force_scoring: bool,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    ctx: AggContext<'_>,
     need_count: bool,
 ) -> Result<(Map<String, Value>, Option<u64>)> {
+    let AggContext {
+        searcher,
+        schema,
+        force_scoring,
+        ..
+    } = ctx;
     let mut fast_terms_aggs: Vec<(&String, &Value)> = Vec::new();
-    let mut stored_fallback_aggs: Vec<(&String, &Value)> = Vec::new();
+    let mut stored_fallback_aggs = Vec::new();
     let mut native_aggs_json = Map::new();
     let mut custom_aggs: Vec<(&String, &Value)> = Vec::new();
 
@@ -131,8 +110,8 @@ fn execute_aggregations_inner(
             custom_aggs.push((name, def));
         } else if can_use_fast_terms_collector(obj, schema) {
             fast_terms_aggs.push((name, def));
-        } else if needs_stored_fallback(obj, schema) {
-            stored_fallback_aggs.push((name, def));
+        } else if let Some(target) = stored_target(obj, schema) {
+            stored_fallback_aggs.push((name, target));
         } else if is_native_agg_object(obj) {
             native_aggs_json.insert(name.clone(), normalize_native_agg(def)?);
         } else {
@@ -148,17 +127,7 @@ fn execute_aggregations_inner(
     // 1. Run cached fast-field `terms` aggregations (avoids Tantivy's uncached column opens
     //    and counts `total_matches` in the same pass).
     for (name, def) in fast_terms_aggs {
-        let (val, total) = execute_fast_terms_agg(
-            def,
-            base_query,
-            searcher,
-            schema,
-            index,
-            index_name,
-            hl_spec,
-            force_scoring,
-            fast_field_cache,
-        )?;
+        let (val, total) = execute_fast_terms_agg(def, base_query, ctx)?;
         counted_total.get_or_insert(total);
         out.insert(name.clone(), val);
     }
@@ -201,17 +170,8 @@ fn execute_aggregations_inner(
     // 3. Run stored-`_source` fallback aggregations for fields without fast fields (e.g. `fid`
     //    with `doc_values: false`) in a single stored-doc pass.
     if !stored_fallback_aggs.is_empty() {
-        let (fallback_out, total) = execute_stored_fallback_aggs(
-            &stored_fallback_aggs,
-            base_query,
-            searcher,
-            schema,
-            index,
-            index_name,
-            hl_spec,
-            force_scoring,
-            fast_field_cache,
-        )?;
+        let (fallback_out, total) =
+            execute_stored_fallback_aggs(&stored_fallback_aggs, base_query, ctx)?;
         counted_total.get_or_insert(total);
         for (k, v) in fallback_out {
             out.insert(k, v);
@@ -220,17 +180,7 @@ fn execute_aggregations_inner(
 
     // 4. Run custom aggregations (`filter`, `top_hits`, calendar `date_histogram`, `date_range`).
     for (name, def) in custom_aggs {
-        let (val, maybe_total) = execute_custom_agg(
-            def,
-            base_query,
-            searcher,
-            schema,
-            index,
-            index_name,
-            hl_spec,
-            force_scoring,
-            fast_field_cache,
-        )?;
+        let (val, maybe_total) = execute_custom_agg(def, base_query, ctx)?;
         if let Some(t) = maybe_total {
             counted_total.get_or_insert(t);
         }
@@ -247,29 +197,59 @@ fn is_tantivy_fast_field(schema: &CompiledSchema, field: &str) -> bool {
     schema.tantivy_schema.get_field_entry(handle).is_fast()
 }
 
-fn agg_target_field(obj: &Map<String, Value>) -> Option<(&'static str, &str)> {
-    for kind in [
-        "terms",
-        "cardinality",
-        "value_count",
-        "min",
-        "max",
-        "avg",
-        "sum",
-        "stats",
-        "extended_stats",
-        "percentiles",
-        "range",
-        "histogram",
+#[derive(Clone, Copy)]
+enum NumericMetric {
+    Min,
+    Max,
+    Avg,
+    Sum,
+    Stats,
+}
+
+#[derive(Clone, Copy)]
+enum StoredKind {
+    Terms,
+    Cardinality,
+    ValueCount,
+    Numeric(NumericMetric),
+}
+
+struct StoredTarget<'a> {
+    kind: StoredKind,
+    field: &'a str,
+    options: &'a Map<String, Value>,
+    outer: &'a Map<String, Value>,
+}
+
+fn stored_target<'a>(
+    obj: &'a Map<String, Value>,
+    schema: &CompiledSchema,
+) -> Option<StoredTarget<'a>> {
+    for (name, kind) in [
+        ("terms", StoredKind::Terms),
+        ("cardinality", StoredKind::Cardinality),
+        ("value_count", StoredKind::ValueCount),
+        ("min", StoredKind::Numeric(NumericMetric::Min)),
+        ("max", StoredKind::Numeric(NumericMetric::Max)),
+        ("avg", StoredKind::Numeric(NumericMetric::Avg)),
+        ("sum", StoredKind::Numeric(NumericMetric::Sum)),
+        ("stats", StoredKind::Numeric(NumericMetric::Stats)),
     ] {
-        if let Some(f) = obj
-            .get(kind)
-            .and_then(|v| v.as_object())
-            .and_then(|o| o.get("field"))
-            .and_then(|v| v.as_str())
-        {
-            return Some((kind, f));
+        let Some(options) = obj.get(name).and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(field) = options.get("field").and_then(Value::as_str) else {
+            continue;
+        };
+        if is_tantivy_fast_field(schema, field) {
+            return None;
         }
+        return Some(StoredTarget {
+            kind,
+            field,
+            options,
+            outer: obj,
+        });
     }
     None
 }
@@ -290,7 +270,7 @@ fn sub_aggs_require_custom_execution(obj: &Map<String, Value>, schema: &Compiled
             || sub_obj.contains_key("top_hits")
             || sub_obj.contains_key("date_range")
             || is_calendar_date_histogram(sub_obj)
-            || needs_stored_fallback(sub_obj, schema)
+            || stored_target(sub_obj, schema).is_some()
             || sub_aggs_require_custom_execution(sub_obj, schema)
         {
             return true;
@@ -337,21 +317,8 @@ fn can_use_fast_terms_collector(obj: &Map<String, Value>, schema: &CompiledSchem
         .get("aggs")
         .or_else(|| obj.get("aggregations"))
         .and_then(|v| v.as_object())
-        .map_or(false, |m| !m.is_empty());
+        .is_some_and(|m| !m.is_empty());
     !has_subs || sub_aggs_require_custom_execution(obj, schema)
-}
-
-fn needs_stored_fallback(obj: &Map<String, Value>, schema: &CompiledSchema) -> bool {
-    let Some((kind, field)) = agg_target_field(obj) else {
-        return false;
-    };
-    if !matches!(
-        kind,
-        "terms" | "cardinality" | "value_count" | "min" | "max" | "avg" | "sum" | "stats"
-    ) {
-        return false;
-    }
-    !is_tantivy_fast_field(schema, field)
 }
 
 fn is_native_agg_object(obj: &Map<String, Value>) -> bool {
@@ -377,50 +344,30 @@ fn is_calendar_date_histogram(obj: &Map<String, Value>) -> bool {
         .unwrap_or(false)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_custom_agg(
     def: &Value,
     base_query: &dyn Query,
-    searcher: &Searcher,
-    schema: &CompiledSchema,
-    index: &Index,
-    index_name: &str,
-    hl_spec: Option<&HighlightSpec>,
-    force_scoring: bool,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    ctx: AggContext<'_>,
 ) -> Result<(Value, Option<u64>)> {
+    let AggContext {
+        searcher,
+        schema,
+        index,
+        index_name,
+        hl_spec,
+        force_scoring,
+        fast_field_cache,
+    } = ctx;
     let obj = def
         .as_object()
         .ok_or_else(|| AppError::Invalid("aggregation must be an object".into()))?;
 
     if let Some(dh_obj) = obj.get("date_histogram").and_then(|v| v.as_object()) {
-        return execute_calendar_date_histogram(
-            dh_obj,
-            obj,
-            base_query,
-            searcher,
-            schema,
-            index,
-            index_name,
-            hl_spec,
-            force_scoring,
-            fast_field_cache,
-        );
+        return execute_calendar_date_histogram(dh_obj, obj, base_query, ctx);
     }
 
     if let Some(dr_obj) = obj.get("date_range").and_then(|v| v.as_object()) {
-        return execute_date_range(
-            dr_obj,
-            obj,
-            base_query,
-            searcher,
-            schema,
-            index,
-            index_name,
-            hl_spec,
-            force_scoring,
-            fast_field_cache,
-        );
+        return execute_date_range(dr_obj, obj, base_query, ctx);
     }
 
     if let Some(filter_q_raw) = obj.get("filter") {
@@ -443,17 +390,7 @@ fn execute_custom_agg(
             .or_else(|| obj.get("aggregations"))
             .and_then(|v| v.as_object())
         {
-            let sub_out = execute_aggregations(
-                sub_aggs,
-                &combined,
-                searcher,
-                schema,
-                index,
-                index_name,
-                hl_spec,
-                force_scoring,
-                fast_field_cache,
-            )?;
+            let sub_out = execute_aggregations(sub_aggs, &combined, ctx)?;
             for (k, v) in sub_out {
                 bucket.insert(k, v);
             }
@@ -478,25 +415,27 @@ fn execute_custom_agg(
             _ => None,
         };
 
-        let (hits, total, max_score) = execute_single_index_hits(
-            searcher,
-            schema,
-            index_name,
-            base_query,
+        let (hits, total, max_score) = execute_single_index_hits(SearchContext {
+            hit: HitContext {
+                searcher,
+                schema,
+                index_name,
+                source_filter: &source_filter,
+                hl_req: th_hl_req.as_ref(),
+                hl_spec,
+            },
+            query: base_query,
             from,
             size,
-            true,
-            false,
-            force_scoring,
-            &sort_specs,
+            track_total_hits: true,
+            track_scores: false,
+            force_scoring_for_filter: force_scoring,
+            sort_specs: &sort_specs,
             has_explicit_sort,
-            None,
-            &source_filter,
-            th_hl_req.as_ref(),
-            hl_spec,
-            None,
+            search_after: None,
+            collapse: None,
             fast_field_cache,
-        )?;
+        })?;
 
         let hits_json: Vec<Value> = hits.into_iter().map(|h| h.to_es_json()).collect();
         return Ok((
@@ -708,19 +647,19 @@ impl SegmentCollector for CalendarDateHistogramSegmentCollector {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_calendar_date_histogram(
     dh: &Map<String, Value>,
     outer: &Map<String, Value>,
     base_query: &dyn Query,
-    searcher: &Searcher,
-    schema: &CompiledSchema,
-    index: &Index,
-    index_name: &str,
-    hl_spec: Option<&HighlightSpec>,
-    force_scoring: bool,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    ctx: AggContext<'_>,
 ) -> Result<(Value, Option<u64>)> {
+    let AggContext {
+        searcher,
+        schema,
+        force_scoring,
+        fast_field_cache,
+        ..
+    } = ctx;
     let field = dh
         .get("field")
         .and_then(|v| v.as_str())
@@ -881,17 +820,7 @@ fn execute_calendar_date_histogram(
                         (Occur::Must, base_query.box_clone()),
                         (Occur::Must, Box::new(range_q)),
                     ]);
-                    let sub_out = execute_aggregations(
-                        subs,
-                        &combined,
-                        searcher,
-                        schema,
-                        index,
-                        index_name,
-                        hl_spec,
-                        force_scoring,
-                        fast_field_cache,
-                    )?;
+                    let sub_out = execute_aggregations(subs, &combined, ctx)?;
                     for (sk, sv) in sub_out {
                         b.insert(sk, sv);
                     }
@@ -987,8 +916,8 @@ impl SegmentCollector for DateRangeSegmentCollector {
             let ms = dt.into_timestamp_millis();
             for (i, r) in self.ranges.iter().enumerate() {
                 if !self.matched[i]
-                    && r.from_ms.map_or(true, |f| ms >= f)
-                    && r.to_ms.map_or(true, |t| ms < t)
+                    && r.from_ms.is_none_or(|f| ms >= f)
+                    && r.to_ms.is_none_or(|t| ms < t)
                 {
                     self.matched[i] = true;
                 }
@@ -1006,19 +935,19 @@ impl SegmentCollector for DateRangeSegmentCollector {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_date_range(
     dr: &Map<String, Value>,
     outer: &Map<String, Value>,
     base_query: &dyn Query,
-    searcher: &Searcher,
-    schema: &CompiledSchema,
-    index: &Index,
-    index_name: &str,
-    hl_spec: Option<&HighlightSpec>,
-    force_scoring: bool,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    ctx: AggContext<'_>,
 ) -> Result<(Value, Option<u64>)> {
+    let AggContext {
+        searcher,
+        schema,
+        force_scoring,
+        fast_field_cache,
+        ..
+    } = ctx;
     let field = dr
         .get("field")
         .and_then(|v| v.as_str())
@@ -1157,17 +1086,7 @@ fn execute_date_range(
                         (Occur::Must, base_query.box_clone()),
                         (Occur::Must, Box::new(range_q)),
                     ]);
-                    let sub_out = execute_aggregations(
-                        subs,
-                        &combined,
-                        searcher,
-                        schema,
-                        index,
-                        index_name,
-                        hl_spec,
-                        force_scoring,
-                        fast_field_cache,
-                    )?;
+                    let sub_out = execute_aggregations(subs, &combined, ctx)?;
                     for (sk, sv) in sub_out {
                         b.insert(sk, sv);
                     }
@@ -1210,7 +1129,7 @@ impl FastTermsI64SegmentCollector {
             };
             self.is_full = opened
                 .as_ref()
-                .map_or(false, |c| c.get_cardinality() == Cardinality::Full);
+                .is_some_and(|c| c.get_cardinality() == Cardinality::Full);
             self.col = Some(opened);
         }
         self.col.as_ref().unwrap().as_ref()
@@ -1445,18 +1364,18 @@ impl SegmentCollector for FastTermsStrSegmentCollector {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_fast_terms_agg(
     def: &Value,
     base_query: &dyn Query,
-    searcher: &Searcher,
-    schema: &CompiledSchema,
-    index: &Index,
-    index_name: &str,
-    hl_spec: Option<&HighlightSpec>,
-    force_scoring: bool,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    ctx: AggContext<'_>,
 ) -> Result<(Value, u64)> {
+    let AggContext {
+        searcher,
+        schema,
+        force_scoring,
+        fast_field_cache,
+        ..
+    } = ctx;
     let obj = def
         .as_object()
         .ok_or_else(|| AppError::Invalid("terms aggregation must be an object".into()))?;
@@ -1476,7 +1395,7 @@ fn execute_fast_terms_agg(
         .get("min_doc_count")
         .and_then(|v| v.as_u64())
         .unwrap_or(1);
-    let (order_by_key, order_desc) = parse_terms_order(terms_obj.get("order"));
+    let order = TermsOrder::parse(terms_obj.get("order"));
     let spec = schema
         .field_spec(field)
         .ok_or_else(|| AppError::Invalid(format!("unknown field '{field}'")))?;
@@ -1498,16 +1417,7 @@ fn execute_fast_terms_agg(
                 .into_iter()
                 .filter(|(_, c)| *c >= min_doc_count)
                 .collect();
-            entries.sort_by(|a, b| {
-                if order_by_key {
-                    let ord = a.0.cmp(&b.0);
-                    if order_desc { ord.reverse() } else { ord }
-                } else {
-                    let ord = a.1.cmp(&b.1);
-                    let ord = if order_desc { ord.reverse() } else { ord };
-                    ord.then_with(|| a.0.cmp(&b.0))
-                }
-            });
+            entries.sort_by(|a, b| order.compare(a.1.cmp(&b.1), || a.0.cmp(&b.0)));
             let mut sum_other = 0u64;
             if entries.len() > size {
                 for (_, c) in &entries[size..] {
@@ -1527,17 +1437,7 @@ fn execute_fast_terms_agg(
                         (Occur::Must, base_query.box_clone()),
                         (Occur::Must, Box::new(term_q)),
                     ]);
-                    let sub_out = execute_aggregations(
-                        subs,
-                        &combined,
-                        searcher,
-                        schema,
-                        index,
-                        index_name,
-                        hl_spec,
-                        force_scoring,
-                        fast_field_cache,
-                    )?;
+                    let sub_out = execute_aggregations(subs, &combined, ctx)?;
                     for (sk, sv) in sub_out {
                         b.insert(sk, sv);
                     }
@@ -1564,16 +1464,7 @@ fn execute_fast_terms_agg(
                 .into_iter()
                 .filter(|(_, c)| *c >= min_doc_count)
                 .collect();
-            entries.sort_by(|a, b| {
-                if order_by_key {
-                    let ord = a.0.cmp(&b.0);
-                    if order_desc { ord.reverse() } else { ord }
-                } else {
-                    let ord = a.1.cmp(&b.1);
-                    let ord = if order_desc { ord.reverse() } else { ord };
-                    ord.then_with(|| a.0.cmp(&b.0))
-                }
-            });
+            entries.sort_by(|a, b| order.compare(a.1.cmp(&b.1), || a.0.cmp(&b.0)));
             let mut sum_other = 0u64;
             if entries.len() > size {
                 for (_, c) in &entries[size..] {
@@ -1594,17 +1485,7 @@ fn execute_fast_terms_agg(
                         (Occur::Must, base_query.box_clone()),
                         (Occur::Must, Box::new(term_q)),
                     ]);
-                    let sub_out = execute_aggregations(
-                        subs,
-                        &combined,
-                        searcher,
-                        schema,
-                        index,
-                        index_name,
-                        hl_spec,
-                        force_scoring,
-                        fast_field_cache,
-                    )?;
+                    let sub_out = execute_aggregations(subs, &combined, ctx)?;
                     for (sk, sv) in sub_out {
                         b.insert(sk, sv);
                     }
@@ -1626,19 +1507,41 @@ fn execute_fast_terms_agg(
     }
 }
 
-fn parse_terms_order(raw: Option<&Value>) -> (bool, bool) {
-    let Some(obj) = raw.and_then(|v| v.as_object()) else {
-        return (false, true);
-    };
-    let Some((k, v)) = obj.iter().next() else {
-        return (false, true);
-    };
-    let by_key = k == "_key";
-    let desc = v
-        .as_str()
-        .map(|s| s.eq_ignore_ascii_case("desc"))
-        .unwrap_or(!by_key);
-    (by_key, desc)
+#[derive(Clone, Copy)]
+enum TermsOrder {
+    CountDesc,
+    CountAsc,
+    KeyAsc,
+    KeyDesc,
+}
+
+impl TermsOrder {
+    fn parse(raw: Option<&Value>) -> Self {
+        let Some((key, direction)) = raw.and_then(Value::as_object).and_then(|o| o.iter().next())
+        else {
+            return Self::CountDesc;
+        };
+        let desc = direction.as_str().map(|s| s.eq_ignore_ascii_case("desc"));
+        match (key.as_str(), desc) {
+            ("_key", Some(true)) => Self::KeyDesc,
+            ("_key", _) => Self::KeyAsc,
+            (_, Some(false)) => Self::CountAsc,
+            _ => Self::CountDesc,
+        }
+    }
+
+    fn compare(
+        self,
+        count: std::cmp::Ordering,
+        key: impl FnOnce() -> std::cmp::Ordering,
+    ) -> std::cmp::Ordering {
+        match self {
+            Self::CountDesc => count.reverse().then_with(key),
+            Self::CountAsc => count.then_with(key),
+            Self::KeyAsc => key(),
+            Self::KeyDesc => key().reverse(),
+        }
+    }
 }
 
 // --- Stored `_source` fallback for non-fast fields (e.g. `fid` with `doc_values: false`) ---
@@ -1765,14 +1668,13 @@ enum StoredAggAcc<'a> {
         source_path: Vec<&'a str>,
         size: usize,
         min_doc_count: u64,
-        order_by_key: bool,
-        order_desc: bool,
+        order: TermsOrder,
         // Count and last document ordinal avoid a fresh set of keys per document.
         counts: StoredBuckets<(u64, usize)>,
         sub_aggs: Option<&'a Map<String, Value>>,
     },
     NumericMetric {
-        kind: &'static str,
+        kind: NumericMetric,
         source_path: Vec<&'a str>,
         count: u64,
         sum: f64,
@@ -1781,18 +1683,19 @@ enum StoredAggAcc<'a> {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_stored_fallback_aggs(
-    aggs: &[(&String, &Value)],
+    aggs: &[(&String, StoredTarget<'_>)],
     base_query: &dyn Query,
-    searcher: &Searcher,
-    schema: &CompiledSchema,
-    index: &Index,
-    index_name: &str,
-    hl_spec: Option<&HighlightSpec>,
-    force_scoring: bool,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    ctx: AggContext<'_>,
 ) -> Result<(Map<String, Value>, u64)> {
+    let AggContext {
+        searcher,
+        schema,
+        index,
+        force_scoring,
+        fast_field_cache,
+        ..
+    } = ctx;
     let collector = DocAddressCollector {
         force_scoring,
         max_docs: MAX_STORED_AGG_DOCS,
@@ -1805,47 +1708,49 @@ fn execute_stored_fallback_aggs(
     }
 
     let mut accs: Vec<(&String, StoredAggAcc<'_>)> = Vec::with_capacity(aggs.len());
-    for (name, def) in aggs {
-        let obj = def.as_object().unwrap();
-        let (kind, field) = agg_target_field(obj).unwrap();
+    for (name, target) in aggs {
+        let field = target.field;
         let source_path = schema
             .field_spec(field)
             .map(|s| s.source_path.as_str())
             .unwrap_or_else(|| field.strip_suffix(".keyword").unwrap_or(field))
             .split('.')
             .collect();
-        let acc = match kind {
-            "cardinality" => StoredAggAcc::Cardinality {
+        let acc = match target.kind {
+            StoredKind::Cardinality => StoredAggAcc::Cardinality {
                 source_path,
                 seen: StoredBuckets::default(),
             },
-            "value_count" => StoredAggAcc::ValueCount {
+            StoredKind::ValueCount => StoredAggAcc::ValueCount {
                 source_path,
                 count: 0,
             },
-            "terms" => {
-                let tobj = obj.get("terms").and_then(|v| v.as_object()).unwrap();
-                let size = tobj.get("size").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-                let min_doc_count = tobj.get("min_doc_count").and_then(|v| v.as_u64()).unwrap_or(1);
-                let (order_by_key, order_desc) = parse_terms_order(tobj.get("order"));
-                let sub_aggs = obj
+            StoredKind::Terms => {
+                let options = target.options;
+                let sub_aggs = target
+                    .outer
                     .get("aggs")
-                    .or_else(|| obj.get("aggregations"))
-                    .and_then(|v| v.as_object())
+                    .or_else(|| target.outer.get("aggregations"))
+                    .and_then(Value::as_object)
                     .filter(|m| !m.is_empty());
+                let size = options.get("size").and_then(Value::as_u64).unwrap_or(10) as usize;
+                let min_doc_count = options
+                    .get("min_doc_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1);
+                let order = TermsOrder::parse(options.get("order"));
                 StoredAggAcc::Terms {
                     field: field.to_string(),
                     source_path,
                     size,
                     min_doc_count,
-                    order_by_key,
-                    order_desc,
+                    order,
                     counts: StoredBuckets::default(),
                     sub_aggs,
                 }
             }
-            num_kind => StoredAggAcc::NumericMetric {
-                kind: num_kind,
+            StoredKind::Numeric(kind) => StoredAggAcc::NumericMetric {
+                kind,
                 source_path,
                 count: 0,
                 sum: 0.0,
@@ -1919,8 +1824,7 @@ fn execute_stored_fallback_aggs(
                 field,
                 size,
                 min_doc_count,
-                order_by_key,
-                order_desc,
+                order,
                 counts,
                 sub_aggs,
                 ..
@@ -1955,18 +1859,7 @@ fn execute_stored_fallback_aggs(
                             }
                         }
                     };
-                    if order_by_key {
-                        let ord = by_key();
-                        if order_desc {
-                            ord.reverse()
-                        } else {
-                            ord
-                        }
-                    } else {
-                        let ord = a.1.cmp(&b.1);
-                        let ord = if order_desc { ord.reverse() } else { ord };
-                        ord.then_with(by_key)
-                    }
+                    order.compare(a.1.cmp(&b.1), by_key)
                 });
                 let mut sum_other = 0u64;
                 if entries.len() > size {
@@ -1992,17 +1885,7 @@ fn execute_stored_fallback_aggs(
                             (Occur::Must, base_query.box_clone()),
                             (Occur::Must, compiled.query),
                         ]);
-                        let sub_out = execute_aggregations(
-                            subs,
-                            &combined,
-                            searcher,
-                            schema,
-                            index,
-                            index_name,
-                            hl_spec,
-                            force_scoring,
-                            fast_field_cache,
-                        )?;
+                        let sub_out = execute_aggregations(subs, &combined, ctx)?;
                         for (sk, sv) in sub_out {
                             b.insert(sk, sv);
                         }
@@ -2025,18 +1908,17 @@ fn execute_stored_fallback_aggs(
             } => {
                 let avg = if count > 0 { Some(sum / (count as f64)) } else { None };
                 match kind {
-                    "min" => json!({ "value": min }),
-                    "max" => json!({ "value": max }),
-                    "avg" => json!({ "value": avg }),
-                    "sum" => json!({ "value": sum }),
-                    "stats" => json!({
+                    NumericMetric::Min => json!({ "value": min }),
+                    NumericMetric::Max => json!({ "value": max }),
+                    NumericMetric::Avg => json!({ "value": avg }),
+                    NumericMetric::Sum => json!({ "value": sum }),
+                    NumericMetric::Stats => json!({
                         "count": count,
                         "min": min,
                         "max": max,
                         "avg": avg,
                         "sum": sum
                     }),
-                    _ => json!({ "value": Value::Null }),
                 }
             }
         };
@@ -2392,6 +2274,21 @@ fn merge_single_agg(def_obj: &Map<String, Value>, vals: &[&Value]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terms_order_uses_ascending_keys_for_count_ties() {
+        for (raw, expected) in [
+            (None, ["a", "c", "b"]),
+            (Some(json!({"_count":"asc"})), ["b", "a", "c"]),
+            (Some(json!({"_key":"asc"})), ["a", "b", "c"]),
+            (Some(json!({"_key":"DESC"})), ["c", "b", "a"]),
+        ] {
+            let order = TermsOrder::parse(raw.as_ref());
+            let mut buckets = [("c", 2), ("a", 2), ("b", 1)];
+            buckets.sort_by(|a, b| order.compare(a.1.cmp(&b.1), || a.0.cmp(b.0)));
+            assert_eq!(buckets.map(|(key, _)| key), expected);
+        }
+    }
 
     #[test]
     fn stored_keys_preserve_types_and_signed_zero_in_nested_arrays() {

@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use tantivy::tokenizer::{TokenStream, Tokenizer};
@@ -35,120 +36,135 @@ pub struct HighlightRequest {
     pub fields: BTreeMap<String, HighlightFieldConfig>,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Tags<'a> {
+    One(&'a str),
+    Many(#[serde(borrow)] Vec<&'a str>),
+}
+
+impl<'a> Tags<'a> {
+    fn first(&self) -> Option<&'a str> {
+        match self {
+            Self::One(tag) => Some(tag),
+            Self::Many(tags) => tags.first().copied(),
+        }
+    }
+}
+
+// Both the request and each field accept the same fragment and boundary options.
+#[derive(Default, Deserialize)]
+struct HighlightOptions<'a> {
+    #[serde(borrow)]
+    pre_tags: Option<Tags<'a>>,
+    #[serde(borrow)]
+    post_tags: Option<Tags<'a>>,
+    fragment_size: Option<usize>,
+    number_of_fragments: Option<usize>,
+    boundary_scanner: Option<&'a str>,
+    boundary_max_scan: Option<usize>,
+    boundary_chars: Option<&'a str>,
+    max_analyzed_offset: Option<i64>,
+    style: Option<&'a str>,
+    encoder: Option<&'a str>,
+    #[serde(rename = "type")]
+    highlighter: Option<&'a str>,
+}
+
+impl HighlightOptions<'_> {
+    fn offset(&self) -> Option<usize> {
+        self.max_analyzed_offset.and_then(|n| n.try_into().ok())
+    }
+
+    fn fragment_size(&self) -> Option<usize> {
+        self.fragment_size.map(|n| n.clamp(1, 4000))
+    }
+}
+
 impl HighlightRequest {
     pub fn from_es_value(raw: &Value) -> Result<Self> {
         let obj = raw
             .as_object()
             .ok_or_else(|| AppError::Invalid("highlight must be an object".into()))?;
-
-        let style = obj
-            .get("style")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let default_pre = if style == "plain" { "" } else { "<em>" };
-        let default_post = if style == "plain" { "" } else { "</em>" };
-
-        let global_pre = extract_tag(obj.get("pre_tags"), default_pre);
-        let global_post = extract_tag(obj.get("post_tags"), default_post);
-        let global_frag_size = obj
-            .get("fragment_size")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(150)
-            .clamp(1, 4000) as usize;
-        let global_num_frags = obj
-            .get("number_of_fragments")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(3)
-            .clamp(1, 20) as usize;
-        let global_html_escape = obj
-            .get("encoder")
-            .and_then(|v| v.as_str())
-            .map(|e| e.eq_ignore_ascii_case("html"))
-            .unwrap_or(false);
-        let global_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let global_scanner = parse_scanner(obj.get("boundary_scanner"), global_type)?;
-        let global_max_scan = obj
-            .get("boundary_max_scan")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as usize)
-            .unwrap_or(if global_scanner == BoundaryScanner::Sentence {
-                global_frag_size
-            } else {
-                20
-            });
-        let global_boundary_chars = obj
-            .get("boundary_chars")
-            .and_then(|v| v.as_str())
-            .unwrap_or(".,!? \t\n")
-            .to_string();
-        let global_max_offset = obj
-            .get("max_analyzed_offset")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1_000_000) as usize;
-
         let fields_obj = obj
             .get("fields")
-            .and_then(|v| v.as_object())
+            .and_then(Value::as_object)
             .ok_or_else(|| AppError::Invalid("highlight requires 'fields' object".into()))?;
+        let defaults = HighlightOptions::deserialize(raw)?;
+        let plain = defaults
+            .style
+            .is_some_and(|s| s.eq_ignore_ascii_case("plain"));
+        let pre = defaults
+            .pre_tags
+            .as_ref()
+            .and_then(Tags::first)
+            .unwrap_or(if plain { "" } else { "<em>" });
+        let post = defaults
+            .post_tags
+            .as_ref()
+            .and_then(Tags::first)
+            .unwrap_or(if plain { "" } else { "</em>" });
+        let html_escape = defaults
+            .encoder
+            .is_some_and(|s| s.eq_ignore_ascii_case("html"));
+        let hl_type = defaults.highlighter.unwrap_or_default();
+        let scanner = parse_scanner(defaults.boundary_scanner, hl_type)?;
+        let size = defaults.fragment_size().unwrap_or(150);
+        let max_scan =
+            defaults
+                .boundary_max_scan
+                .unwrap_or(if scanner == BoundaryScanner::Sentence {
+                    size
+                } else {
+                    20
+                });
 
         let mut fields = BTreeMap::new();
-        for (fname, fval) in fields_obj {
-            let fobj = fval.as_object();
-            let pre_tag = fobj
-                .and_then(|o| o.get("pre_tags"))
-                .map(|v| extract_tag(Some(v), &global_pre))
-                .unwrap_or_else(|| global_pre.clone());
-            let post_tag = fobj
-                .and_then(|o| o.get("post_tags"))
-                .map(|v| extract_tag(Some(v), &global_post))
-                .unwrap_or_else(|| global_post.clone());
-            let fragment_size = fobj
-                .and_then(|o| o.get("fragment_size"))
-                .and_then(|v| v.as_u64())
-                .map(|v| v.clamp(1, 4000) as usize)
-                .unwrap_or(global_frag_size);
-            let number_of_fragments = fobj
-                .and_then(|o| o.get("number_of_fragments"))
-                .and_then(|v| v.as_u64())
-                .map(|v| v.clamp(1, 20) as usize)
-                .unwrap_or(global_num_frags);
-            let boundary_scanner = match fobj.and_then(|o| o.get("boundary_scanner")) {
-                Some(v) => parse_scanner(Some(v), global_type)?,
-                None => global_scanner,
+        for (name, value) in fields_obj {
+            let opts = if value.is_object() {
+                HighlightOptions::deserialize(value)?
+            } else {
+                HighlightOptions::default()
             };
-            let boundary_max_scan = fobj
-                .and_then(|o| o.get("boundary_max_scan"))
-                .and_then(|v| v.as_u64())
-                .map(|v| v as usize)
-                .unwrap_or(global_max_scan);
-            let boundary_chars = fobj
-                .and_then(|o| o.get("boundary_chars"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| global_boundary_chars.clone());
-            let max_analyzed_offset = fobj
-                .and_then(|o| o.get("max_analyzed_offset"))
-                .and_then(|v| v.as_u64())
-                .map(|v| v as usize)
-                .unwrap_or(global_max_offset);
-
             fields.insert(
-                fname.clone(),
+                name.clone(),
                 HighlightFieldConfig {
-                    pre_tag,
-                    post_tag,
-                    fragment_size,
-                    number_of_fragments,
-                    boundary_scanner,
-                    boundary_max_scan,
-                    boundary_chars,
-                    html_escape: global_html_escape,
-                    max_analyzed_offset,
+                    pre_tag: opts
+                        .pre_tags
+                        .as_ref()
+                        .and_then(Tags::first)
+                        .unwrap_or(pre)
+                        .to_owned(),
+                    post_tag: opts
+                        .post_tags
+                        .as_ref()
+                        .and_then(Tags::first)
+                        .unwrap_or(post)
+                        .to_owned(),
+                    fragment_size: opts.fragment_size().unwrap_or(size),
+                    number_of_fragments: opts
+                        .number_of_fragments
+                        .or(defaults.number_of_fragments)
+                        .unwrap_or(3)
+                        .clamp(1, 20),
+                    boundary_scanner: match opts.boundary_scanner {
+                        Some(s) => parse_scanner(Some(s), hl_type)?,
+                        None => scanner,
+                    },
+                    boundary_max_scan: opts.boundary_max_scan.unwrap_or(max_scan),
+                    boundary_chars: opts
+                        .boundary_chars
+                        .or(defaults.boundary_chars)
+                        .unwrap_or(".,!? \t\n")
+                        .to_owned(),
+                    html_escape,
+                    max_analyzed_offset: opts
+                        .offset()
+                        .or_else(|| defaults.offset())
+                        .unwrap_or(1_000_000),
                 },
             );
         }
-
         Ok(Self { fields })
     }
 
@@ -175,20 +191,8 @@ impl HighlightRequest {
     }
 }
 
-fn extract_tag(v: Option<&Value>, default: &str) -> String {
+fn parse_scanner(v: Option<&str>, hl_type: &str) -> Result<BoundaryScanner> {
     match v {
-        Some(Value::Array(arr)) => arr
-            .first()
-            .and_then(|x| x.as_str())
-            .unwrap_or(default)
-            .to_string(),
-        Some(Value::String(s)) => s.clone(),
-        _ => default.to_string(),
-    }
-}
-
-fn parse_scanner(v: Option<&Value>, hl_type: &str) -> Result<BoundaryScanner> {
-    match v.and_then(|x| x.as_str()) {
         Some(s) => match s.to_ascii_lowercase().as_str() {
             "sentence" => Ok(BoundaryScanner::Sentence),
             "word" => Ok(BoundaryScanner::Word),
@@ -429,13 +433,7 @@ fn mark_phrase_matches(tokens: &[TokSpan], phrase: &HighlightPhrase, marked: &mu
         for j in 1..m {
             let remaining = phrase.slop.saturating_sub(gaps_used);
             let max_pos = (prev + 1 + remaining).min(tokens.len().saturating_sub(1));
-            let mut found = None;
-            for cand in (prev + 1)..=max_pos {
-                if term_matches(&tokens[cand].lower, j) {
-                    found = Some(cand);
-                    break;
-                }
-            }
+            let found = ((prev + 1)..=max_pos).find(|&cand| term_matches(&tokens[cand].lower, j));
             if let Some(next_pos) = found {
                 gaps_used += next_pos - prev - 1;
                 prev = next_pos;
@@ -480,26 +478,18 @@ fn mark_phrase_matches(tokens: &[TokSpan], phrase: &HighlightPhrase, marked: &mu
                     continue;
                 }
                 let win_end = (anchor + window_span).min(tokens.len());
-                let mut chosen = vec![usize::MAX; m];
+                let mut chosen = Vec::with_capacity(m);
                 let mut used = vec![false; win_end - anchor];
-                let mut ok = true;
                 for j in 0..m {
-                    let mut best = None;
-                    for p in anchor..win_end {
-                        if !used[p - anchor] && term_matches(&tokens[p].lower, j) {
-                            best = Some(p);
-                            break;
-                        }
-                    }
-                    if let Some(p) = best {
-                        chosen[j] = p;
-                        used[p - anchor] = true;
-                    } else {
-                        ok = false;
+                    let Some(p) = (anchor..win_end)
+                        .find(|&p| !used[p - anchor] && term_matches(&tokens[p].lower, j))
+                    else {
                         break;
-                    }
+                    };
+                    chosen.push(p);
+                    used[p - anchor] = true;
                 }
-                if ok {
+                if chosen.len() == m {
                     let min_p = *chosen.iter().min().unwrap();
                     let max_p = *chosen.iter().max().unwrap();
                     let gaps = (max_p - min_p + 1).saturating_sub(m);
@@ -607,7 +597,7 @@ fn snap_start_sentence(text: &str, pos: usize, max_scan: usize) -> usize {
     }
     let lo = floor_char_boundary(text, pos.saturating_sub(max_scan));
     let slice = &text[lo..pos];
-    if let Some(rel) = slice.rfind(|c| matches!(c, '.' | '!' | '?' | '\n')) {
+    if let Some(rel) = slice.rfind(['.', '!', '?', '\n']) {
         let mut next = lo + rel + text[lo + rel..].chars().next().map_or(1, |c| c.len_utf8());
         while next < text.len() && text[next..].starts_with(char::is_whitespace) {
             next += text[next..].chars().next().map_or(1, |c| c.len_utf8());
@@ -623,7 +613,7 @@ fn snap_end_sentence(text: &str, pos: usize, max_scan: usize) -> usize {
     }
     let hi = ceil_char_boundary(text, (pos + max_scan).min(text.len()));
     let slice = &text[pos..hi];
-    if let Some(rel) = slice.find(|c| matches!(c, '.' | '!' | '?' | '\n')) {
+    if let Some(rel) = slice.find(['.', '!', '?', '\n']) {
         let ch_len = slice[rel..].chars().next().map_or(1, |c| c.len_utf8());
         return pos + rel + ch_len;
     }
@@ -743,6 +733,31 @@ fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn field_options_inherit_defaults_and_override_tags_and_limits() {
+        let req = HighlightRequest::from_es_value(&serde_json::json!({
+            "type": "unified",
+            "pre_tags": ["<u>"], "post_tags": "</u>",
+            "fragment_size": 80, "number_of_fragments": 7,
+            "fields": {
+                "title": {"pre_tags": "<b>", "number_of_fragments": 0},
+                "body": {"fragment_size": 9999, "boundary_scanner": "word"}
+            }
+        }))
+        .unwrap();
+        let title = &req.fields["title"];
+        assert_eq!(title.pre_tag, "<b>");
+        assert_eq!(title.post_tag, "</u>");
+        assert_eq!(title.number_of_fragments, 1);
+        assert_eq!(title.fragment_size, 80);
+        assert_eq!(title.boundary_scanner, BoundaryScanner::Sentence);
+        let body = &req.fields["body"];
+        assert_eq!(body.pre_tag, "<u>");
+        assert_eq!(body.number_of_fragments, 7);
+        assert_eq!(body.fragment_size, 4000);
+        assert_eq!(body.boundary_scanner, BoundaryScanner::Word);
+    }
 
     #[test]
     fn wildcard_backtracks_at_unicode_boundaries() {

@@ -1,9 +1,9 @@
-use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use super::json::DefaultJson;
 use crate::api::{split_index_names, SharedState};
 use crate::engine::schema::parse_es_duration;
 use crate::error::{AppError, Result};
@@ -21,7 +21,8 @@ pub struct SearchQueryParams {
 }
 
 #[derive(Debug, Deserialize, Default)]
-pub struct ScrollQueryParams {
+#[serde(deny_unknown_fields)]
+pub struct ScrollBody {
     pub scroll: Option<String>,
     pub scroll_id: Option<String>,
 }
@@ -29,10 +30,13 @@ pub struct ScrollQueryParams {
 pub async fn search_all(
     State(state): State<SharedState>,
     Query(params): Query<SearchQueryParams>,
-    body: Bytes,
+    DefaultJson(body): DefaultJson<Map<String, Value>>,
 ) -> Result<Json<Value>> {
-    let req = merge_search_body(params, &body)?;
-    let resp = state.engine.search_es(&[], &req).await?;
+    let (req, scroll) = merge_search_body(params, body)?;
+    let resp = state
+        .engine
+        .search_es_with_scroll(&[], &req, scroll.as_deref())
+        .await?;
     state.metrics.record_search(&[]);
     Ok(Json(resp))
 }
@@ -41,201 +45,142 @@ pub async fn search_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
     Query(params): Query<SearchQueryParams>,
-    body: Bytes,
+    DefaultJson(body): DefaultJson<Map<String, Value>>,
 ) -> Result<Json<Value>> {
     let names = split_index_names(&index);
-    let req = merge_search_body(params, &body)?;
-    let resp = state.engine.search_es(&names, &req).await?;
+    let (req, scroll) = merge_search_body(params, body)?;
+    let resp = state
+        .engine
+        .search_es_with_scroll(&names, &req, scroll.as_deref())
+        .await?;
     state.metrics.record_search(&names);
     Ok(Json(resp))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ScrollQueryParams {
+    scroll: Option<String>,
+    scroll_id: Option<String>,
 }
 
 pub async fn continue_scroll(
     State(state): State<SharedState>,
     Query(params): Query<ScrollQueryParams>,
-    body: Bytes,
+    DefaultJson(body): DefaultJson<ScrollBody>,
 ) -> Result<Json<Value>> {
-    let obj = if body.is_empty() {
-        Map::new()
-    } else {
-        let v: Value = serde_json::from_slice(&body)?;
-        v.as_object()
-            .cloned()
-            .ok_or_else(|| AppError::Invalid("scroll body must be a JSON object".into()))?
-    };
-
-    for k in obj.keys() {
-        if k != "scroll_id" && k != "scroll" {
-            return Err(AppError::Invalid(format!(
-                "scroll: unsupported option '{k}'"
-            )));
-        }
-    }
-
-    let mut scroll_id = match obj.get("scroll_id").filter(|v| !v.is_null()) {
-        Some(v) => v
-            .as_str()
-            .ok_or_else(|| AppError::Invalid("scroll_id must be a string".into()))?
-            .trim()
-            .to_string(),
-        None => String::new(),
-    };
-    if let Some(q_id) = params.scroll_id {
-        scroll_id = q_id.trim().to_string();
-    }
-    if scroll_id.is_empty() {
-        return Err(AppError::Invalid("scroll_id is required".into()));
-    }
-
-    let mut ttl = match obj.get("scroll").filter(|v| !v.is_null()) {
-        Some(Value::String(s)) => Some(parse_es_duration(s)?),
-        Some(_) => return Err(AppError::Invalid("scroll must be a duration string".into())),
-        None => None,
-    };
-    if let Some(q_scroll) = params.scroll {
-        ttl = Some(parse_es_duration(&q_scroll)?);
-    }
-
-    let resp = state.engine.continue_scroll(&scroll_id, ttl).await?;
+    let id = params.scroll_id.or(body.scroll_id);
+    let id = id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| AppError::Invalid("scroll_id is required".into()))?;
+    let ttl = body.scroll.as_deref().map(parse_es_duration).transpose()?;
+    let ttl = params
+        .scroll
+        .as_deref()
+        .map(parse_es_duration)
+        .transpose()?
+        .or(ttl);
+    let resp = state.engine.continue_scroll(id, ttl).await?;
     state.metrics.record_search(&[]);
     Ok(Json(resp))
 }
 
-pub async fn clear_scroll(State(state): State<SharedState>, body: Bytes) -> Result<Json<Value>> {
-    clear_scroll_inner(state, None, body).await
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ScrollIds {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ClearScroll {
+    scroll_id: Option<ScrollIds>,
+}
+
+pub async fn clear_scroll(
+    State(state): State<SharedState>,
+    DefaultJson(body): DefaultJson<ClearScroll>,
+) -> Result<Json<Value>> {
+    clear_scroll_inner(&state, None, body)
 }
 
 pub async fn clear_scroll_by_id(
     State(state): State<SharedState>,
     Path(scroll_id): Path<String>,
-    body: Bytes,
+    DefaultJson(body): DefaultJson<ClearScroll>,
 ) -> Result<Json<Value>> {
-    clear_scroll_inner(state, Some(scroll_id), body).await
+    clear_scroll_inner(&state, Some(&scroll_id), body)
 }
 
-async fn clear_scroll_inner(
-    state: SharedState,
-    path_id: Option<String>,
-    body: Bytes,
+fn clear_scroll_inner(
+    state: &SharedState,
+    path: Option<&str>,
+    body: ClearScroll,
 ) -> Result<Json<Value>> {
-    let mut ids: Vec<String> = Vec::new();
-    let mut all = false;
-
-    if let Some(pid) = path_id {
-        let trimmed = pid.trim();
-        if trimmed == "_all" {
-            all = true;
-        } else if !trimmed.is_empty() {
-            for part in trimmed.split(',') {
-                let p = part.trim();
-                if p.is_empty() {
-                    return Err(AppError::Invalid("scroll_id contains an empty entry".into()));
-                }
-                if p == "_all" {
-                    all = true;
-                } else {
-                    ids.push(p.to_string());
-                }
-            }
+    let mut ids = match body.scroll_id {
+        Some(ScrollIds::One(id)) => vec![id],
+        Some(ScrollIds::Many(ids)) if ids.is_empty() => {
+            return Err(AppError::Invalid(
+                "scroll_id array must not be empty".into(),
+            ));
         }
+        Some(ScrollIds::Many(ids)) => ids,
+        None => Vec::new(),
+    };
+    if let Some(path) = path.map(str::trim).filter(|s| !s.is_empty()) {
+        ids.extend(path.split(',').map(str::to_owned));
     }
-
-    if !body.is_empty() {
-        let v: Value = serde_json::from_slice(&body)?;
-        let obj = v
-            .as_object()
-            .ok_or_else(|| AppError::Invalid("clear_scroll body must be an object".into()))?;
-        for k in obj.keys() {
-            if k != "scroll_id" {
-                return Err(AppError::Invalid(format!(
-                    "clear_scroll: unsupported option '{k}'"
-                )));
-            }
-        }
-        if let Some(raw) = obj.get("scroll_id").filter(|v| !v.is_null()) {
-            match raw {
-                Value::String(s) => {
-                    let t = s.trim();
-                    if t.is_empty() {
-                        return Err(AppError::Invalid("scroll_id must not be empty".into()));
-                    }
-                    if t == "_all" {
-                        all = true;
-                    } else {
-                        ids.push(t.to_string());
-                    }
-                }
-                Value::Array(arr) => {
-                    if arr.is_empty() {
-                        return Err(AppError::Invalid(
-                            "scroll_id array must not be empty".into(),
-                        ));
-                    }
-                    for item in arr {
-                        let s = item
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .ok_or_else(|| {
-                                AppError::Invalid(
-                                    "scroll_id array entries must be non-empty strings".into(),
-                                )
-                            })?;
-                        if s == "_all" {
-                            all = true;
-                        } else {
-                            ids.push(s.to_string());
-                        }
-                    }
-                }
-                _ => {
-                    return Err(AppError::Invalid(
-                        "scroll_id must be a string or array of strings".into(),
-                    ));
-                }
-            }
-        }
-    }
-
-    if !all && ids.is_empty() {
+    if ids.is_empty() {
         return Err(AppError::Invalid("scroll_id is required".into()));
     }
-
-    let (freed, found) = state.engine.clear_scroll(&ids, all);
-    if !all && !found {
-        return Err(AppError::ScrollNotFound);
+    for id in &mut ids {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Invalid("scroll_id must not be empty".into()));
+        }
+        if trimmed.len() != id.len() {
+            *id = trimmed.to_owned();
+        }
     }
-    Ok(Json(json!({
-        "succeeded": true,
-        "num_freed": freed
-    })))
+    let freed = state
+        .engine
+        .clear_scroll(&ids, ids.iter().any(|id| id == "_all"))?;
+    Ok(Json(json!({"succeeded": true, "num_freed": freed})))
 }
 
-pub async fn count_all(State(state): State<SharedState>, body: Bytes) -> Result<Json<Value>> {
-    execute_count(state, &[], &body).await
+#[derive(Default, Deserialize)]
+pub(super) struct CountRequest {
+    query: Option<Value>,
+}
+
+pub async fn count_all(
+    State(state): State<SharedState>,
+    DefaultJson(body): DefaultJson<CountRequest>,
+) -> Result<Json<Value>> {
+    execute_count(state, &[], body).await
 }
 
 pub async fn count_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-    body: Bytes,
+    DefaultJson(body): DefaultJson<CountRequest>,
 ) -> Result<Json<Value>> {
     let names = split_index_names(&index);
-    execute_count(state, &names, &body).await
+    execute_count(state, &names, body).await
 }
 
-async fn execute_count(state: SharedState, names: &[String], body: &Bytes) -> Result<Json<Value>> {
-    let parsed: Option<Value> = if body.is_empty() {
-        None
-    } else {
-        let v: Value = serde_json::from_slice(body)?;
-        v.get("query").cloned()
-    };
+async fn execute_count(
+    state: SharedState,
+    names: &[String],
+    body: CountRequest,
+) -> Result<Json<Value>> {
     let resolved = state.engine.resolve_index_names(names).await?;
     let mut total = 0u64;
     for name in &resolved {
         let managed = state.engine.get_index(name).await?;
-        total += managed.count(parsed.as_ref()).await?;
+        total += managed.count(body.query.as_ref()).await?;
     }
     Ok(Json(json!({
         "count": total,
@@ -248,14 +193,10 @@ async fn execute_count(state: SharedState, names: &[String], body: &Bytes) -> Re
     })))
 }
 
-fn merge_search_body(params: SearchQueryParams, body: &Bytes) -> Result<Value> {
-    let mut obj = if body.is_empty() {
-        Map::new()
-    } else {
-        let v: Value = serde_json::from_slice(body)?;
-        v.as_object().cloned().unwrap_or_default()
-    };
-
+fn merge_search_body(
+    params: SearchQueryParams,
+    mut obj: Map<String, Value>,
+) -> Result<(Value, Option<String>)> {
     if let Some(q) = params.q {
         obj.insert(
             "query".into(),
@@ -307,9 +248,5 @@ fn merge_search_body(params: SearchQueryParams, body: &Bytes) -> Result<Value> {
     if let Some(t) = params.timeout {
         obj.insert("timeout".into(), Value::String(t));
     }
-    if let Some(scroll) = params.scroll {
-        obj.insert("_scroll_ttl".into(), Value::String(scroll));
-    }
-
-    Ok(Value::Object(obj))
+    Ok((Value::Object(obj), params.scroll))
 }

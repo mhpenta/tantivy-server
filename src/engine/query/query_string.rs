@@ -752,7 +752,7 @@ impl<'a> QsParser<'a> {
 
         match spec.kind {
             FieldKind::Text => {
-                let analyzer = spec.analyzer.as_deref().unwrap_or("standard");
+                let analyzer = spec.analyzer.unwrap_or_default().as_str();
                 let toks = analyze_terms(self.index, analyzer, text);
                 if toks.is_empty() {
                     return Ok(Box::new(EmptyQuery));
@@ -814,7 +814,7 @@ impl<'a> QsParser<'a> {
 
             let q: Box<dyn Query> = match spec.kind {
                 FieldKind::Text => {
-                    let analyzer = spec.analyzer.as_deref().unwrap_or("standard");
+                    let analyzer = spec.analyzer.unwrap_or_default().as_str();
                     let toks = analyze_terms(self.index, analyzer, phrase_text);
                     if toks.is_empty() {
                         Box::new(EmptyQuery)

@@ -40,7 +40,9 @@ async fn setup() -> (tempfile::TempDir, Arc<Engine>, Arc<BackupManager>) {
         temp_dir: dir.path().join("tmp").display().to_string(),
         ..Default::default()
     };
-    let manager = BackupManager::new(cfg, engine.clone(), Arc::new(Metrics::new())).unwrap();
+    let manager = BackupManager::from_config(cfg, engine.clone(), Arc::new(Metrics::new()))
+        .unwrap()
+        .unwrap();
     (dir, engine, Arc::new(manager))
 }
 
@@ -107,7 +109,7 @@ async fn shutdown_drains_snapshots_and_prevents_new_operations() {
     timeout(LIMIT, stop).await.unwrap();
     assert_eq!(
         manager.snapshot_status("snap").await.unwrap().status,
-        "completed"
+        crate::backup::SnapshotState::Completed
     );
     assert!(matches!(
         manager.start_snapshot("next", Default::default()).await,
@@ -130,7 +132,9 @@ async fn dropped_restore_request_finishes_install_and_releases_admission() {
         .await
         .unwrap();
     timeout(LIMIT, async {
-        while manager.snapshot_status("snap").await.unwrap().status == "running" {
+        while manager.snapshot_status("snap").await.unwrap().status
+            == crate::backup::SnapshotState::Running
+        {
             tokio::task::yield_now().await;
         }
     })
@@ -435,8 +439,8 @@ async fn deleted_shard_cannot_be_registered_in_a_late_scroll() {
     let other = engine.get_index("other").await.unwrap();
     let gate = other.state.write().await;
     let names = ["idx".into(), "other".into()];
-    let body = json!({"_scroll_ttl":"1m","size":1});
-    let mut search = Box::pin(engine.search_es(&names, &body));
+    let body = json!({"size":1});
+    let mut search = Box::pin(engine.search_es_with_scroll(&names, &body, Some("1m")));
     assert!(poll!(&mut search).is_pending());
     engine.delete_index("idx").await.unwrap();
     drop(gate);
@@ -456,7 +460,10 @@ async fn abandoned_pause_reopens_writer_and_deleted_handles_stay_retired() {
     let mut reopen = Box::pin(idx.open());
     assert!(poll!(&mut reopen).is_pending());
     drop(paused);
-    assert_eq!(timeout(LIMIT, reopen).await.unwrap().unwrap().state, "open");
+    assert_eq!(
+        timeout(LIMIT, reopen).await.unwrap().unwrap().state,
+        super::IndexStatus::Open
+    );
     idx.put_document("doc", json!({}), false, RefreshPolicy::WaitFor)
         .await
         .unwrap();

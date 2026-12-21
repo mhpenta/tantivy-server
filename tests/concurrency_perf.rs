@@ -136,7 +136,7 @@ async fn build_multi_segment_filings_engine(
         .unwrap();
 
     let managed = engine.get_index("filings").await.unwrap();
-    let mut rng = Rng::new(0xC0FFEE_2026);
+    let mut rng = Rng::new(0x00C0_FFEE_2026);
     let mut doc_seq = 0usize;
 
     // Commit multiple batches chronologically so we get multiple segments where early segments

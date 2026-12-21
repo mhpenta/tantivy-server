@@ -21,30 +21,32 @@ fn test_app_with_backup(
     dir: &TempDir,
     backup_cfg: Option<BackupConfig>,
 ) -> (axum::Router, Arc<Engine>) {
-    let mut cfg = Config::default();
-    cfg.data = DataConfig {
-        dir: dir.path().to_string_lossy().to_string(),
-        required_file: String::new(),
-        expected_indexes: Vec::new(),
-    };
-    cfg.writer = WriterConfig {
-        heap_mb: 32,
-        num_threads: 1,
-        commit_interval_ms: 200,
-        group_commit_window_ms: 2,
+    let mut cfg = Config {
+        data: DataConfig {
+            dir: dir.path().to_string_lossy().to_string(),
+            required_file: String::new(),
+            expected_indexes: Vec::new(),
+        },
+        writer: WriterConfig {
+            heap_mb: 32,
+            num_threads: 1,
+            commit_interval_ms: 200,
+            group_commit_window_ms: 2,
+        },
+        ..Default::default()
     };
     if let Some(b) = backup_cfg {
         cfg.backup = b;
     }
     let metrics = Arc::new(Metrics::new());
     let engine = Arc::new(Engine::open(cfg.data.clone(), cfg.writer.clone()).expect("open engine"));
-    let snapshots = BackupManager::new(cfg.backup.clone(), Arc::clone(&engine), Arc::clone(&metrics))
-        .expect("init backup manager");
-    let snapshots = if snapshots.is_configured() {
-        Some(Arc::new(snapshots))
-    } else {
-        None
-    };
+    let snapshots = BackupManager::from_config(
+        cfg.backup.clone(),
+        Arc::clone(&engine),
+        Arc::clone(&metrics),
+    )
+    .expect("init backup manager")
+    .map(Arc::new);
     let router = build_router(AppState {
         engine: Arc::clone(&engine),
         config: Arc::new(cfg),
@@ -102,6 +104,125 @@ async fn send_raw(
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let json: Value = serde_json::from_slice(&bytes).unwrap();
     (status, json)
+}
+
+#[tokio::test]
+async fn typed_request_bodies_preserve_json_errors_and_scroll_boundaries() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+    let (status, _, _) = send_json(&app, Method::PUT, "/notes", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    for (method, path, body) in [
+        (Method::POST, "/notes/_update/1", json!({})),
+        (
+            Method::POST,
+            "/notes/_delete_by_query",
+            json!([{"match_all": {}}]),
+        ),
+        (
+            Method::POST,
+            "/_aliases",
+            json!({"actions": [{"add": {"index":"notes"}}]}),
+        ),
+        (
+            Method::POST,
+            "/_search/scroll",
+            json!({"scroll_id":"a", "extra":1}),
+        ),
+        (
+            Method::DELETE,
+            "/_search/scroll",
+            json!({"scroll_id": ["a", ""]}),
+        ),
+        (
+            Method::PATCH,
+            "/v1/indexes/notes/documents/1",
+            json!({"doc": {}, "unknown": true}),
+        ),
+        (Method::POST, "/v1/search", json!({"indexes": "notes"})),
+    ] {
+        let (status, error, _) = send_json(&app, method, path, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {error}");
+        assert_eq!(
+            error["error"]["type"], "parsing_exception",
+            "{path}: {error}"
+        );
+    }
+
+    let (status, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/_aliases",
+        Some(json!({
+            "actions": [{"add": {"index": "notes", "alias": "memo"}}]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/notes/_update/1?refresh=true",
+        Some(json!({
+            "doc": {"body":"hi", "tag":"private"}, "doc_as_upsert":true, "extra": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, res, _) = send_json(
+        &app,
+        Method::POST,
+        "/memo/_search",
+        Some(json!({
+            "_scroll_ttl":"1m", "_source":{"excludes":"tag"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(res["hits"]["hits"][0]["_source"], json!({"body":"hi"}));
+    assert!(res.get("_scroll_id").is_none());
+    assert_eq!(engine.active_scroll_count(), 0);
+    let (status, first, _) = send_json(&app, Method::GET, "/notes/_search?scroll=1m", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, clear, _) = send_json(
+        &app,
+        Method::DELETE,
+        "/_search/scroll",
+        Some(json!({"scroll_id":[first["_scroll_id"]]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(clear["num_freed"], 1);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn resolved_analyzers_and_index_states_keep_their_wire_names() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+    let body = json!({
+        "settings":{"analysis":{"analyzer":{"custom":{"tokenizer":"keyword", "filter":["lowercase"]}}}},
+        "mappings":{"properties":{"title":{"type":"text", "analyzer":"custom"}}}
+    });
+    let (status, created, _) = send_json(&app, Method::PUT, "/v1/indexes/notes", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["state"], "open");
+    assert_eq!(created["format_version"], 1);
+    assert!(created.get("aliases").is_none());
+    let (status, _, _) = send_json(&app, Method::POST, "/notes/_close", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, closed, _) = send_json(&app, Method::GET, "/v1/indexes/notes", None).await;
+    assert_eq!(closed["state"], "close");
+    let (status, _, _) = send_json(&app, Method::POST, "/notes/_open", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let index = engine.get_index("notes").await.unwrap();
+    let spec = index.schema.field_spec("title").unwrap();
+    assert_eq!(
+        serde_json::to_value(spec).unwrap()["analyzer"],
+        "keyword_lowercase"
+    );
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -418,17 +539,19 @@ async fn company_index_nested_lowercase_normalizer_and_phrase_prefix() {
 #[tokio::test]
 async fn auth_group_commit_lifecycle_and_track_total_hits_false() {
     let tmp = TempDir::new().unwrap();
-    let mut cfg = Config::default();
-    cfg.data = DataConfig {
-        dir: tmp.path().to_string_lossy().to_string(),
-        required_file: String::new(),
-        expected_indexes: vec!["docs".to_string()],
-    };
-    cfg.writer = WriterConfig {
-        heap_mb: 32,
-        num_threads: 2,
-        commit_interval_ms: 150,
-        group_commit_window_ms: 5,
+    let mut cfg = Config {
+        data: DataConfig {
+            dir: tmp.path().to_string_lossy().to_string(),
+            required_file: String::new(),
+            expected_indexes: vec!["docs".to_string()],
+        },
+        writer: WriterConfig {
+            heap_mb: 32,
+            num_threads: 2,
+            commit_interval_ms: 150,
+            group_commit_window_ms: 5,
+        },
+        ..Default::default()
     };
     cfg.auth.enabled = true;
     cfg.auth.api_keys = vec!["secondary".to_string(), "secret-token".to_string()];
@@ -669,6 +792,41 @@ async fn es_compat_function_score_min_score_and_multi_match_dismax() {
     let (status, b) = send_raw(&app, Method::POST, "/articles/_bulk?refresh=wait_for", bulk).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(b["errors"], false);
+
+    for (mode, expected) in [
+        ("first", 2.0),
+        ("multiply", 60.0),
+        ("sum", 32.0),
+        ("min", 2.0),
+        ("max", 30.0),
+        ("avg", 8.0),
+    ] {
+        let request = json!({
+            "query":{"function_score": {
+                "query": {"ids": {"values": ["new_normal"]}},
+                "functions": [
+                    {"filter": {"term": {"tag": "featured"}}, "weight": 100.0},
+                    {"weight": 2.0},
+                    {"field_value_factor": {"field": "popularity"}, "weight": 3.0}
+                ],
+                "score_mode":mode, "boost_mode":"replace"
+            }}
+        });
+        let (status, res, _) =
+            send_json(&app, Method::POST, "/articles/_search", Some(request)).await;
+        assert_eq!(status, StatusCode::OK, "{mode}: {res}");
+        assert_eq!(res["hits"]["hits"][0]["_score"], expected, "{mode}: {res}");
+    }
+
+    let req = json!({"track_total_hits": 1, "timeout": 10000, "_source": false,
+        "highlight": {"fields":{"body":{}}},
+        "query":{"match_phrase":{"body":{"query":"search engine", "slop":0}}}});
+    let (status, res, _) = send_json(&app, Method::POST, "/articles/_search", Some(req)).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["hits"]["total"], json!({"value":1, "relation":"gte"}));
+    let hit = &res["hits"]["hits"][0];
+    assert!(hit.get("_source").is_none());
+    assert!(hit["highlight"]["body"][0].is_string(), "{hit}");
 
     // 1. function_score: filter + weight + field_value_factor (log1p) + boost_mode: replace
     let fs_fvf = json!({
@@ -1590,7 +1748,11 @@ async fn structured_json_http_request_logging_is_flat_and_correlated() {
     let (app, engine) = test_app(&tmp);
 
     let capture = Capture::default();
-    let subscriber = tantivy_server::logging::build_subscriber("info", "json", capture.clone());
+    let subscriber = tantivy_server::logging::build_subscriber(
+        "info",
+        tantivy_server::config::LogFormat::Json,
+        capture.clone(),
+    );
 
     let req = Request::builder()
         .method(Method::GET)

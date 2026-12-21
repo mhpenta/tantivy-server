@@ -41,7 +41,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    tantivy_server::logging::init(&cfg.logging.level, &cfg.logging.format);
+    tantivy_server::logging::init(&cfg.logging.level, cfg.logging.format);
     tantivy_server::logging::install_panic_hook();
 
     match run(cfg).await {
@@ -72,12 +72,12 @@ async fn run(cfg: Config) -> Result<()> {
 async fn serve(cfg: Config, listener: TcpListener, engine: Arc<Engine>) -> Result<()> {
     let addr = listener.local_addr()?;
     let metrics = Arc::new(Metrics::new());
-    let manager = BackupManager::new(
+    let snapshots = BackupManager::from_config(
         cfg.backup.clone(),
         Arc::clone(&engine),
         Arc::clone(&metrics),
-    )?;
-    let snapshots = manager.is_configured().then(|| Arc::new(manager));
+    )?
+    .map(Arc::new);
     let mut scheduler = match &snapshots {
         Some(mgr) => BackupScheduler::start(&cfg.backup, Arc::clone(mgr))?,
         None => None,

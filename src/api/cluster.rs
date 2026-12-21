@@ -5,6 +5,7 @@ use axum::Json;
 use serde_json::{json, Map, Value};
 
 use crate::api::{split_index_names, SharedState};
+use crate::engine::index::IndexStatus;
 use crate::error::Result;
 
 pub async fn root(State(state): State<SharedState>) -> Json<Value> {
@@ -53,7 +54,10 @@ pub async fn health(State(state): State<SharedState>) -> impl IntoResponse {
 pub async fn cluster_health(State(state): State<SharedState>) -> Json<Value> {
     let (ready, _) = state.engine.health().await;
     let infos = state.engine.list_index_infos().await;
-    let open_count = infos.iter().filter(|i| i.state == "open").count();
+    let open_count = infos
+        .iter()
+        .filter(|i| i.state == IndexStatus::Open)
+        .count();
     Json(json!({
         "cluster_name": "tantivy-server",
         "status": if ready { "green" } else { "red" },
@@ -104,7 +108,7 @@ pub async fn cat_indices(State(state): State<SharedState>) -> Json<Value> {
         .into_iter()
         .map(|i| {
             json!({
-                "health": if i.state == "open" { "green" } else { "yellow" },
+                "health": if i.state == IndexStatus::Open { "green" } else { "yellow" },
                 "status": i.state,
                 "index": i.name,
                 "uuid": i.uuid,

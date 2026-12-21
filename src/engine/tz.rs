@@ -9,15 +9,13 @@ use crate::engine::schema::parse_date_value;
 use crate::error::{AppError, Result};
 
 /// A parsed timezone supporting UTC, fixed `±HH:MM` offsets, and IANA named
-/// timezones with full historical + future DST transitions loaded from system
-/// TZif (RFC 8536) zoneinfo files.
+/// timezones with full historical + future DST transitions from system TZif
+/// files or the bundled IANA database when zoneinfo is unavailable.
 #[derive(Debug, Clone)]
 pub enum TimeZone {
     Fixed(FixedOffset),
-    Iana(Arc<TzifZone>),
+    Iana(Arc<tz::TimeZone>),
 }
-
-pub type TzifZone = tz::TimeZone;
 
 static ZONE_CACHE: OnceLock<RwLock<HashMap<String, Arc<TimeZone>>>> = OnceLock::new();
 
@@ -73,9 +71,12 @@ impl TimeZone {
             }
         }
 
-        let data = load_zoneinfo_bytes(name)
+        let system = load_zoneinfo_bytes(name);
+        let data = system
+            .as_deref()
+            .or_else(|| bundled_zoneinfo(name))
             .ok_or_else(|| AppError::Invalid(format!("invalid time_zone '{name}'")))?;
-        let tzif = TzifZone::from_tz_data(&data)
+        let tzif = tz::TimeZone::from_tz_data(data)
             .map_err(|_| AppError::Invalid(format!("invalid time_zone '{name}'")))?;
         let tz = Arc::new(Self::Iana(Arc::new(tzif)));
 
@@ -332,8 +333,15 @@ pub fn format_es_date(ts_ms: i64, tz: &TimeZone, format: Option<&str>) -> Result
     Ok(dt.format(&fmt_out).to_string())
 }
 
-// Use the system timezone database and honor a custom TZDIR.
+// Keep case-sensitive IANA names even though tzdb also permits mixed case.
+fn bundled_zoneinfo(name: &str) -> Option<&'static [u8]> {
+    if tzdb::normalize_name(name)? != name {
+        return None;
+    }
+    tzdb::raw_tz_by_name(name)
+}
 
+/// Honor TZDIR before consulting the system timezone database.
 fn load_zoneinfo_bytes(name: &str) -> Option<Vec<u8>> {
     let mut dirs = Vec::new();
     if let Ok(tzdir) = std::env::var("TZDIR") {
@@ -375,6 +383,22 @@ mod tests {
         let ms = tz.local_ymd_hms_to_utc_ms(2024, 7, 1, 0, 0, 0).unwrap();
         let formatted = format_es_date(ms, &tz, None).unwrap();
         assert_eq!(formatted, "2024-07-01T00:00:00.000-04:00");
+    }
+
+    #[test]
+    fn bundled_zoneinfo_works_without_system_files() {
+        let zone =
+            tz::TimeZone::from_tz_data(bundled_zoneinfo("America/New_York").unwrap()).unwrap();
+        let ny = TimeZone::Iana(Arc::new(zone));
+        assert_eq!(
+            ny.offset_at_secs(1_704_067_200).local_minus_utc(),
+            -5 * 3600
+        );
+        assert_eq!(
+            ny.offset_at_secs(1_719_792_000).local_minus_utc(),
+            -4 * 3600
+        );
+        assert!(bundled_zoneinfo("america/NEW_YORK").is_none());
     }
 
     #[test]
@@ -434,8 +458,8 @@ mod tests {
 
     #[test]
     fn posix_footer_rules_are_checked_and_allow_zero_based_day_365() {
-        assert!(TzifZone::from_posix_tz("STD0DST,M13.1.0,M10.1.0").is_err());
-        let zone = TzifZone::from_posix_tz("STD0DST,90,365").unwrap();
+        assert!(tz::TimeZone::from_posix_tz("STD0DST,M13.1.0,M10.1.0").is_err());
+        let zone = tz::TimeZone::from_posix_tz("STD0DST,90,365").unwrap();
         let tz = TimeZone::Iana(Arc::new(zone));
         for year in [2024, 2025] {
             let day = NaiveDate::from_ymd_opt(year, 7, 1).unwrap();

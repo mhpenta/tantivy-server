@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime as ChronoDateTime, Utc};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tantivy::collector::{Collector, Count, SegmentCollector, TopDocs};
 use tantivy::query::{EnableScoring, Query};
@@ -306,50 +307,104 @@ impl SourceFilter {
                     .collect(),
                 excludes: Vec::new(),
             }),
-            Value::Object(obj) => {
-                let includes = obj
-                    .get("includes")
-                    .and_then(|x| x.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let excludes = obj
-                    .get("excludes")
-                    .and_then(|x| x.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Ok(SourceFilter::Filter { includes, excludes })
+            Value::Object(_) => {
+                #[derive(Deserialize)]
+                #[serde(untagged)]
+                enum PatternList {
+                    One(String),
+                    Many(Vec<String>),
+                }
+
+                impl PatternList {
+                    fn into_vec(self) -> Vec<String> {
+                        match self {
+                            Self::One(pattern) => vec![pattern],
+                            Self::Many(patterns) => patterns,
+                        }
+                    }
+                }
+
+                #[derive(Deserialize)]
+                struct Patterns {
+                    includes: Option<PatternList>,
+                    excludes: Option<PatternList>,
+                }
+                let Patterns { includes, excludes } = Patterns::deserialize(v)?;
+                Ok(SourceFilter::Filter {
+                    includes: includes.map(PatternList::into_vec).unwrap_or_default(),
+                    excludes: excludes.map(PatternList::into_vec).unwrap_or_default(),
+                })
             }
             _ => Err(AppError::Invalid("invalid _source parameter".into())),
         }
     }
 
-    pub fn apply(&self, source: Value) -> Option<Value> {
+    fn keeps(&self, key: &str) -> bool {
         match self {
-            SourceFilter::All => Some(source),
-            SourceFilter::None => None,
-            SourceFilter::Filter { includes, excludes } => {
-                let Value::Object(mut obj) = source else {
-                    return Some(source);
-                };
-                obj.retain(|key, _| {
-                    let included = includes.is_empty()
-                        || includes.iter().any(|p| {
-                            p.strip_prefix(key)
-                                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.'))
-                        });
-                    included && !excludes.iter().any(|p| p == key)
-                });
-                Some(Value::Object(obj))
+            Self::All => true,
+            Self::None => false,
+            Self::Filter { includes, excludes } => {
+                let included = includes.is_empty()
+                    || includes.iter().any(|pattern| {
+                        pattern
+                            .strip_prefix(key)
+                            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.'))
+                    });
+                included && !excludes.iter().any(|pattern| pattern == key)
             }
         }
+    }
+
+    pub fn apply(&self, mut source: Value) -> Option<Value> {
+        match self {
+            Self::None => return None,
+            Self::Filter { .. } => {
+                if let Some(obj) = source.as_object_mut() {
+                    obj.retain(|key, _| self.keeps(key));
+                }
+            }
+            Self::All => {}
+        }
+        Some(source)
+    }
+
+    // Without highlighting, skip excluded values while reading the stored JSON.
+    fn read_source(&self, raw: &str) -> serde_json::Result<Option<Value>> {
+        match self {
+            Self::None => Ok(None),
+            Self::All => serde_json::from_str(raw).map(Some),
+            Self::Filter { .. } => {
+                let mut de = serde_json::Deserializer::from_str(raw);
+                let filtered = serde::Deserializer::deserialize_map(&mut de, FilteredSource(self))?;
+                de.end()?;
+                Ok(Some(filtered))
+            }
+        }
+    }
+}
+
+struct FilteredSource<'a>(&'a SourceFilter);
+
+impl<'de> serde::de::Visitor<'de> for FilteredSource<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a stored JSON document")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(
+        self,
+        mut map: M,
+    ) -> std::result::Result<Value, M::Error> {
+        let mut out = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if self.0.keeps(&key) {
+                out.insert(key, map.next_value()?);
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(Value::Object(out))
     }
 }
 
@@ -659,30 +714,45 @@ pub fn run_search_with_executor<C: Collector>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn execute_single_index_hits(
-    searcher: &Searcher,
-    schema: &CompiledSchema,
-    index_name: &str,
-    query: &dyn Query,
-    from: usize,
-    size: usize,
-    track_total_hits: bool,
-    track_scores: bool,
-    force_scoring_for_filter: bool,
-    sort_specs: &[SortSpec],
-    has_explicit_sort: bool,
-    search_after: Option<&[SortValue]>,
-    source_filter: &SourceFilter,
-    hl_req: Option<&HighlightRequest>,
-    hl_spec: Option<&HighlightSpec>,
-    collapse: Option<&CollapseSpec>,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
+#[derive(Clone, Copy)]
+pub(super) struct HitContext<'a> {
+    pub(super) searcher: &'a Searcher,
+    pub(super) schema: &'a CompiledSchema,
+    pub(super) index_name: &'a str,
+    pub(super) source_filter: &'a SourceFilter,
+    pub(super) hl_req: Option<&'a HighlightRequest>,
+    pub(super) hl_spec: Option<&'a HighlightSpec>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SearchContext<'a> {
+    pub(super) hit: HitContext<'a>,
+    pub(super) query: &'a dyn Query,
+    pub(super) from: usize,
+    pub(super) size: usize,
+    pub(super) track_total_hits: bool,
+    pub(super) track_scores: bool,
+    pub(super) force_scoring_for_filter: bool,
+    pub(super) sort_specs: &'a [SortSpec],
+    pub(super) has_explicit_sort: bool,
+    pub(super) search_after: Option<&'a [SortValue]>,
+    pub(super) collapse: Option<&'a CollapseSpec>,
+    pub(super) fast_field_cache: Option<&'a Arc<FastFieldCache>>,
+}
+
+pub(super) fn execute_single_index_hits(
+    ctx: SearchContext<'_>,
 ) -> Result<(Vec<SearchHit>, u64, Option<f64>)> {
-    let (hits, total, max_score, _) = execute_single_index_hits_timed(
-        searcher,
-        schema,
-        index_name,
+    let (hits, total, max_score, _) = execute_single_index_hits_timed(ctx, None)?;
+    Ok((hits, total, max_score))
+}
+
+pub(super) fn execute_single_index_hits_timed(
+    ctx: SearchContext<'_>,
+    executor: Option<&Executor>,
+) -> Result<(Vec<SearchHit>, u64, Option<f64>, HitPhaseTimings)> {
+    let HitContext { searcher, .. } = ctx.hit;
+    let SearchContext {
         query,
         from,
         size,
@@ -692,56 +762,13 @@ pub fn execute_single_index_hits(
         sort_specs,
         has_explicit_sort,
         search_after,
-        source_filter,
-        hl_req,
-        hl_spec,
         collapse,
         fast_field_cache,
-        None,
-    )?;
-    Ok((hits, total, max_score))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn execute_single_index_hits_timed(
-    searcher: &Searcher,
-    schema: &CompiledSchema,
-    index_name: &str,
-    query: &dyn Query,
-    from: usize,
-    size: usize,
-    track_total_hits: bool,
-    track_scores: bool,
-    force_scoring_for_filter: bool,
-    sort_specs: &[SortSpec],
-    has_explicit_sort: bool,
-    search_after: Option<&[SortValue]>,
-    source_filter: &SourceFilter,
-    hl_req: Option<&HighlightRequest>,
-    hl_spec: Option<&HighlightSpec>,
-    collapse: Option<&CollapseSpec>,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
-    executor: Option<&Executor>,
-) -> Result<(Vec<SearchHit>, u64, Option<f64>, HitPhaseTimings)> {
+        ..
+    } = ctx;
     if let Some(col_spec) = collapse {
         let t0 = Instant::now();
-        let (hits, total, max_score) = execute_collapsed_single_index(
-            searcher,
-            schema,
-            index_name,
-            query,
-            from,
-            size,
-            track_scores,
-            force_scoring_for_filter,
-            sort_specs,
-            has_explicit_sort,
-            source_filter,
-            hl_req,
-            hl_spec,
-            col_spec,
-            fast_field_cache,
-        )?;
+        let (hits, total, max_score) = execute_collapsed_single_index(ctx, col_spec)?;
         let timings = HitPhaseTimings {
             search_ms: t0.elapsed().as_millis() as u64,
             hydrate_ms: 0,
@@ -807,15 +834,10 @@ pub fn execute_single_index_hits_timed(
                 None
             };
             hits.push(hydrate_hit(
-                searcher,
-                schema,
-                index_name,
+                ctx.hit,
                 addr,
                 Some(score as f64),
                 sort_out,
-                source_filter,
-                hl_req,
-                hl_spec,
                 None,
                 None,
             )?);
@@ -867,17 +889,7 @@ pub fn execute_single_index_hits_timed(
             None
         };
         hits.push(hydrate_hit(
-            searcher,
-            schema,
-            index_name,
-            cand.addr,
-            hit_score,
-            sort_out,
-            source_filter,
-            hl_req,
-            hl_spec,
-            None,
-            None,
+            ctx.hit, cand.addr, hit_score, sort_out, None, None,
         )?);
     }
     let hydrate_ms = t_hydrate.elapsed().as_millis() as u64;
@@ -893,24 +905,28 @@ pub fn execute_single_index_hits_timed(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_collapsed_single_index(
-    searcher: &Searcher,
-    schema: &CompiledSchema,
-    index_name: &str,
-    query: &dyn Query,
-    from: usize,
-    size: usize,
-    track_scores: bool,
-    force_scoring_for_filter: bool,
-    sort_specs: &[SortSpec],
-    has_explicit_sort: bool,
-    source_filter: &SourceFilter,
-    hl_req: Option<&HighlightRequest>,
-    hl_spec: Option<&HighlightSpec>,
+    ctx: SearchContext<'_>,
     collapse: &CollapseSpec,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
 ) -> Result<(Vec<SearchHit>, u64, Option<f64>)> {
+    let HitContext {
+        searcher,
+        schema,
+        index_name,
+        hl_spec,
+        ..
+    } = ctx.hit;
+    let SearchContext {
+        query,
+        from,
+        size,
+        track_scores,
+        force_scoring_for_filter,
+        sort_specs,
+        has_explicit_sort,
+        fast_field_cache,
+        ..
+    } = ctx;
     let any_inner_needs_score = collapse
         .inner_hits
         .iter()
@@ -948,7 +964,7 @@ fn execute_collapsed_single_index(
         let mut readers: Option<(SegmentSortReaders, SegmentCollapseReader)> = None;
 
         while doc != tantivy::TERMINATED {
-            if alive.map_or(true, |b| b.is_alive(doc)) {
+            if alive.is_none_or(|b| b.is_alive(doc)) {
                 let (sort_readers, col_reader) = match readers.as_ref() {
                     Some(pair) => pair,
                     None => readers.insert((
@@ -1055,15 +1071,10 @@ fn execute_collapsed_single_index(
         };
 
         hits.push(hydrate_hit(
-            searcher,
-            schema,
-            index_name,
+            ctx.hit,
             group.head_addr,
             hit_score,
             sort_out,
-            source_filter,
-            hl_req,
-            hl_spec,
             fields_map,
             inner_hits_map,
         )?);
@@ -1120,17 +1131,23 @@ fn build_inner_hits_for_group(
         } else {
             None
         };
-        let sort_out = if ih.has_explicit_sort { Some(keys) } else { None };
+        let sort_out = if ih.has_explicit_sort {
+            Some(keys)
+        } else {
+            None
+        };
         let h = hydrate_hit(
-            searcher,
-            schema,
-            index_name,
+            HitContext {
+                searcher,
+                schema,
+                index_name,
+                source_filter: &ih.source_filter,
+                hl_req: ih.highlight.as_ref(),
+                hl_spec,
+            },
             addr,
             hit_score,
             sort_out,
-            &ih.source_filter,
-            ih.highlight.as_ref(),
-            hl_spec,
             None,
             None,
         )?;
@@ -1666,20 +1683,22 @@ impl SegmentSortReaders {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn hydrate_hit(
-    searcher: &Searcher,
-    schema: &CompiledSchema,
-    index_name: &str,
+pub(super) fn hydrate_hit(
+    ctx: HitContext<'_>,
     addr: DocAddress,
     score: Option<f64>,
     sort: Option<Vec<SortValue>>,
-    source_filter: &SourceFilter,
-    hl_req: Option<&HighlightRequest>,
-    hl_spec: Option<&HighlightSpec>,
     fields: Option<Map<String, Value>>,
     inner_hits: Option<Map<String, Value>>,
 ) -> Result<SearchHit> {
+    let HitContext {
+        searcher,
+        schema,
+        index_name,
+        source_filter,
+        hl_req,
+        hl_spec,
+    } = ctx;
     let doc: TantivyDocument = searcher.doc(addr)?;
     let id = doc
         .get_first(schema.id_field)
@@ -1692,15 +1711,24 @@ pub(crate) fn hydrate_hit(
         .and_then(|v| v.as_str())
         .unwrap_or("{}");
 
-    let parsed_source: Value =
-        serde_json::from_str(raw_source).unwrap_or(Value::Object(Map::new()));
-
-    let highlight = match (hl_req, hl_spec) {
-        (Some(req), Some(spec)) => req.highlight_source(&parsed_source, spec),
-        _ => None,
+    let source_error = |err| {
+        AppError::Internal(format!(
+            "invalid stored source for {index_name}/{id}: {err}"
+        ))
     };
-
-    let filtered_source = source_filter.apply(parsed_source);
+    let (filtered_source, highlight) = match (hl_req, hl_spec) {
+        (Some(req), Some(spec)) => {
+            let source = serde_json::from_str(raw_source).map_err(source_error)?;
+            let highlight = req.highlight_source(&source, spec);
+            (source_filter.apply(source), highlight)
+        }
+        _ => (
+            source_filter
+                .read_source(raw_source)
+                .map_err(source_error)?,
+            None,
+        ),
+    };
 
     Ok(SearchHit {
         index: index_name.to_string(),
@@ -1730,9 +1758,27 @@ mod tests {
         };
         let source = json!({"f":1,"foo":{"bar":"value"},"baz":2,"foobar":3});
         let ptr = source["foo"]["bar"].as_str().unwrap().as_ptr();
+        let decoded = filter.read_source(&source.to_string()).unwrap().unwrap();
         let out = filter.apply(source).unwrap();
+        assert_eq!(decoded, out);
         assert_eq!(out, json!({"foo":{"bar":"value"}}));
         assert_eq!(out["foo"]["bar"].as_str().unwrap().as_ptr(), ptr);
+    }
+
+    #[test]
+    fn filtered_source_skips_nested_values_and_decodes_escaped_keys() {
+        let raw = r#"{"ignored":{"a":[1,2,{"x":true}]},"a\u002eb":"keep","other":false}"#;
+        let filter = SourceFilter::from_es(Some(&json!({"includes": "a.b"}))).unwrap();
+        assert_eq!(
+            filter.read_source(raw).unwrap(),
+            Some(json!({"a.b":"keep"}))
+        );
+        assert_eq!(SourceFilter::None.read_source(raw).unwrap(), None);
+        let filter = SourceFilter::from_es(Some(&json!({"excludes":["ignored","other"]}))).unwrap();
+        assert_eq!(
+            filter.read_source(raw).unwrap(),
+            Some(json!({"a.b":"keep"}))
+        );
     }
 
     #[test]
@@ -1799,27 +1845,29 @@ mod tests {
         let sort_specs =
             SortSpec::parse_es_sort(&json!([{"start_idx": {"order": "asc"}}]), &schema).unwrap();
 
+        let defaults = SearchContext {
+            hit: HitContext {
+                searcher: &searcher,
+                schema: &schema,
+                index_name: "filings",
+                source_filter: &SourceFilter::All,
+                hl_req: None,
+                hl_spec: None,
+            },
+            query: &EmptyQuery,
+            from: 0,
+            size: 10,
+            track_total_hits: true,
+            track_scores: false,
+            force_scoring_for_filter: false,
+            sort_specs: &sort_specs,
+            has_explicit_sort: true,
+            search_after: None,
+            collapse: None,
+            fast_field_cache: Some(&cache),
+        };
         // 1. EmptyQuery (0 matching docs across all 3 segments) must NOT open any fast-field column.
-        let (hits, total, _) = execute_single_index_hits(
-            &searcher,
-            &schema,
-            "filings",
-            &EmptyQuery,
-            0,
-            10,
-            true,
-            false,
-            false,
-            &sort_specs,
-            true,
-            None,
-            &SourceFilter::All,
-            None,
-            None,
-            None,
-            Some(&cache),
-        )
-        .unwrap();
+        let (hits, total, _) = execute_single_index_hits(defaults).unwrap();
         assert!(hits.is_empty());
         assert_eq!(total, 0);
         assert_eq!(cache.miss_count(), 0);
@@ -1828,26 +1876,16 @@ mod tests {
 
         // 2. Single-segment query (fid = 1001) must open ONLY the 1 matching segment.
         let fid_field = schema.field_handle("fid").unwrap();
-        let seg1_query = TermQuery::new(Term::from_field_i64(fid_field, 1001), IndexRecordOption::Basic);
-        let (hits, total, max_score) = execute_single_index_hits(
-            &searcher,
-            &schema,
-            "filings",
-            &seg1_query,
-            2,
-            5,
-            true,
-            false,
-            false,
-            &sort_specs,
-            true,
-            None,
-            &SourceFilter::All,
-            None,
-            None,
-            None,
-            Some(&cache),
-        )
+        let seg1_query = TermQuery::new(
+            Term::from_field_i64(fid_field, 1001),
+            IndexRecordOption::Basic,
+        );
+        let (hits, total, max_score) = execute_single_index_hits(SearchContext {
+            query: &seg1_query,
+            from: 2,
+            size: 5,
+            ..defaults
+        })
         .unwrap();
         assert_eq!(total, 20);
         assert!(max_score.is_none());
@@ -1866,25 +1904,12 @@ mod tests {
         assert_eq!(start_vals, vec![301, 401, 501, 601, 701]);
 
         // 3. Repeat same query -> 100% cache hit, 0 new misses.
-        let (hits2, total2, _) = execute_single_index_hits(
-            &searcher,
-            &schema,
-            "filings",
-            &seg1_query,
-            2,
-            5,
-            true,
-            false,
-            false,
-            &sort_specs,
-            true,
-            None,
-            &SourceFilter::All,
-            None,
-            None,
-            None,
-            Some(&cache),
-        )
+        let (hits2, total2, _) = execute_single_index_hits(SearchContext {
+            query: &seg1_query,
+            from: 2,
+            size: 5,
+            ..defaults
+        })
         .unwrap();
         assert_eq!(total2, 20);
         assert_eq!(hits2.len(), 5);
@@ -1892,25 +1917,11 @@ mod tests {
         assert_eq!(cache.hit_count(), 1);
 
         // 4. AllQuery matches all 3 segments -> 2 new misses (segs 0 & 2) + 1 hit (seg 1).
-        let (all_hits, all_total, _) = execute_single_index_hits(
-            &searcher,
-            &schema,
-            "filings",
-            &AllQuery,
-            0,
-            6,
-            true,
-            false,
-            false,
-            &sort_specs,
-            true,
-            None,
-            &SourceFilter::All,
-            None,
-            None,
-            None,
-            Some(&cache),
-        )
+        let (all_hits, all_total, _) = execute_single_index_hits(SearchContext {
+            query: &AllQuery,
+            size: 6,
+            ..defaults
+        })
         .unwrap();
         assert_eq!(all_total, 60);
         assert_eq!(cache.miss_count(), 3);
@@ -1927,25 +1938,12 @@ mod tests {
 
         // 5. search_after pagination across segments.
         let after = [SortValue::I64(200)];
-        let (after_hits, after_total, _) = execute_single_index_hits(
-            &searcher,
-            &schema,
-            "filings",
-            &AllQuery,
-            0,
-            4,
-            true,
-            false,
-            false,
-            &sort_specs,
-            true,
-            Some(&after),
-            &SourceFilter::All,
-            None,
-            None,
-            None,
-            Some(&cache),
-        )
+        let (after_hits, after_total, _) = execute_single_index_hits(SearchContext {
+            query: &AllQuery,
+            size: 4,
+            search_after: Some(&after),
+            ..defaults
+        })
         .unwrap();
         assert_eq!(after_total, 60);
         let after_vals: Vec<i64> = after_hits
@@ -1962,25 +1960,11 @@ mod tests {
 
         // 6. Collapse + sort also lazily skips non-matching segments and uses cache.
         let col_spec = CollapseSpec::from_es(&json!({"field": "cik"}), 10, &schema).unwrap();
-        let (col_hits, col_total, _) = execute_single_index_hits(
-            &searcher,
-            &schema,
-            "filings",
-            &seg1_query,
-            0,
-            10,
-            true,
-            false,
-            false,
-            &sort_specs,
-            true,
-            None,
-            &SourceFilter::All,
-            None,
-            None,
-            Some(&col_spec),
-            Some(&cache),
-        )
+        let (col_hits, col_total, _) = execute_single_index_hits(SearchContext {
+            query: &seg1_query,
+            collapse: Some(&col_spec),
+            ..defaults
+        })
         .unwrap();
         assert_eq!(col_total, 20);
         assert_eq!(col_hits.len(), 1);

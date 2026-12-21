@@ -1,17 +1,16 @@
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 
 use chrono::Utc;
+use serde::Deserialize;
 use serde_json::Value;
 use tantivy::columnar::Column;
 use tantivy::query::{AllQuery, EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
-use tantivy::{DateTime, DocId, DocSet, Index, Score, SegmentReader, TERMINATED};
+use tantivy::{DateTime, DocId, DocSet, Score, SegmentReader, TERMINATED};
 
 use crate::engine::fast_field_cache::FastFieldCache;
-use crate::engine::query::{compile_clause, HighlightSpec};
-use crate::engine::schema::{
-    parse_date_value, parse_es_duration, CompiledSchema, FieldKind,
-};
+use crate::engine::query::{compile_clause, CompileContext, HighlightSpec};
+use crate::engine::schema::{parse_date_value, parse_es_duration, CompiledSchema, FieldKind};
 use crate::error::{AppError, Result};
 
 /// Wraps any query and drops documents whose score is strictly less than `min_score`.
@@ -157,8 +156,11 @@ pub enum BoostMode {
     Min,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum FvfModifier {
+    #[default]
+    #[serde(alias = "")]
     None,
     Log,
     Log1p,
@@ -186,6 +188,32 @@ pub enum DecayKind {
     Linear,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum DecayOrigin {
+    I64(f64),
+    F64(f64),
+    DateNanos(i64),
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ScoreError {
+    #[error("function_score produced a non-finite score")]
+    NonFinite,
+    #[error(
+        "field_value_factor on '{field}': {modifier} requires value {constraint} (got {value})"
+    )]
+    InvalidInput {
+        field: String,
+        modifier: &'static str,
+        constraint: &'static str,
+        value: f64,
+    },
+    #[error("field_value_factor on '{field}': reciprocal requires non-zero value")]
+    ZeroReciprocal { field: String },
+}
+
+type ScoreResult<T> = std::result::Result<T, ScoreError>;
+
 #[derive(Debug, Clone)]
 pub enum ScoreFuncSpec {
     WeightOnly,
@@ -199,9 +227,7 @@ pub enum ScoreFuncSpec {
     Decay {
         decay_kind: DecayKind,
         field: String,
-        field_kind: FieldKind,
-        origin_num: f64,
-        origin_ns: i64,
+        origin: DecayOrigin,
         offset: f64,
         decay_const: f64,
         mv_mode: MultiValueMode,
@@ -243,7 +269,7 @@ pub struct FunctionScoreQuery {
     max_boost: Option<f64>,
     min_score: Option<f64>,
     boost: f64,
-    runtime_error: Arc<Mutex<Option<String>>>,
+    runtime_error: Arc<OnceLock<String>>,
     fast_field_cache: Option<Arc<FastFieldCache>>,
 }
 
@@ -272,7 +298,11 @@ impl Query for FunctionScoreQuery {
                 Some(fq) => Some(fq.weight(enable_scoring)?),
                 None => None,
             };
-            func_weights.push((fw, f.weight, f.spec.clone()));
+            func_weights.push(WeightedFunction {
+                filter: fw,
+                weight: f.weight,
+                spec: f.spec.clone(),
+            });
         }
         Ok(Box::new(FunctionScoreWeight {
             inner: inner_weight,
@@ -288,15 +318,21 @@ impl Query for FunctionScoreQuery {
     }
 }
 
+struct WeightedFunction {
+    filter: Option<Box<dyn Weight>>,
+    weight: f64,
+    spec: ScoreFuncSpec,
+}
+
 struct FunctionScoreWeight {
     inner: Box<dyn Weight>,
-    funcs: Vec<(Option<Box<dyn Weight>>, f64, ScoreFuncSpec)>,
+    funcs: Vec<WeightedFunction>,
     score_mode: ScoreMode,
     boost_mode: BoostMode,
     max_boost: Option<f64>,
     min_score: Option<f64>,
     boost: f64,
-    runtime_error: Arc<Mutex<Option<String>>>,
+    runtime_error: Arc<OnceLock<String>>,
     fast_field_cache: Option<Arc<FastFieldCache>>,
 }
 
@@ -323,7 +359,12 @@ impl Weight for FunctionScoreWeight {
         let ff = reader.fast_fields();
         let cache = self.fast_field_cache.as_deref();
         let mut seg_funcs = Vec::with_capacity(self.funcs.len());
-        for (fw, weight, spec) in &self.funcs {
+        for WeightedFunction {
+            filter: fw,
+            weight,
+            spec,
+        } in &self.funcs
+        {
             let filter = match fw {
                 Some(w) => Some(w.scorer(reader, 1.0)?),
                 None => None,
@@ -341,22 +382,19 @@ impl Weight for FunctionScoreWeight {
                     }),
                     _ => FastCol::None,
                 },
-                ScoreFuncSpec::Decay {
-                    field, field_kind, ..
-                } => match field_kind {
-                    FieldKind::I64 => FastCol::I64(match cache {
+                ScoreFuncSpec::Decay { field, origin, .. } => match origin {
+                    DecayOrigin::I64(_) => FastCol::I64(match cache {
                         Some(c) => c.get_i64(reader, field),
                         None => ff.i64(field).ok(),
                     }),
-                    FieldKind::F64 => FastCol::F64(match cache {
+                    DecayOrigin::F64(_) => FastCol::F64(match cache {
                         Some(c) => c.get_f64(reader, field),
                         None => ff.f64(field).ok(),
                     }),
-                    FieldKind::Date => FastCol::Date(match cache {
+                    DecayOrigin::DateNanos(_) => FastCol::Date(match cache {
                         Some(c) => c.get_date(reader, field),
                         None => ff.date(field).ok(),
                     }),
-                    _ => FastCol::None,
                 },
             };
             seg_funcs.push(CompiledSegmentFunc {
@@ -378,7 +416,6 @@ impl Weight for FunctionScoreWeight {
             runtime_error: Arc::clone(&self.runtime_error),
             current_doc: TERMINATED,
             current_score: 0.0,
-            matched_buf: Vec::with_capacity(self.funcs.len()),
         };
         scorer.align_current();
         Ok(Box::new(scorer))
@@ -403,19 +440,14 @@ struct FunctionScoreScorer {
     max_boost: Option<f64>,
     min_score: Option<f64>,
     boost: f64,
-    runtime_error: Arc<Mutex<Option<String>>>,
+    runtime_error: Arc<OnceLock<String>>,
     current_doc: DocId,
     current_score: Score,
-    matched_buf: Vec<usize>,
 }
 
 impl FunctionScoreScorer {
     fn record_error(&self, msg: String) {
-        if let Ok(mut guard) = self.runtime_error.lock() {
-            if guard.is_none() {
-                *guard = Some(msg);
-            }
-        }
+        let _ = self.runtime_error.set(msg);
     }
 
     fn align_current(&mut self) {
@@ -432,7 +464,7 @@ impl FunctionScoreScorer {
                     doc = self.inner.advance();
                 }
                 Err(msg) => {
-                    self.record_error(msg);
+                    self.record_error(msg.to_string());
                     self.current_doc = TERMINATED;
                     self.current_score = 0.0;
                     return;
@@ -443,47 +475,19 @@ impl FunctionScoreScorer {
         self.current_score = 0.0;
     }
 
-    fn eval_doc(&mut self, doc: DocId, base_score: f64) -> std::result::Result<Option<f64>, String> {
-        self.matched_buf.clear();
-        for (i, func) in self.funcs.iter_mut().enumerate() {
-            let matches = match &mut func.filter {
-                None => true,
-                Some(fs) => {
-                    let cur = fs.doc();
-                    if cur == TERMINATED {
-                        false
-                    } else if cur == doc {
-                        true
-                    } else if cur > doc {
-                        false
-                    } else {
-                        fs.seek(doc) == doc
-                    }
+    fn eval_doc(&mut self, doc: DocId, base_score: f64) -> ScoreResult<Option<f64>> {
+        let mut final_score = match self.combine_functions(doc)? {
+            None => base_score,
+            Some(mut score) => {
+                if let Some(cap) = self.max_boost.filter(|&cap| score > cap) {
+                    score = cap;
                 }
-            };
-            if matches {
-                self.matched_buf.push(i);
-                if self.score_mode == ScoreMode::First {
-                    break;
-                }
+                combine_boost_mode(self.boost_mode, base_score, score)
             }
-        }
+        } * self.boost;
 
-        let mut final_score = if self.matched_buf.is_empty() {
-            base_score * self.boost
-        } else {
-            let mut func_score = self.combine_functions(doc)?;
-            if let Some(mb) = self.max_boost {
-                if func_score > mb {
-                    func_score = mb;
-                }
-            }
-            let combined = combine_boost_mode(self.boost_mode, base_score, func_score);
-            combined * self.boost
-        };
-
-        if final_score.is_nan() || final_score.is_infinite() {
-            return Err("function_score produced a non-finite score".into());
+        if !final_score.is_finite() {
+            return Err(ScoreError::NonFinite);
         }
         if final_score < 0.0 {
             final_score = 0.0;
@@ -496,64 +500,44 @@ impl FunctionScoreScorer {
         Ok(Some(final_score))
     }
 
-    fn combine_functions(&self, doc: DocId) -> std::result::Result<f64, String> {
-        match self.score_mode {
-            ScoreMode::Multiply => {
-                let mut prod = 1.0;
-                for &idx in &self.matched_buf {
-                    prod *= eval_weighted(&self.funcs[idx], doc)?;
+    // Keep the absence of a matching function distinct from a score of zero.
+    fn combine_functions(&mut self, doc: DocId) -> ScoreResult<Option<f64>> {
+        let mut combined: Option<f64> = None;
+        let mut total_weight = 0.0;
+        for func in &mut self.funcs {
+            if let Some(filter) = &mut func.filter {
+                let current = filter.doc();
+                if current > doc || (current < doc && filter.seek(doc) != doc) {
+                    continue;
                 }
-                Ok(prod)
             }
-            ScoreMode::Sum => {
-                let mut sum = 0.0;
-                for &idx in &self.matched_buf {
-                    sum += eval_weighted(&self.funcs[idx], doc)?;
-                }
-                Ok(sum)
-            }
-            ScoreMode::Avg => {
-                let mut total_score = 0.0;
-                let mut total_weight = 0.0;
-                for &idx in &self.matched_buf {
-                    let func = &self.funcs[idx];
-                    if matches!(func.spec, ScoreFuncSpec::WeightOnly) {
-                        total_score += func.weight;
-                        total_weight += 1.0;
+            let value = eval_weighted(func, doc)?;
+            combined = Some(match self.score_mode {
+                ScoreMode::First => return Ok(Some(value)),
+                ScoreMode::Multiply => combined.unwrap_or(1.0) * value,
+                ScoreMode::Sum => combined.unwrap_or(0.0) + value,
+                ScoreMode::Max => combined.unwrap_or(f64::NEG_INFINITY).max(value),
+                ScoreMode::Min => combined.unwrap_or(f64::INFINITY).min(value),
+                ScoreMode::Avg => {
+                    total_weight += if matches!(func.spec, ScoreFuncSpec::WeightOnly) {
+                        1.0
                     } else {
-                        let raw = eval_raw(func, doc)?;
-                        total_score += func.weight * raw;
-                        total_weight += func.weight;
-                    }
+                        func.weight
+                    };
+                    combined.unwrap_or(0.0) + value
                 }
-                if total_weight == 0.0 {
-                    Ok(0.0)
-                } else {
-                    Ok(total_score / total_weight)
-                }
-            }
-            ScoreMode::First => eval_weighted(&self.funcs[self.matched_buf[0]], doc),
-            ScoreMode::Max => {
-                let mut best = f64::NEG_INFINITY;
-                for &idx in &self.matched_buf {
-                    let v = eval_weighted(&self.funcs[idx], doc)?;
-                    if v > best {
-                        best = v;
-                    }
-                }
-                Ok(best)
-            }
-            ScoreMode::Min => {
-                let mut best = f64::INFINITY;
-                for &idx in &self.matched_buf {
-                    let v = eval_weighted(&self.funcs[idx], doc)?;
-                    if v < best {
-                        best = v;
-                    }
-                }
-                Ok(best)
-            }
+            });
         }
+        if self.score_mode == ScoreMode::Avg {
+            return Ok(combined.map(|sum| {
+                if total_weight == 0.0 {
+                    0.0
+                } else {
+                    sum / total_weight
+                }
+            }));
+        }
+        Ok(combined)
     }
 }
 
@@ -591,14 +575,14 @@ impl Scorer for FunctionScoreScorer {
     }
 }
 
-fn eval_weighted(func: &CompiledSegmentFunc, doc: DocId) -> std::result::Result<f64, String> {
+fn eval_weighted(func: &CompiledSegmentFunc, doc: DocId) -> ScoreResult<f64> {
     if matches!(func.spec, ScoreFuncSpec::WeightOnly) {
         return Ok(func.weight);
     }
     Ok(eval_raw(func, doc)? * func.weight)
 }
 
-fn eval_raw(func: &CompiledSegmentFunc, doc: DocId) -> std::result::Result<f64, String> {
+fn eval_raw(func: &CompiledSegmentFunc, doc: DocId) -> ScoreResult<f64> {
     match &func.spec {
         ScoreFuncSpec::WeightOnly => Ok(1.0),
         ScoreFuncSpec::FieldValueFactor {
@@ -634,24 +618,23 @@ fn eval_raw(func: &CompiledSegmentFunc, doc: DocId) -> std::result::Result<f64, 
         }
         ScoreFuncSpec::Decay {
             decay_kind,
-            origin_num,
-            origin_ns,
+            origin,
             offset,
             decay_const,
             mv_mode,
             ..
         } => {
-            let distance = match &func.col {
-                FastCol::Date(Some(c)) => aggregate_distances(
+            let distance = match (&func.col, origin) {
+                (FastCol::Date(Some(c)), DecayOrigin::DateNanos(origin_ns)) => aggregate_distances(
                     c.values_for_doc(doc)
                         .map(|v| abs_i64_diff(v.into_timestamp_nanos(), *origin_ns)),
                     *mv_mode,
                 ),
-                FastCol::I64(Some(c)) => aggregate_distances(
+                (FastCol::I64(Some(c)), DecayOrigin::I64(origin_num)) => aggregate_distances(
                     c.values_for_doc(doc).map(|v| (v as f64 - origin_num).abs()),
                     *mv_mode,
                 ),
-                FastCol::F64(Some(c)) => aggregate_distances(
+                (FastCol::F64(Some(c)), DecayOrigin::F64(origin_num)) => aggregate_distances(
                     c.values_for_doc(doc).map(|v| (v - origin_num).abs()),
                     *mv_mode,
                 ),
@@ -674,75 +657,63 @@ fn eval_raw(func: &CompiledSegmentFunc, doc: DocId) -> std::result::Result<f64, 
     }
 }
 
-fn apply_fvf_modifier(
-    field: &str,
-    modifier: FvfModifier,
-    v: f64,
-) -> std::result::Result<f64, String> {
+fn apply_fvf_modifier(field: &str, modifier: FvfModifier, v: f64) -> ScoreResult<f64> {
+    let invalid = |modifier, constraint| ScoreError::InvalidInput {
+        field: field.into(),
+        modifier,
+        constraint,
+        value: v,
+    };
     match modifier {
         FvfModifier::None => Ok(v),
         FvfModifier::Log => {
             if v <= 0.0 {
-                return Err(format!(
-                    "field_value_factor on '{field}': log requires value > 0 (got {v})"
-                ));
+                return Err(invalid("log", "> 0"));
             }
             Ok(v.log10())
         }
         FvfModifier::Log1p => {
             if v + 1.0 <= 0.0 {
-                return Err(format!(
-                    "field_value_factor on '{field}': log1p requires value > -1 (got {v})"
-                ));
+                return Err(invalid("log1p", "> -1"));
             }
             Ok((v + 1.0).log10())
         }
         FvfModifier::Log2p => {
             if v + 2.0 <= 0.0 {
-                return Err(format!(
-                    "field_value_factor on '{field}': log2p requires value > -2 (got {v})"
-                ));
+                return Err(invalid("log2p", "> -2"));
             }
             Ok((v + 2.0).log10())
         }
         FvfModifier::Ln => {
             if v <= 0.0 {
-                return Err(format!(
-                    "field_value_factor on '{field}': ln requires value > 0 (got {v})"
-                ));
+                return Err(invalid("ln", "> 0"));
             }
             Ok(v.ln())
         }
         FvfModifier::Ln1p => {
             if v + 1.0 <= 0.0 {
-                return Err(format!(
-                    "field_value_factor on '{field}': ln1p requires value > -1 (got {v})"
-                ));
+                return Err(invalid("ln1p", "> -1"));
             }
             Ok(v.ln_1p())
         }
         FvfModifier::Ln2p => {
             if v + 2.0 <= 0.0 {
-                return Err(format!(
-                    "field_value_factor on '{field}': ln2p requires value > -2 (got {v})"
-                ));
+                return Err(invalid("ln2p", "> -2"));
             }
             Ok((v + 2.0).ln())
         }
         FvfModifier::Square => Ok(v * v),
         FvfModifier::Sqrt => {
             if v < 0.0 {
-                return Err(format!(
-                    "field_value_factor on '{field}': sqrt requires value >= 0 (got {v})"
-                ));
+                return Err(invalid("sqrt", ">= 0"));
             }
             Ok(v.sqrt())
         }
         FvfModifier::Reciprocal => {
             if v == 0.0 {
-                return Err(format!(
-                    "field_value_factor on '{field}': reciprocal requires non-zero value"
-                ));
+                return Err(ScoreError::ZeroReciprocal {
+                    field: field.into(),
+                });
             }
             Ok(1.0 / v)
         }
@@ -782,15 +753,17 @@ fn combine_boost_mode(mode: BoostMode, query_score: f64, func_score: f64) -> f64
 
 // --- Parsing & Compilation ---
 
-pub fn compile_function_score(
+pub(super) fn compile_function_score(
     val: &Value,
-    schema: &CompiledSchema,
-    index: &Index,
     filter_context: bool,
     hl: &mut HighlightSpec,
-    runtime_error: &Arc<Mutex<Option<String>>>,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    ctx: CompileContext<'_>,
 ) -> Result<Box<dyn Query>> {
+    let CompileContext {
+        runtime_error,
+        fast_field_cache,
+        ..
+    } = ctx;
     let obj = val
         .as_object()
         .ok_or_else(|| AppError::Invalid("function_score must be an object".into()))?;
@@ -818,15 +791,7 @@ pub fn compile_function_score(
     }
 
     let inner: Box<dyn Query> = match obj.get("query") {
-        Some(q) if !q.is_null() => compile_clause(
-            q,
-            schema,
-            index,
-            filter_context,
-            hl,
-            runtime_error,
-            fast_field_cache,
-        )?,
+        Some(q) if !q.is_null() => compile_clause(q, filter_context, hl, ctx)?,
         _ => Box::new(AllQuery),
     };
 
@@ -871,11 +836,8 @@ pub fn compile_function_score(
                 &format!("function_score.functions[{i}]"),
                 fn_obj,
                 true,
-                schema,
-                index,
                 now_ns,
-                runtime_error,
-                fast_field_cache,
+                ctx,
             )?);
         }
     } else if has_shorthand {
@@ -883,11 +845,8 @@ pub fn compile_function_score(
             "function_score",
             obj,
             false,
-            schema,
-            index,
             now_ns,
-            runtime_error,
-            fast_field_cache,
+            ctx,
         )?);
     }
 
@@ -904,17 +863,14 @@ pub fn compile_function_score(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compile_score_func(
     scope: &str,
     obj: &serde_json::Map<String, Value>,
     allow_filter: bool,
-    schema: &CompiledSchema,
-    index: &Index,
     now_ns: i64,
-    runtime_error: &Arc<Mutex<Option<String>>>,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    ctx: CompileContext<'_>,
 ) -> Result<CompiledScoreFunc> {
+    let CompileContext { schema, .. } = ctx;
     if allow_filter {
         let allowed = [
             "filter",
@@ -937,15 +893,7 @@ fn compile_score_func(
         match obj.get("filter") {
             Some(f) if !f.is_null() => {
                 let mut dummy_hl = HighlightSpec::default();
-                Some(compile_clause(
-                    f,
-                    schema,
-                    index,
-                    true,
-                    &mut dummy_hl,
-                    runtime_error,
-                    fast_field_cache,
-                )?)
+                Some(compile_clause(f, true, &mut dummy_hl, ctx)?)
             }
             _ => None,
         }
@@ -953,92 +901,79 @@ fn compile_score_func(
         None
     };
 
-    let (weight, has_weight) = match obj.get("weight") {
-        Some(v) if !v.is_null() => (parse_finite_nonneg(v, &format!("{scope}.weight"))?, true),
-        _ => (1.0, false),
-    };
-
-    let mut fn_count = 0usize;
-    let fvf_val = obj.get("field_value_factor").filter(|v| !v.is_null());
-    let exp_val = obj.get("exp").filter(|v| !v.is_null());
-    let gauss_val = obj.get("gauss").filter(|v| !v.is_null());
-    let linear_val = obj.get("linear").filter(|v| !v.is_null());
-    if fvf_val.is_some() {
-        fn_count += 1;
-    }
-    if exp_val.is_some() {
-        fn_count += 1;
-    }
-    if gauss_val.is_some() {
-        fn_count += 1;
-    }
-    if linear_val.is_some() {
-        fn_count += 1;
-    }
-
-    if fn_count > 1 {
+    let weight = obj
+        .get("weight")
+        .filter(|v| !v.is_null())
+        .map(|v| parse_finite_nonneg(v, &format!("{scope}.weight")))
+        .transpose()?;
+    let mut functions = ["field_value_factor", "exp", "gauss", "linear"]
+        .into_iter()
+        .filter_map(|key| obj.get(key).filter(|v| !v.is_null()).map(|v| (key, v)));
+    let function = functions.next();
+    if functions.next().is_some() {
         return Err(AppError::Invalid(format!(
             "{scope} must specify at most one of field_value_factor, exp, gauss, or linear"
         )));
     }
-    if fn_count == 0 {
-        if !has_weight {
-            return Err(AppError::Invalid(format!(
-                "{scope} must specify weight or one of field_value_factor, exp, gauss, linear"
-            )));
+    let spec = match function {
+        Some(("field_value_factor", v)) => {
+            compile_fvf(&format!("{scope}.field_value_factor"), v, schema)?
         }
-        return Ok(CompiledScoreFunc {
-            filter,
-            weight,
-            spec: ScoreFuncSpec::WeightOnly,
-        });
-    }
-
-    let spec = if let Some(fvf) = fvf_val {
-        compile_fvf(&format!("{scope}.field_value_factor"), fvf, schema)?
-    } else if let Some(v) = exp_val {
-        compile_decay(&format!("{scope}.exp"), DecayKind::Exp, v, schema, now_ns)?
-    } else if let Some(v) = gauss_val {
-        compile_decay(
+        Some(("exp", v)) => {
+            compile_decay(&format!("{scope}.exp"), DecayKind::Exp, v, schema, now_ns)?
+        }
+        Some(("gauss", v)) => compile_decay(
             &format!("{scope}.gauss"),
             DecayKind::Gauss,
             v,
             schema,
             now_ns,
-        )?
-    } else {
-        compile_decay(
+        )?,
+        Some(("linear", v)) => compile_decay(
             &format!("{scope}.linear"),
             DecayKind::Linear,
-            linear_val.unwrap(),
+            v,
             schema,
             now_ns,
-        )?
+        )?,
+        None if weight.is_some() => ScoreFuncSpec::WeightOnly,
+        _ => {
+            return Err(AppError::Invalid(format!(
+                "{scope} must specify weight or one of field_value_factor, exp, gauss, linear"
+            )))
+        }
     };
 
     Ok(CompiledScoreFunc {
         filter,
-        weight,
+        weight: weight.unwrap_or(1.0),
         spec,
     })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FieldValueFactor<'a> {
+    field: &'a str,
+    factor: Option<f64>,
+    modifier: Option<FvfModifier>,
+    missing: Option<f64>,
+}
+
 fn compile_fvf(scope: &str, raw: &Value, schema: &CompiledSchema) -> Result<ScoreFuncSpec> {
-    let obj = raw
-        .as_object()
-        .ok_or_else(|| AppError::Invalid(format!("{scope} must be an object")))?;
-    for k in obj.keys() {
-        if !matches!(k.as_str(), "field" | "factor" | "modifier" | "missing") {
-            return Err(AppError::Invalid(format!(
-                "{scope}: unsupported option '{k}'"
-            )));
-        }
+    if !raw.is_object() {
+        return Err(AppError::Invalid(format!("{scope} must be an object")));
     }
-    let field = obj
-        .get("field")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::Invalid(format!("{scope}.field is required")))?;
+    let FieldValueFactor {
+        field,
+        factor,
+        modifier,
+        missing,
+    } = FieldValueFactor::deserialize(raw)
+        .map_err(|e| AppError::Invalid(format!("{scope}: {e}")))?;
+    if field.is_empty() {
+        return Err(AppError::Invalid(format!("{scope}.field is required")));
+    }
 
     let spec = schema
         .field_spec(field)
@@ -1054,21 +989,11 @@ fn compile_fvf(scope: &str, raw: &Value, schema: &CompiledSchema) -> Result<Scor
         )));
     }
 
-    let factor = match obj.get("factor") {
-        Some(v) if !v.is_null() => parse_finite(v, &format!("{scope}.factor"))?,
-        _ => 1.0,
-    };
-    let modifier = parse_fvf_modifier(obj.get("modifier").and_then(|v| v.as_str()))?;
-    let missing = match obj.get("missing") {
-        Some(v) if !v.is_null() => Some(parse_finite(v, &format!("{scope}.missing"))?),
-        _ => None,
-    };
-
     Ok(ScoreFuncSpec::FieldValueFactor {
         field: field.to_string(),
         kind: spec.kind,
-        factor,
-        modifier,
+        factor: factor.unwrap_or(1.0),
+        modifier: modifier.unwrap_or_default(),
         missing,
     })
 }
@@ -1147,7 +1072,7 @@ fn compile_decay(
         .filter(|v| !v.is_null())
         .ok_or_else(|| AppError::Invalid(format!("{scope}.{field}.scale is required")))?;
 
-    let (origin_num, origin_ns, scale, offset) = if field_spec.kind == FieldKind::Date {
+    let (origin, scale, offset) = if field_spec.kind == FieldKind::Date {
         let orig_ns = match params.get("origin") {
             None | Some(Value::Null) => now_ns,
             Some(Value::String(s)) if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("now") => {
@@ -1164,7 +1089,7 @@ fn compile_decay(
                 .map_err(|e| AppError::Invalid(format!("{scope}.{field}.offset: {e}")))?,
             _ => 0.0,
         };
-        (0.0, orig_ns, sc, off)
+        (DecayOrigin::DateNanos(orig_ns), sc, off)
     } else {
         let orig_val = params
             .get("origin")
@@ -1187,7 +1112,12 @@ fn compile_decay(
             }
             _ => 0.0,
         };
-        (orig, 0, sc, off)
+        let origin = if field_spec.kind == FieldKind::I64 {
+            DecayOrigin::I64(orig)
+        } else {
+            DecayOrigin::F64(orig)
+        };
+        (origin, sc, off)
     };
 
     let decay_const = match decay_kind {
@@ -1199,37 +1129,41 @@ fn compile_decay(
     Ok(ScoreFuncSpec::Decay {
         decay_kind,
         field: field.to_string(),
-        field_kind: field_spec.kind,
-        origin_num,
-        origin_ns,
+        origin,
         offset,
         decay_const,
         mv_mode,
     })
 }
 
-fn parse_decay_duration_ns(v: &Value, allow_zero: bool) -> std::result::Result<f64, String> {
+fn parse_decay_duration_ns(v: &Value, allow_zero: bool) -> Result<f64> {
     match v {
         Value::String(s) => {
             let trimmed = s.trim();
             if allow_zero && trimmed == "0" {
                 return Ok(0.0);
             }
-            let d = parse_es_duration(trimmed).map_err(|e| e.to_string())?;
+            let d = parse_es_duration(trimmed)?;
             let ns = d.as_nanos() as f64;
             if !allow_zero && ns <= 0.0 {
-                return Err("duration must be positive".into());
+                return Err(AppError::Invalid("duration must be positive".into()));
             }
             Ok(ns)
         }
         Value::Number(n) => {
-            let ms = n.as_f64().ok_or_else(|| "invalid number".to_string())?;
+            let ms = n
+                .as_f64()
+                .ok_or_else(|| AppError::Invalid("invalid number".into()))?;
             if !ms.is_finite() || ms < 0.0 || (!allow_zero && ms <= 0.0) {
-                return Err("duration ms must be positive finite number".into());
+                return Err(AppError::Invalid(
+                    "duration ms must be positive finite number".into(),
+                ));
             }
             Ok(ms * 1_000_000.0)
         }
-        _ => Err("duration must be string or number".into()),
+        _ => Err(AppError::Invalid(
+            "duration must be string or number".into(),
+        )),
     }
 }
 
@@ -1281,23 +1215,6 @@ fn parse_boost_mode(raw: Option<&str>) -> Result<BoostMode> {
     }
 }
 
-fn parse_fvf_modifier(raw: Option<&str>) -> Result<FvfModifier> {
-    match raw {
-        None | Some("") | Some("none") => Ok(FvfModifier::None),
-        Some("log") => Ok(FvfModifier::Log),
-        Some("log1p") => Ok(FvfModifier::Log1p),
-        Some("log2p") => Ok(FvfModifier::Log2p),
-        Some("ln") => Ok(FvfModifier::Ln),
-        Some("ln1p") => Ok(FvfModifier::Ln1p),
-        Some("ln2p") => Ok(FvfModifier::Ln2p),
-        Some("square") => Ok(FvfModifier::Square),
-        Some("sqrt") => Ok(FvfModifier::Sqrt),
-        Some("reciprocal") => Ok(FvfModifier::Reciprocal),
-        Some(other) => Err(AppError::Invalid(format!(
-            "unsupported field_value_factor modifier '{other}'"
-        ))),
-    }
-}
 
 fn parse_mv_mode(raw: Option<&str>) -> Result<MultiValueMode> {
     match raw {

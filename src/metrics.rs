@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 use std::time::Duration;
+
+use parking_lot::Mutex;
 
 use crate::engine::index::IndexInfo;
 
@@ -66,7 +67,7 @@ impl Metrics {
 
     pub fn observe_request(&self, method: &str, route: &str, status: u16, duration: Duration) {
         let method = normalize_method(method);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         let routes = match g.http.get_mut(method) {
             Some(routes) => routes,
             None => g.http.entry(method.to_owned()).or_default(),
@@ -87,14 +88,14 @@ impl Metrics {
     }
 
     pub fn record_index_operation(&self, index: &str, operation: &str) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         *g.index_ops
             .entry((index.to_string(), operation.to_string()))
             .or_insert(0) += 1;
     }
 
     pub fn record_search(&self, indexes: &[String]) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         if indexes.is_empty() {
             *g.searches.entry("_all".to_string()).or_insert(0) += 1;
             return;
@@ -109,7 +110,7 @@ impl Metrics {
 
     pub fn record_backup(&self, status: &str, duration: Duration) {
         let secs = duration.as_secs_f64();
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock();
         *g.backup_runs.entry(status.to_string()).or_insert(0) += 1;
         g.backup_latency
             .entry(status.to_string())
@@ -119,7 +120,7 @@ impl Metrics {
 
     /// Render Prometheus text exposition format (version 0.0.4).
     pub fn render_prometheus(&self, index_infos: &[IndexInfo], active_scrolls: usize) -> String {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock();
         let mut out = String::with_capacity(2048);
 
         out.push_str("# HELP tantivy_server_http_requests_total Total number of HTTP requests.\n");

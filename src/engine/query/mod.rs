@@ -7,8 +7,9 @@ pub mod seek_union;
 
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 
+use serde::Deserialize;
 use serde_json::Value;
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery,
@@ -99,18 +100,24 @@ impl HighlightSpec {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CompileContext<'a> {
+    pub(crate) schema: &'a CompiledSchema,
+    pub(crate) index: &'a Index,
+    pub(crate) runtime_error: &'a Arc<OnceLock<String>>,
+    pub(crate) fast_field_cache: Option<&'a Arc<FastFieldCache>>,
+}
+
 pub struct CompiledQuery {
     pub query: Box<dyn Query>,
     pub highlight: HighlightSpec,
-    pub runtime_error: Arc<Mutex<Option<String>>>,
+    pub runtime_error: Arc<OnceLock<String>>,
 }
 
 impl CompiledQuery {
     pub fn check_runtime_error(&self) -> Result<()> {
-        if let Ok(mut guard) = self.runtime_error.lock() {
-            if let Some(msg) = guard.take() {
-                return Err(AppError::Invalid(msg));
-            }
+        if let Some(msg) = self.runtime_error.get() {
+            return Err(AppError::Invalid(msg.clone()));
         }
         Ok(())
     }
@@ -131,15 +138,17 @@ pub fn compile_es_query_with_cache(
     fast_field_cache: Option<Arc<FastFieldCache>>,
 ) -> Result<CompiledQuery> {
     let mut highlight = HighlightSpec::default();
-    let runtime_error = Arc::new(Mutex::new(None));
+    let runtime_error = Arc::new(OnceLock::new());
     let query = compile_clause(
         raw,
-        schema,
-        index,
         false,
         &mut highlight,
-        &runtime_error,
-        fast_field_cache.as_ref(),
+        CompileContext {
+            schema,
+            index,
+            runtime_error: &runtime_error,
+            fast_field_cache: fast_field_cache.as_ref(),
+        },
     )?;
     Ok(CompiledQuery {
         query,
@@ -150,36 +159,26 @@ pub fn compile_es_query_with_cache(
 
 pub(crate) fn compile_clause(
     raw: &Value,
-    schema: &CompiledSchema,
-    index: &Index,
     filter_context: bool,
     hl: &mut HighlightSpec,
-    runtime_error: &Arc<Mutex<Option<String>>>,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    ctx: CompileContext<'_>,
 ) -> Result<Box<dyn Query>> {
-    compile_clause_inner(
-        raw,
-        schema,
-        index,
-        filter_context,
-        false,
-        hl,
-        runtime_error,
-        fast_field_cache,
-    )
+    compile_clause_inner(raw, filter_context, false, hl, ctx)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compile_clause_inner(
     raw: &Value,
-    schema: &CompiledSchema,
-    index: &Index,
     filter_context: bool,
     in_conjunction: bool,
     hl: &mut HighlightSpec,
-    runtime_error: &Arc<Mutex<Option<String>>>,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    ctx: CompileContext<'_>,
 ) -> Result<Box<dyn Query>> {
+    let CompileContext {
+        schema,
+        index,
+        fast_field_cache,
+        ..
+    } = ctx;
     let obj = raw
         .as_object()
         .ok_or_else(|| AppError::Invalid("query clause must be a JSON object".into()))?;
@@ -196,15 +195,7 @@ fn compile_clause_inner(
     let q = match key.as_str() {
         "match_all" => compile_match_all(val)?,
         "match_none" => Box::new(EmptyQuery),
-        "bool" => compile_bool(
-            val,
-            schema,
-            index,
-            filter_context,
-            hl,
-            runtime_error,
-            fast_field_cache,
-        )?,
+        "bool" => compile_bool(val, filter_context, hl, ctx)?,
         "term" => compile_term(val, schema, filter_context, hl)?,
         "terms" => compile_terms(val, schema, filter_context)?,
         "ids" => compile_ids(val, schema)?,
@@ -213,32 +204,18 @@ fn compile_clause_inner(
         "prefix" => compile_prefix(val, schema, filter_context, hl)?,
         "wildcard" => compile_wildcard(val, schema, filter_context)?,
         "match" => compile_match(val, schema, index, filter_context, in_conjunction, hl)?,
-        "match_phrase" => compile_match_phrase(val, schema, index, filter_context, hl)?,
-        "match_phrase_prefix" => {
-            compile_match_phrase_prefix(val, schema, index, filter_context, hl)?
+        "match_phrase" | "match_phrase_prefix" => {
+            let (field, raw) = single_entry(val, key)?;
+            let options = PhraseOptions::parse(raw, key)?;
+            compile_phrase_field(field, options, schema, index, filter_context, hl)?
         }
         "multi_match" => compile_multi_match(val, schema, index, filter_context, hl)?,
         "intervals" => compile_intervals(val, schema, index, filter_context, hl)?,
-        "function_score" => compile_function_score(
-            val,
-            schema,
-            index,
-            filter_context,
-            hl,
-            runtime_error,
-            fast_field_cache,
-        )?,
-        "nested" => compile_nested(
-            val,
-            schema,
-            index,
-            filter_context,
-            in_conjunction,
-            hl,
-            runtime_error,
-            fast_field_cache,
-        )?,
-        "query_string" => query_string::compile_query_string(val, schema, index, filter_context, hl)?,
+        "function_score" => compile_function_score(val, filter_context, hl, ctx)?,
+        "nested" => compile_nested(val, filter_context, in_conjunction, hl, ctx)?,
+        "query_string" => {
+            query_string::compile_query_string(val, schema, index, filter_context, hl)?
+        }
         other => {
             return Err(AppError::Invalid(format!(
                 "unsupported query clause '{other}'"
@@ -291,12 +268,9 @@ fn must_clause_priority(raw: &Value) -> u8 {
 
 fn compile_bool(
     val: &Value,
-    schema: &CompiledSchema,
-    index: &Index,
     filter_context: bool,
     hl: &mut HighlightSpec,
-    runtime_error: &Arc<Mutex<Option<String>>>,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    ctx: CompileContext<'_>,
 ) -> Result<Box<dyn Query>> {
     let obj = val
         .as_object()
@@ -325,16 +299,7 @@ fn compile_bool(
                     let prio = must_clause_priority(item);
                     must_clauses.push((
                         prio,
-                        compile_clause_inner(
-                            item,
-                            schema,
-                            index,
-                            filter_context,
-                            has_conjunction,
-                            hl,
-                            runtime_error,
-                            fast_field_cache,
-                        )?,
+                        compile_clause_inner(item, filter_context, has_conjunction, hl, ctx)?,
                     ));
                 }
             }
@@ -342,32 +307,14 @@ fn compile_bool(
                 for item in clause_list(v) {
                     has_must_or_filter = true;
                     let prio = must_clause_priority(item);
-                    let sub = compile_clause_inner(
-                        item,
-                        schema,
-                        index,
-                        true,
-                        has_conjunction,
-                        hl,
-                        runtime_error,
-                        fast_field_cache,
-                    )?;
+                    let sub = compile_clause_inner(item, true, has_conjunction, hl, ctx)?;
                     must_clauses.push((prio, Box::new(ConstScoreQuery::new(sub, 0.0))));
                 }
             }
             "must_not" => {
                 for item in clause_list(v) {
                     let mut dummy_hl = HighlightSpec::default();
-                    let sub = compile_clause_inner(
-                        item,
-                        schema,
-                        index,
-                        true,
-                        false,
-                        &mut dummy_hl,
-                        runtime_error,
-                        fast_field_cache,
-                    )?;
+                    let sub = compile_clause_inner(item, true, false, &mut dummy_hl, ctx)?;
                     must_not_clauses.push((Occur::MustNot, sub));
                 }
             }
@@ -375,16 +322,7 @@ fn compile_bool(
                 for item in clause_list(v) {
                     should_clauses.push((
                         Occur::Should,
-                        compile_clause_inner(
-                            item,
-                            schema,
-                            index,
-                            filter_context,
-                            false,
-                            hl,
-                            runtime_error,
-                            fast_field_cache,
-                        )?,
+                        compile_clause_inner(item, filter_context, false, hl, ctx)?,
                     ));
                 }
             }
@@ -946,9 +884,7 @@ fn compile_match_field(
         converted = value_as_string(query_val).unwrap_or_default();
         &converted
     };
-    let analyzer = analyzer_override
-        .or(spec.analyzer.as_deref())
-        .unwrap_or("standard");
+    let analyzer = analyzer_override.unwrap_or_else(|| spec.analyzer.unwrap_or_default().as_str());
     let tokens = analyze_terms(index, analyzer, text);
     if tokens.is_empty() {
         return Ok(Box::new(EmptyQuery));
@@ -1010,99 +946,41 @@ fn compile_match_field(
     Ok(apply_boost(Box::new(bq), boost))
 }
 
-fn compile_match_phrase(
-    val: &Value,
-    schema: &CompiledSchema,
-    index: &Index,
-    filter_context: bool,
-    hl: &mut HighlightSpec,
-) -> Result<Box<dyn Query>> {
-    let (field_name, raw_v) = single_entry(val, "match_phrase")?;
-    let (text, slop, boost, analyzer_override) = if let Some(obj) = raw_v.as_object() {
-        let q = obj
-            .get("query")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| AppError::Invalid("match_phrase requires 'query' string".into()))?;
-        let s = obj.get("slop").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let b = obj.get("boost").and_then(|v| v.as_f64()).map(|x| x as Score);
-        let an = obj.get("analyzer").and_then(|v| v.as_str());
-        (q, s, b, an)
-    } else if let Some(q) = raw_v.as_str() {
-        (q, 0, None, None)
-    } else {
-        return Err(AppError::Invalid(
-            "match_phrase must be a string or object".into(),
-        ));
-    };
-
-    compile_phrase_field(
-        field_name,
-        PhraseOptions {
-            text,
-            slop,
-            boost,
-            analyzer_override,
-            max_expansions: None,
-        },
-        schema,
-        index,
-        filter_context,
-        hl,
-    )
-}
-
-fn compile_match_phrase_prefix(
-    val: &Value,
-    schema: &CompiledSchema,
-    index: &Index,
-    filter_context: bool,
-    hl: &mut HighlightSpec,
-) -> Result<Box<dyn Query>> {
-    let (field_name, raw_v) = single_entry(val, "match_phrase_prefix")?;
-    let (text, max_expansions, slop, analyzer_override, boost) = if let Some(obj) = raw_v.as_object() {
-        let q = obj
-            .get("query")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| AppError::Invalid("match_phrase_prefix requires 'query'".into()))?;
-        let me = obj
-            .get("max_expansions")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(50) as u32;
-        let sl = obj.get("slop").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let an = obj.get("analyzer").and_then(|v| v.as_str());
-        let b = obj.get("boost").and_then(|v| v.as_f64()).map(|x| x as Score);
-        (q, me, sl, an, b)
-    } else if let Some(q) = raw_v.as_str() {
-        (q, 50, 0, None, None)
-    } else {
-        return Err(AppError::Invalid(
-            "match_phrase_prefix must be string or object".into(),
-        ));
-    };
-
-    compile_phrase_field(
-        field_name,
-        PhraseOptions {
-            text,
-            slop,
-            boost,
-            analyzer_override,
-            max_expansions: Some(max_expansions),
-        },
-        schema,
-        index,
-        filter_context,
-        hl,
-    )
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Deserialize)]
 struct PhraseOptions<'a> {
+    #[serde(rename = "query")]
     text: &'a str,
+    #[serde(default)]
     slop: u32,
     boost: Option<Score>,
+    #[serde(rename = "analyzer")]
     analyzer_override: Option<&'a str>,
     max_expansions: Option<u32>,
+}
+
+impl<'a> PhraseOptions<'a> {
+    fn parse(raw: &'a Value, clause: &str) -> Result<Self> {
+        let mut options = match raw {
+            Value::String(text) => Self {
+                text,
+                slop: 0,
+                boost: None,
+                analyzer_override: None,
+                max_expansions: None,
+            },
+            Value::Object(_) => {
+                Self::deserialize(raw).map_err(|e| AppError::Invalid(format!("{clause}: {e}")))?
+            }
+            _ => {
+                return Err(AppError::Invalid(format!(
+                    "{clause} must be a string or object"
+                )))
+            }
+        };
+        options.max_expansions =
+            (clause == "match_phrase_prefix").then_some(options.max_expansions.unwrap_or(50));
+        Ok(options)
+    }
 }
 
 fn compile_phrase_field(
@@ -1126,9 +1004,7 @@ fn compile_phrase_field(
     let Some(handle) = schema.field_handle(field_name) else {
         return Ok(Box::new(EmptyQuery));
     };
-    let analyzer = analyzer_override
-        .or(spec.analyzer.as_deref())
-        .unwrap_or("standard");
+    let analyzer = analyzer_override.unwrap_or_else(|| spec.analyzer.unwrap_or_default().as_str());
     let tokens = analyze_terms(index, analyzer, text);
     if tokens.is_empty() {
         return Ok(Box::new(EmptyQuery));
@@ -1168,6 +1044,14 @@ fn compile_phrase_field(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultiMatchType {
+    BestFields,
+    MostFields,
+    Phrase,
+    PhrasePrefix,
+}
+
 fn compile_multi_match(
     val: &Value,
     schema: &CompiledSchema,
@@ -1186,18 +1070,21 @@ fn compile_multi_match(
         .get("fields")
         .and_then(|v| v.as_array())
         .ok_or_else(|| AppError::Invalid("multi_match requires 'fields' array".into()))?;
-    let mode = obj
+    let mode = match obj
         .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("best_fields");
-    if !matches!(
-        mode,
-        "best_fields" | "most_fields" | "phrase" | "phrase_prefix"
-    ) {
-        return Err(AppError::Invalid(format!(
-            "unsupported multi_match type '{mode}'"
-        )));
-    }
+        .and_then(Value::as_str)
+        .unwrap_or("best_fields")
+    {
+        "best_fields" => MultiMatchType::BestFields,
+        "most_fields" => MultiMatchType::MostFields,
+        "phrase" => MultiMatchType::Phrase,
+        "phrase_prefix" => MultiMatchType::PhrasePrefix,
+        mode => {
+            return Err(AppError::Invalid(format!(
+                "unsupported multi_match type '{mode}'"
+            )))
+        }
+    };
     let tie_breaker = match obj.get("tie_breaker") {
         Some(v) if !v.is_null() => {
             let tb = v
@@ -1224,7 +1111,7 @@ fn compile_multi_match(
     let phrase = PhraseOptions {
         text: query_text,
         slop: obj.get("slop").and_then(Value::as_u64).unwrap_or(0) as u32,
-        max_expansions: (mode == "phrase_prefix").then(|| {
+        max_expansions: (mode == MultiMatchType::PhrasePrefix).then(|| {
             obj.get("max_expansions")
                 .and_then(Value::as_u64)
                 .unwrap_or(50) as u32
@@ -1237,7 +1124,7 @@ fn compile_multi_match(
         let (fname, fboost) = parse_field_boost(f_str);
         let boost = fboost.filter(|v| v.is_finite()).map(|v| v as Score);
         let sub = match mode {
-            "phrase" | "phrase_prefix" => compile_phrase_field(
+            MultiMatchType::Phrase | MultiMatchType::PhrasePrefix => compile_phrase_field(
                 fname,
                 PhraseOptions { boost, ..phrase },
                 schema,
@@ -1245,7 +1132,7 @@ fn compile_multi_match(
                 filter_context,
                 hl,
             )?,
-            _ => compile_match_field(
+            MultiMatchType::BestFields | MultiMatchType::MostFields => compile_match_field(
                 fname,
                 MatchOptions { boost, ..options },
                 schema,
@@ -1265,7 +1152,7 @@ fn compile_multi_match(
         return Ok(apply_boost(sub_queries.pop().unwrap(), boost));
     }
 
-    let combined: Box<dyn Query> = if mode == "most_fields" {
+    let combined: Box<dyn Query> = if mode == MultiMatchType::MostFields {
         let clauses = sub_queries
             .into_iter()
             .map(|q| (Occur::Should, q))
@@ -1281,6 +1168,16 @@ fn compile_multi_match(
         ))
     };
     Ok(apply_boost(combined, boost))
+}
+
+fn parse_max_gaps(raw: Option<&Value>) -> Result<Option<u32>> {
+    match raw.and_then(Value::as_i64) {
+        None | Some(..=-1) => Ok(None),
+        Some(n @ 0..=50) => Ok(Some(n as u32)),
+        Some(_) => Err(AppError::Invalid(
+            "intervals max_gaps must not exceed 50".into(),
+        )),
+    }
 }
 
 fn compile_intervals(
@@ -1326,7 +1223,7 @@ fn compile_intervals(
     let Some(handle) = schema.field_handle(field_name) else {
         return Ok(Box::new(EmptyQuery));
     };
-    let analyzer = spec.analyzer.as_deref().unwrap_or("standard");
+    let analyzer = spec.analyzer.unwrap_or_default().as_str();
     let rule_boost = rule
         .get("boost")
         .and_then(|v| v.as_f64())
@@ -1343,15 +1240,7 @@ fn compile_intervals(
             .get("ordered")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let max_gaps = match_rule
-            .get("max_gaps")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(-1);
-        if max_gaps > 50 {
-            return Err(AppError::Invalid(
-                "intervals max_gaps must not exceed 50".into(),
-            ));
-        }
+        let max_gaps = parse_max_gaps(match_rule.get("max_gaps"))?;
         let tokens = analyze_terms(index, analyzer, query_str);
         if tokens.is_empty() {
             return Ok(Box::new(EmptyQuery));
@@ -1359,7 +1248,7 @@ fn compile_intervals(
 
         if !filter_context {
             let words: Vec<String> = tokens.iter().map(|(_, t)| t.clone()).collect();
-            if ordered && max_gaps == 0 {
+            if ordered && max_gaps == Some(0) {
                 hl.add_phrase(field_name, words, 0, false);
             } else {
                 for w in words {
@@ -1377,7 +1266,7 @@ fn compile_intervals(
         }
 
         // Fast path: exact ordered phrase (max_gaps == 0) uses Tantivy's native PhraseQuery!
-        if ordered && max_gaps == 0 {
+        if ordered && max_gaps == Some(0) {
             let terms_with_offset: Vec<(usize, Term)> = tokens
                 .into_iter()
                 .map(|(pos, tok)| (pos, Term::from_field_text(handle, &tok)))
@@ -1390,9 +1279,8 @@ fn compile_intervals(
             .into_iter()
             .map(|(_, tok)| IntervalLeafTerm::Exact(Term::from_field_text(handle, &tok)))
             .collect();
-        let gaps = if max_gaps < 0 { 10_000 } else { max_gaps as u32 };
         return Ok(Box::new(IntervalsQuery::new(
-            handle, leaves, ordered, gaps, boost,
+            handle, leaves, ordered, max_gaps, boost,
         )));
     }
 
@@ -1418,15 +1306,7 @@ fn compile_intervals(
             .get("ordered")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let max_gaps = all_of
-            .get("max_gaps")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(-1);
-        if max_gaps > 50 {
-            return Err(AppError::Invalid(
-                "intervals max_gaps must not exceed 50".into(),
-            ));
-        }
+        let max_gaps = parse_max_gaps(all_of.get("max_gaps"))?;
         let items = all_of
             .get("intervals")
             .and_then(|v| v.as_array())
@@ -1488,9 +1368,8 @@ fn compile_intervals(
         if leaves.is_empty() {
             return Ok(Box::new(EmptyQuery));
         }
-        let gaps = if max_gaps < 0 { 10_000 } else { max_gaps as u32 };
         return Ok(Box::new(IntervalsQuery::new(
-            handle, leaves, ordered, gaps, boost,
+            handle, leaves, ordered, max_gaps, boost,
         )));
     }
 
@@ -1499,16 +1378,12 @@ fn compile_intervals(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compile_nested(
     val: &Value,
-    schema: &CompiledSchema,
-    index: &Index,
     filter_context: bool,
     in_conjunction: bool,
     hl: &mut HighlightSpec,
-    runtime_error: &Arc<Mutex<Option<String>>>,
-    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    ctx: CompileContext<'_>,
 ) -> Result<Box<dyn Query>> {
     // Nested objects are flattened into parent dotted fields (matching blevecloud & modeledge-go).
     let obj = val
@@ -1517,16 +1392,7 @@ fn compile_nested(
     let inner = obj
         .get("query")
         .ok_or_else(|| AppError::Invalid("nested query requires 'query'".into()))?;
-    compile_clause_inner(
-        inner,
-        schema,
-        index,
-        filter_context,
-        in_conjunction,
-        hl,
-        runtime_error,
-        fast_field_cache,
-    )
+    compile_clause_inner(inner, filter_context, in_conjunction, hl, ctx)
 }
 
 pub(crate) fn build_exact_term(

@@ -31,7 +31,7 @@ pub struct IntervalsQuery {
     pub field: Field,
     pub leaves: Vec<IntervalLeafTerm>,
     pub ordered: bool,
-    pub max_gaps: u32,
+    pub max_gaps: Option<u32>,
     pub boost: Score,
 }
 
@@ -40,7 +40,7 @@ impl IntervalsQuery {
         field: Field,
         leaves: Vec<IntervalLeafTerm>,
         ordered: bool,
-        max_gaps: u32,
+        max_gaps: Option<u32>,
         boost: Score,
     ) -> Self {
         Self {
@@ -69,7 +69,7 @@ struct IntervalsWeight {
     field: Field,
     leaves: Vec<IntervalLeafTerm>,
     ordered: bool,
-    max_gaps: u32,
+    max_gaps: Option<u32>,
     boost: Score,
 }
 
@@ -261,7 +261,7 @@ struct IntervalsScorer {
     leaves: Vec<LeafPostings>,
     required: Vec<usize>,
     ordered: bool,
-    max_gaps: u32,
+    max_gaps: Option<u32>,
     boost: Score,
     current_doc: DocId,
     current_score: Score,
@@ -275,7 +275,7 @@ impl IntervalsScorer {
         leaves: Vec<LeafPostings>,
         required: Vec<usize>,
         ordered: bool,
-        max_gaps: u32,
+        max_gaps: Option<u32>,
         boost: Score,
     ) -> Self {
         let k = leaves.len();
@@ -414,20 +414,16 @@ impl Scorer for IntervalsScorer {
 
 /// Compute Lucene 9.10 width-weighted frequency over minimal ordered intervals
 /// `p_0 < p_1 < ... < p_{k-1}` where `(p_{k-1} - p_0 + 1) - k <= max_gaps`.
-fn score_ordered_intervals(lists: &[Vec<u32>], max_gaps: u32) -> f64 {
+fn score_ordered_intervals(lists: &[Vec<u32>], max_gaps: Option<u32>) -> f64 {
     let k = lists.len() as u32;
-    let max_span = (k - 1).saturating_add(max_gaps);
-    let mut freq = 0.0f64;
-    let mut prev_start = u32::MAX;
-    let mut prev_end = u32::MAX;
-
-    let emit = |s: u32, e: u32, freq: &mut f64| {
-        if s != u32::MAX {
-            let span = e - s;
-            if span <= max_span {
-                let gaps = span.saturating_sub(k - 1);
-                *freq += 1.0 / (gaps as f64 + 1.0);
-            }
+    let mut freq = 0.0;
+    let mut previous = None;
+    let contribution = |start: u32, end: u32| {
+        let gaps = (end - start).saturating_sub(k - 1);
+        if max_gaps.is_none_or(|max| gaps <= max) {
+            1.0 / (gaps as f64 + 1.0)
+        } else {
+            0.0
         }
     };
 
@@ -442,15 +438,15 @@ fn score_ordered_intervals(lists: &[Vec<u32>], max_gaps: u32) -> f64 {
         }
         // Keep only minimal intervals: if a later start_pos reaches the same end_pos,
         // it strictly tightens the previous interval and replaces it.
-        if prev == prev_end {
-            prev_start = start_pos;
-        } else {
-            emit(prev_start, prev_end, &mut freq);
-            prev_start = start_pos;
-            prev_end = prev;
+        if let Some((start, end)) = previous.replace((start_pos, prev)) {
+            if end != prev {
+                freq += contribution(start, end);
+            }
         }
     }
-    emit(prev_start, prev_end, &mut freq);
+    if let Some((start, end)) = previous {
+        freq += contribution(start, end);
+    }
     freq
 }
 
@@ -463,7 +459,7 @@ fn score_ordered_intervals(lists: &[Vec<u32>], max_gaps: u32) -> f64 {
 fn score_unordered_intervals(
     lists: &[Vec<u32>],
     required: &[usize],
-    max_gaps: u32,
+    max_gaps: Option<u32>,
     cursors: &mut [usize],
 ) -> f64 {
     let num_groups = lists.len();
@@ -486,7 +482,7 @@ fn score_unordered_intervals(
         };
         let width = (pr - l + 1) as usize;
         let gaps = width.saturating_sub(total_required);
-        if gaps <= max_gaps as usize {
+        if max_gaps.is_none_or(|max| gaps <= max as usize) {
             let denom = width.saturating_sub(num_groups) + 1;
             *freq += 1.0 / (denom.max(1) as f64);
         }
@@ -534,6 +530,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unlimited_intervals_have_no_implicit_distance_cap() {
+        let lists = [vec![0], vec![10_002]];
+        assert!(score_ordered_intervals(&lists, None) > 0.0);
+        assert_eq!(score_ordered_intervals(&lists, Some(50)), 0.0);
+        let mut indices = vec![0; 2];
+        assert!(score_unordered_intervals(&lists, &[1, 1], None, &mut indices) > 0.0);
+        assert_eq!(
+            score_unordered_intervals(&lists, &[1, 1], Some(50), &mut indices),
+            0.0
+        );
+    }
+
+    #[test]
     fn prefix_size_hint_saturates() {
         assert_eq!(posting_size_hint([12, 20].into_iter()), 32);
         let sizes = std::iter::repeat_n(1 << 22, MAX_INTERVAL_POSTING_LISTS);
@@ -544,11 +553,11 @@ mod tests {
     fn ordered_intervals_width_scoring() {
         let lists = vec![vec![1, 10], vec![2, 15], vec![3, 18]];
         // [1,2,3] has gaps=0 -> 1.0; [10,15,18] has span=8, gaps=6 -> 1/7
-        let f0 = score_ordered_intervals(&lists, 0);
+        let f0 = score_ordered_intervals(&lists, Some(0));
         assert!((f0 - 1.0).abs() < 1e-9);
-        let f6 = score_ordered_intervals(&lists, 6);
+        let f6 = score_ordered_intervals(&lists, Some(6));
         assert!((f6 - (1.0 + 1.0 / 7.0)).abs() < 1e-9);
-        let f5 = score_ordered_intervals(&lists, 5);
+        let f5 = score_ordered_intervals(&lists, Some(5));
         assert!((f5 - 1.0).abs() < 1e-9);
     }
 
@@ -557,11 +566,14 @@ mod tests {
         // Doc A: tight adjacent match (gaps=0) -> freq = 1.0
         let tight = vec![vec![10], vec![11], vec![12]];
         let mut idxs = vec![0; 3];
-        let f_tight = score_unordered_intervals(&tight, &[1, 1, 1], 10, &mut idxs);
+        let f_tight = score_unordered_intervals(&tight, &[1, 1, 1], Some(10), &mut idxs);
         // Doc B: two wide matches with gaps=8 each -> freq = 2 * (1/9) = 0.222 < 1.0
         let wide = vec![vec![1, 50], vec![5, 55], vec![11, 60]];
-        let f_wide = score_unordered_intervals(&wide, &[1, 1, 1], 10, &mut idxs);
-        assert!(f_tight > f_wide, "tight={f_tight} should beat wide={f_wide}");
+        let f_wide = score_unordered_intervals(&wide, &[1, 1, 1], Some(10), &mut idxs);
+        assert!(
+            f_tight > f_wide,
+            "tight={f_tight} should beat wide={f_wide}"
+        );
     }
 
     #[test]
@@ -570,12 +582,15 @@ mod tests {
         // At [4, 6]: width=3, gaps=1 -> rejected for max_gaps=0, accepted for max_gaps=1.
         let lists = vec![vec![4, 6]];
         let mut idxs = vec![0; 1];
-        assert_eq!(score_unordered_intervals(&lists, &[2], 0, &mut idxs), 0.0);
-        assert!(score_unordered_intervals(&lists, &[2], 1, &mut idxs) > 0.0);
+        assert_eq!(
+            score_unordered_intervals(&lists, &[2], Some(0), &mut idxs),
+            0.0
+        );
+        assert!(score_unordered_intervals(&lists, &[2], Some(1), &mut idxs) > 0.0);
 
         // Adjacent duplicate at [4, 5]: width=2, num_groups=1 -> freq = 1/(2-1+1) = 0.5 -> score = 1/3
         let adj = vec![vec![4, 5]];
-        let f = score_unordered_intervals(&adj, &[2], 0, &mut idxs);
+        let f = score_unordered_intervals(&adj, &[2], Some(0), &mut idxs);
         assert!((f - 0.5).abs() < 1e-9);
         let score = f / (1.0 + f);
         assert!((score - (1.0 / 3.0)).abs() < 1e-6);
@@ -587,7 +602,7 @@ mod tests {
         // width=1, num_groups=2 -> freq = 1 / max(1, 1 - 2 + 1) = 1.0 -> score = 0.5
         let lists = vec![vec![4], vec![4]];
         let mut idxs = vec![0; 2];
-        let f = score_unordered_intervals(&lists, &[1, 1], 0, &mut idxs);
+        let f = score_unordered_intervals(&lists, &[1, 1], Some(0), &mut idxs);
         assert!((f - 1.0).abs() < 1e-9);
         assert!((f / (1.0 + f) - 0.5).abs() < 1e-9);
     }

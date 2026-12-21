@@ -29,12 +29,12 @@ use crate::engine::agg::merge_multi_index_aggs;
 use crate::engine::highlight::HighlightRequest;
 use crate::engine::index::{
     query_needs_scoring_for_filter, save_metadata, BulkAction, BulkItemResult, IndexInfo,
-    IndexMetadata, ManagedIndex, META_FILE_NAME,
+    IndexMetadata, ManagedIndex, RawSearch, SearchResult, META_FILE_NAME,
 };
 use crate::engine::query::function_score::MinScoreQuery;
 use crate::engine::query::{compile_es_query_with_cache, CompiledQuery};
 use crate::engine::schema::{parse_es_duration, register_analyzers, CompiledSchema};
-use crate::engine::scroll::{PinnedScrollShard, ScrollManager};
+use crate::engine::scroll::{PinnedScrollShard, ScrollManager, ScrollOptions};
 use crate::engine::search::{cmp_sort_keys, SearchHit, SortSpec, SourceFilter};
 use crate::engine::writer::RefreshPolicy;
 use crate::error::{AppError, Result};
@@ -63,10 +63,64 @@ pub struct CreateIndexRequest {
     pub aliases: Option<Map<String, Value>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AliasOp {
     Add { index: String, alias: String },
     Remove { index: String, alias: String },
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(untagged)]
+enum TrackTotalHits {
+    Enabled(bool),
+    Threshold(u64),
+}
+
+impl TrackTotalHits {
+    fn enabled(self) -> bool {
+        !matches!(self, Self::Enabled(false) | Self::Threshold(0))
+    }
+}
+
+impl Default for TrackTotalHits {
+    fn default() -> Self {
+        Self::Enabled(true)
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(untagged)]
+enum SearchTimeout<'a> {
+    Duration(&'a str),
+    Millis(u64),
+}
+
+impl SearchTimeout<'_> {
+    fn duration(self) -> Result<Duration> {
+        let duration = match self {
+            Self::Duration(raw) => parse_es_duration(raw)?,
+            Self::Millis(ms) => Duration::from_millis(ms),
+        };
+        if duration.is_zero() {
+            return Err(AppError::Invalid("timeout must be positive".into()));
+        }
+        Ok(duration)
+    }
+}
+
+// Decode only the scalar options. The query DSL, aggregations and sort clauses
+// remain borrowed from the body until a worker needs its own copy.
+#[derive(Deserialize)]
+struct SearchOptions<'a> {
+    from: Option<usize>,
+    size: Option<usize>,
+    #[serde(default)]
+    track_total_hits: TrackTotalHits,
+    track_scores: Option<bool>,
+    min_score: Option<f64>,
+    #[serde(borrow)]
+    timeout: Option<SearchTimeout<'a>>,
 }
 
 #[derive(Clone)]
@@ -205,7 +259,7 @@ impl Engine {
         self.scrolls.continue_scroll(scroll_id, ttl).await
     }
 
-    pub fn clear_scroll(&self, ids: &[String], all: bool) -> (usize, bool) {
+    pub fn clear_scroll(&self, ids: &[String], all: bool) -> Result<usize> {
         self.scrolls.clear(ids, all)
     }
 
@@ -700,98 +754,65 @@ impl Engine {
     }
 
     pub async fn search_es(&self, index_names: &[String], body: &Value) -> Result<Value> {
-        let req_timeout = match body
-            .as_object()
-            .and_then(|o| o.get("timeout"))
-            .filter(|v| !v.is_null())
-        {
-            Some(Value::String(s)) => Some(parse_es_duration(s)?),
-            Some(Value::Number(n)) => {
-                let ms = n
-                    .as_u64()
-                    .ok_or_else(|| AppError::Invalid("timeout must be a positive duration".into()))?;
-                Some(Duration::from_millis(ms))
-            }
-            Some(_) => return Err(AppError::Invalid("invalid timeout value".into())),
-            None => None,
-        };
-
-        if let Some(dur) = req_timeout {
-            if dur.is_zero() {
-                return Err(AppError::Invalid("timeout must be positive".into()));
-            }
-            match tokio::time::timeout(dur, self.search_es_inner(index_names, body)).await {
-                Ok(res) => res,
-                Err(_) => Err(AppError::Timeout),
-            }
-        } else {
-            self.search_es_inner(index_names, body).await
-        }
+        self.search_es_with_scroll(index_names, body, None).await
     }
 
-    async fn search_es_inner(&self, index_names: &[String], body: &Value) -> Result<Value> {
-        let started = Instant::now();
-        let resolved_names = self.resolve_index_names(index_names).await?;
-
+    pub async fn search_es_with_scroll(
+        &self,
+        index_names: &[String],
+        body: &Value,
+        scroll: Option<&str>,
+    ) -> Result<Value> {
+        let scroll_ttl = scroll.map(parse_es_duration).transpose()?;
         let obj = body
             .as_object()
             .ok_or_else(|| AppError::Invalid("search body must be a JSON object".into()))?;
+        let options = SearchOptions::deserialize(body)?;
+        let timeout = options.timeout.map(SearchTimeout::duration).transpose()?;
+        let search = self.search_es_inner(index_names, obj, options, scroll_ttl);
+        match timeout {
+            Some(dur) => tokio::time::timeout(dur, search)
+                .await
+                .map_err(|_| AppError::Timeout)?,
+            None => search.await,
+        }
+    }
 
-        let from = obj.get("from").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let size = obj.get("size").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+    async fn search_es_inner(
+        &self,
+        index_names: &[String],
+        obj: &Map<String, Value>,
+        options: SearchOptions<'_>,
+        scroll_ttl: Option<Duration>,
+    ) -> Result<Value> {
+        let started = Instant::now();
+        let resolved_names = self.resolve_index_names(index_names).await?;
+        let from = options.from.unwrap_or(0);
+        let size = options.size.unwrap_or(10);
         if from.saturating_add(size) > 10_000 {
             return Err(AppError::Invalid("from + size must not exceed 10000".into()));
         }
-
-        let track_total_hits = match obj.get("track_total_hits") {
-            None => true,
-            Some(Value::Bool(b)) => *b,
-            Some(Value::Number(n)) => n.as_u64().unwrap_or(0) > 0,
-            Some(_) => return Err(AppError::Invalid("invalid track_total_hits".into())),
-        };
-        let total_threshold = match obj.get("track_total_hits") {
-            Some(Value::Number(n)) => n.as_u64(),
-            _ => None,
-        };
-
-        let track_scores = match obj.get("track_scores") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => return Err(AppError::Invalid("track_scores must be a boolean".into())),
-        };
-
-        let min_score = match obj.get("min_score") {
-            None | Some(Value::Null) => None,
-            Some(v) => {
-                let ms = v
-                    .as_f64()
-                    .ok_or_else(|| AppError::Invalid("min_score must be a finite nonnegative number".into()))?;
-                if !ms.is_finite() || ms < 0.0 {
-                    return Err(AppError::Invalid(
-                        "min_score must be a finite nonnegative number".into(),
-                    ));
-                }
-                Some(ms)
-            }
-        };
-
-        let scroll_ttl: Option<Duration> = match obj.get("_scroll_ttl") {
-            Some(Value::String(s)) => Some(parse_es_duration(s)?),
-            _ => None,
-        };
+        let track_total_hits = options.track_total_hits;
+        let track_scores = options.track_scores.unwrap_or_default();
+        let min_score = options.min_score;
+        if min_score.is_some_and(|ms| !ms.is_finite() || ms < 0.0) {
+            return Err(AppError::Invalid(
+                "min_score must be a finite nonnegative number".into(),
+            ));
+        }
 
         let query_val = obj.get("query");
         let sort_raw = obj.get("sort");
-        let search_after_raw: Option<Vec<Value>> = match obj.get("search_after") {
-            Some(Value::Array(arr)) => Some(arr.clone()),
+        let search_after_raw = match obj.get("search_after") {
+            Some(Value::Array(arr)) => Some(arr.as_slice()),
             Some(_) => return Err(AppError::Invalid("search_after must be an array".into())),
             None => None,
         };
         let source_filter = SourceFilter::from_es(obj.get("_source"))?;
-        let hl_req = match obj.get("highlight") {
-            Some(v) => Some(HighlightRequest::from_es_value(v)?),
-            None => None,
-        };
+        let hl_req = obj
+            .get("highlight")
+            .map(HighlightRequest::from_es_value)
+            .transpose()?;
         let collapse_raw = obj.get("collapse").filter(|v| !v.is_null());
         let aggs_raw = obj
             .get("aggs")
@@ -827,7 +848,7 @@ impl Engine {
                     "scroll cannot be combined with collapse".into(),
                 ));
             }
-            if aggs_raw.map_or(false, |a| !a.is_empty()) {
+            if aggs_raw.is_some_and(|a| !a.is_empty()) {
                 return Err(AppError::Invalid(
                     "scroll cannot be combined with aggregations".into(),
                 ));
@@ -835,12 +856,8 @@ impl Engine {
             if handles.is_empty() {
                 return Ok(format_search_response(
                     started.elapsed().as_millis() as u64,
-                    Vec::new(),
-                    0,
-                    true,
-                    None,
-                    None,
-                    None,
+                    SearchResult::default(),
+                    TrackTotalHits::default(),
                     0,
                 ));
             }
@@ -889,13 +906,15 @@ impl Engine {
                 .scrolls
                 .start(
                     pinned_shards,
-                    size,
-                    track_scores,
-                    force_scoring,
-                    has_explicit_sort,
-                    source_filter,
-                    hl_req,
-                    ttl,
+                    ScrollOptions {
+                        page_size: size,
+                        track_scores,
+                        force_scoring,
+                        has_explicit_sort,
+                        source_filter,
+                        hl_req,
+                        ttl,
+                    },
                 )
                 .await;
         }
@@ -903,41 +922,32 @@ impl Engine {
         if handles.is_empty() {
             return Ok(format_search_response(
                 started.elapsed().as_millis() as u64,
-                Vec::new(),
-                0,
+                SearchResult::default(),
                 track_total_hits,
-                total_threshold,
-                None,
-                None,
                 0,
             ));
         }
 
+        let request = RawSearch {
+            query_val,
+            from,
+            size,
+            track_total_hits: track_total_hits.enabled(),
+            track_scores,
+            min_score,
+            sort_raw,
+            search_after_raw,
+            source_filter: &source_filter,
+            hl_req: hl_req.as_ref(),
+            collapse_raw,
+            aggs_raw,
+        };
         if handles.len() == 1 {
-            let (hits, total, max_score, aggs, _) = handles[0]
-                .search_raw(
-                    query_val,
-                    from,
-                    size,
-                    track_total_hits,
-                    track_scores,
-                    min_score,
-                    sort_raw,
-                    search_after_raw.as_deref(),
-                    &source_filter,
-                    hl_req.as_ref(),
-                    collapse_raw,
-                    aggs_raw,
-                )
-                .await?;
+            let result = handles[0].search_raw(request).await?;
             return Ok(format_search_response(
                 started.elapsed().as_millis() as u64,
-                hits,
-                total,
+                result,
                 track_total_hits,
-                total_threshold,
-                max_score,
-                aggs,
                 1,
             ));
         }
@@ -950,21 +960,18 @@ impl Engine {
         let mut per_index_aggs: Vec<Map<String, Value>> = Vec::new();
 
         for h in &handles {
-            let (hits, total, max_score, aggs, specs) = h
-                .search_raw(
-                    query_val,
-                    0,
-                    from + size,
-                    track_total_hits,
-                    track_scores,
-                    min_score,
-                    sort_raw,
-                    search_after_raw.as_deref(),
-                    &source_filter,
-                    hl_req.as_ref(),
-                    collapse_raw,
-                    aggs_raw,
-                )
+            let SearchResult {
+                hits,
+                total,
+                max_score,
+                aggs,
+                sort_specs: specs,
+            } = h
+                .search_raw(RawSearch {
+                    from: 0,
+                    size: from + size,
+                    ..request
+                })
                 .await?;
             total_all += total;
             if let Some(ms) = max_score {
@@ -991,14 +998,9 @@ impl Engine {
             .and_then(|c| c.get("field"))
             .and_then(|v| v.as_str())
         {
-            let mut seen_groups: HashSet<String> = HashSet::new();
+            let mut seen_groups = HashSet::new();
             all_hits.retain(|hit| {
-                let key = hit
-                    .fields
-                    .as_ref()
-                    .and_then(|f| f.get(col_field))
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "__missing__".into());
+                let key = hit.fields.as_ref().and_then(|f| f.get(col_field)).cloned();
                 seen_groups.insert(key)
             });
         }
@@ -1013,12 +1015,14 @@ impl Engine {
 
         Ok(format_search_response(
             started.elapsed().as_millis() as u64,
-            page,
-            total_all,
+            SearchResult {
+                hits: page,
+                total: total_all,
+                max_score: max_score_all,
+                aggs: merged_aggs,
+                ..Default::default()
+            },
             track_total_hits,
-            total_threshold,
-            max_score_all,
-            merged_aggs,
             handles.len(),
         ))
     }
@@ -1041,7 +1045,7 @@ impl Engine {
         for expected in &self.data_cfg.expected_indexes {
             let ok = infos
                 .iter()
-                .any(|i| &i.name == expected && i.state == "open");
+                .any(|i| &i.name == expected && i.state == index::IndexStatus::Open);
             if !ok {
                 ready = false;
                 issues.push(format!("expected index '{expected}' missing or closed"));
@@ -1059,22 +1063,24 @@ impl Engine {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn format_search_response(
     took_ms: u64,
-    hits: Vec<SearchHit>,
-    total: u64,
-    track_total_hits: bool,
-    total_threshold: Option<u64>,
-    max_score: Option<f64>,
-    aggs: Option<Map<String, Value>>,
+    result: SearchResult,
+    track_total_hits: TrackTotalHits,
     shards: usize,
 ) -> Value {
+    let SearchResult {
+        hits,
+        total,
+        max_score,
+        aggs,
+        ..
+    } = result;
     let hits_json: Vec<Value> = hits.into_iter().map(|h| h.to_es_json()).collect();
     let mut hits_obj = Map::new();
-    if track_total_hits {
-        let (val, rel) = match total_threshold {
-            Some(th) if total > th => (th, "gte"),
+    if track_total_hits.enabled() {
+        let (val, rel) = match track_total_hits {
+            TrackTotalHits::Threshold(th) if total > th => (th, "gte"),
             _ => (total, "eq"),
         };
         hits_obj.insert("total".into(), json!({ "value": val, "relation": rel }));

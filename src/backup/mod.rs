@@ -1,6 +1,6 @@
 pub mod cron;
-pub mod sha256;
-pub mod store;
+mod sha256;
+mod store;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -27,9 +27,13 @@ use crate::metrics::Metrics;
 const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 const SNAPSHOT_FORMAT_INCREMENTAL: u32 = 2;
 
-const STATUS_RUNNING: &str = "running";
-const STATUS_COMPLETED: &str = "completed";
-const STATUS_FAILED: &str = "failed";
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SnapshotState {
+    Running,
+    Completed,
+    Failed,
+}
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -82,7 +86,7 @@ pub struct SnapshotFile {
 #[derive(Debug, Clone, Serialize)]
 pub struct SnapshotStatus {
     pub name: String,
-    pub status: String,
+    pub status: SnapshotState,
     pub started_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<DateTime<Utc>>,
@@ -95,7 +99,7 @@ pub struct SnapshotStatus {
 #[derive(Debug, Clone, Serialize)]
 pub struct SnapshotSummary {
     pub name: String,
-    pub status: String,
+    pub status: SnapshotState,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -113,7 +117,7 @@ pub struct BackupManager {
     cfg: BackupConfig,
     engine: Arc<Engine>,
     metrics: Arc<Metrics>,
-    store: Option<(BackupStore, StoreLayout)>,
+    store: (BackupStore, StoreLayout),
     // The jobs write lock serializes admission with stop(). The tracker owns the
     // busy count, including when a request goes away or a worker unwinds.
     jobs: RwLock<HashMap<String, SnapshotStatus>>,
@@ -121,33 +125,25 @@ pub struct BackupManager {
 }
 
 impl BackupManager {
-    pub fn new(
+    pub fn from_config(
         cfg: BackupConfig,
         engine: Arc<Engine>,
         metrics: Arc<Metrics>,
-    ) -> Result<Self> {
-        let store = BackupStore::open(&cfg)?;
+    ) -> Result<Option<Self>> {
+        let Some(store) = BackupStore::open(&cfg)? else {
+            return Ok(None);
+        };
         if !cfg.temp_dir.trim().is_empty() {
             fs::create_dir_all(cfg.temp_dir.trim())?;
         }
-        Ok(Self {
+        Ok(Some(Self {
             cfg,
             engine,
             metrics,
             store,
             jobs: RwLock::new(HashMap::new()),
             operations: TaskTracker::new(),
-        })
-    }
-
-    pub fn is_configured(&self) -> bool {
-        self.store.is_some()
-    }
-
-    fn require_store(&self) -> Result<&(BackupStore, StoreLayout)> {
-        self.store
-            .as_ref()
-            .ok_or_else(|| AppError::ServiceUnavailable("snapshots are not configured".into()))
+        }))
     }
 
     async fn admit(
@@ -167,7 +163,6 @@ impl BackupManager {
         snapshot_name: &str,
         req: SnapshotRequest,
     ) -> Result<()> {
-        let _ = self.require_store()?;
         validate_snapshot_name(snapshot_name)?;
 
         let mut jobs = self.admit().await?;
@@ -180,7 +175,7 @@ impl BackupManager {
             snapshot_name.to_string(),
             SnapshotStatus {
                 name: snapshot_name.to_string(),
-                status: STATUS_RUNNING.to_string(),
+                status: SnapshotState::Running,
                 started_at: Utc::now(),
                 completed_at: None,
                 error: None,
@@ -197,7 +192,7 @@ impl BackupManager {
     }
 
     pub async fn list_snapshots(&self) -> Result<Vec<SnapshotSummary>> {
-        let (store, layout) = self.require_store()?.clone();
+        let (store, layout) = self.store.clone();
         let refs = tokio::task::spawn_blocking(move || list_completed_snapshots(&store, &layout))
             .await
             .map_err(|e| AppError::Internal(format!("list snapshots panicked: {e}")))??
@@ -209,10 +204,10 @@ impl BackupManager {
         {
             let jobs = self.jobs.read().await;
             for (name, job) in jobs.iter() {
-                if job.status == STATUS_RUNNING {
+                if job.status == SnapshotState::Running {
                     out.push(SnapshotSummary {
                         name: name.clone(),
-                        status: job.status.clone(),
+                        status: job.status,
                         updated_at: job.started_at,
                     });
                     seen.insert(name.clone());
@@ -224,7 +219,7 @@ impl BackupManager {
             if seen.insert(r.name.clone()) {
                 out.push(SnapshotSummary {
                     name: r.name,
-                    status: STATUS_COMPLETED.to_string(),
+                    status: SnapshotState::Completed,
                     updated_at: r.updated,
                 });
             }
@@ -233,13 +228,13 @@ impl BackupManager {
     }
 
     pub async fn snapshot_status(&self, snapshot_name: &str) -> Result<SnapshotStatus> {
-        let (store, layout) = self.require_store()?.clone();
+        let (store, layout) = self.store.clone();
         validate_snapshot_name(snapshot_name)?;
 
         {
             let jobs = self.jobs.read().await;
             if let Some(job) = jobs.get(snapshot_name) {
-                if job.status != STATUS_COMPLETED {
+                if job.status != SnapshotState::Completed {
                     return Ok(job.clone());
                 }
             }
@@ -257,7 +252,7 @@ impl BackupManager {
 
         Ok(SnapshotStatus {
             name: snapshot_name.to_string(),
-            status: STATUS_COMPLETED.to_string(),
+            status: SnapshotState::Completed,
             started_at: manifest.timestamp,
             completed_at: None,
             error: None,
@@ -265,12 +260,8 @@ impl BackupManager {
         })
     }
 
-    pub async fn restore_snapshot(
-        &self,
-        snapshot_name: &str,
-        req: RestoreRequest,
-    ) -> Result<()> {
-        let (store, layout) = self.require_store()?.clone();
+    pub async fn restore_snapshot(&self, snapshot_name: &str, req: RestoreRequest) -> Result<()> {
+        let (store, layout) = self.store.clone();
         validate_snapshot_name(snapshot_name)?;
 
         // The HTTP request only waits for the result. Once admitted, the manager
@@ -407,7 +398,7 @@ impl BackupManager {
         let duration = started.elapsed();
         match res {
             Ok(manifest) => {
-                self.metrics.record_backup(STATUS_COMPLETED, duration);
+                self.metrics.record_backup("completed", duration);
                 let mut jobs = self.jobs.write().await;
                 // Evict completed snapshot from memory; store manifest is authoritative.
                 jobs.remove(snapshot_name);
@@ -419,10 +410,10 @@ impl BackupManager {
                 );
             }
             Err(e) => {
-                self.metrics.record_backup(STATUS_FAILED, duration);
+                self.metrics.record_backup("failed", duration);
                 let mut jobs = self.jobs.write().await;
                 if let Some(job) = jobs.get_mut(snapshot_name) {
-                    job.status = STATUS_FAILED.to_string();
+                    job.status = SnapshotState::Failed;
                     job.completed_at = Some(Utc::now());
                     job.error = Some(e.to_string());
                 }
@@ -436,7 +427,7 @@ impl BackupManager {
         snapshot_name: &str,
         req: SnapshotRequest,
     ) -> Result<SnapshotManifest> {
-        let (store, layout) = self.require_store()?.clone();
+        let (store, layout) = self.store.clone();
         let all_stats = self.engine.snapshot_indexes().await;
 
         let mut selected: Vec<IndexInfo> = if req.indexes.is_empty() {
@@ -459,7 +450,7 @@ impl BackupManager {
         // Load known blobs from prior completed snapshots for incremental segment deduplication.
         let store_kb = store.clone();
         let layout_kb = layout.clone();
-        let (mut known_blobs, mut present_blobs) =
+        let mut inventory =
             tokio::task::spawn_blocking(move || load_known_blobs(&store_kb, &layout_kb))
                 .await
                 .map_err(|e| AppError::Internal(format!("load known blobs panicked: {e}")))?;
@@ -482,43 +473,24 @@ impl BackupManager {
             let fallback_uuid = stat.uuid.clone();
             // Drop this index's temporary files on the blocking pool on both
             // success and failure. Move the dedup maps instead of cloning them.
-            let (info, files, bytes_uploaded, bytes_reused, known, present) =
-                crate::blocking(move || {
-                    let info = copied?;
-                    let uuid = if info.uuid.is_empty() {
-                        &fallback_uuid
-                    } else {
-                        &info.uuid
-                    };
-                    let (files, uploaded, reused, additions) = upload_index_snapshot(
-                        &store_up,
-                        &layout_up,
-                        &snap_name,
-                        &info.name,
-                        uuid,
-                        copy.path(),
-                        &known_blobs,
-                        &present_blobs,
-                    )?;
-                    for (k, sf) in additions {
-                        present_blobs.insert(k.clone(), sf.size);
-                        known_blobs.insert(k, sf);
-                    }
-                    Ok((info, files, uploaded, reused, known_blobs, present_blobs))
-                })
-                .await?;
-            known_blobs = known;
-            present_blobs = present;
-
-            manifest.indexes.push(ManifestIndex {
-                name: stat.name.clone(),
-                uuid: info.uuid,
-                document_count: info.doc_count,
-                mappings: Some(info.mappings),
-                files,
-                bytes_uploaded,
-                bytes_reused,
-            });
+            let (item, updated) = crate::blocking(move || {
+                let mut info = copied?;
+                if info.uuid.is_empty() {
+                    info.uuid = fallback_uuid;
+                }
+                let item = upload_index_snapshot(
+                    &store_up,
+                    &layout_up,
+                    &snap_name,
+                    info,
+                    copy.path(),
+                    &mut inventory,
+                )?;
+                Ok((item, inventory))
+            })
+            .await?;
+            inventory = updated;
+            manifest.indexes.push(item);
         }
 
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
@@ -543,17 +515,21 @@ impl BackupManager {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct BlobInventory {
+    known: HashMap<String, SnapshotFile>,
+    present: HashMap<String, u64>,
+}
+
 fn upload_index_snapshot(
     store: &BackupStore,
     layout: &StoreLayout,
     snapshot_name: &str,
-    index_name: &str,
-    generation: &str,
+    info: IndexInfo,
     copy_dir: &Path,
-    known_blobs: &HashMap<String, SnapshotFile>,
-    present_blobs: &HashMap<String, u64>,
-) -> Result<(Vec<SnapshotFile>, u64, u64, Vec<(String, SnapshotFile)>)> {
+    inventory: &mut BlobInventory,
+) -> Result<ManifestIndex> {
+    let index_name = &info.name;
+    let generation = &info.uuid;
     let mut rel_files = Vec::new();
     collect_files_rel(copy_dir, copy_dir, &mut rel_files)?;
     rel_files.sort();
@@ -561,7 +537,6 @@ fn upload_index_snapshot(
     let mut files = Vec::with_capacity(rel_files.len());
     let mut bytes_uploaded = 0u64;
     let mut bytes_reused = 0u64;
-    let mut new_blobs = Vec::new();
 
     for rel_path in rel_files {
         let full_path = copy_dir.join(&rel_path);
@@ -570,9 +545,10 @@ fn upload_index_snapshot(
 
         if is_immutable_segment && !generation.is_empty() {
             let blob_key = layout.blob_path(index_name, generation, &rel_path);
-            if let (Some(prev), Some(&remote_size)) =
-                (known_blobs.get(&blob_key), present_blobs.get(&blob_key))
-            {
+            if let (Some(prev), Some(&remote_size)) = (
+                inventory.known.get(&blob_key),
+                inventory.present.get(&blob_key),
+            ) {
                 if prev.size == size && remote_size == size {
                     files.push(SnapshotFile {
                         rel_path,
@@ -590,7 +566,7 @@ fn upload_index_snapshot(
         let (actual_size, checksum) = sha256_file(&full_path)?;
         let (object_path, shared) = if is_immutable_segment && !generation.is_empty() {
             let blob_key = layout.blob_path(index_name, generation, &rel_path);
-            if present_blobs.contains_key(&blob_key) {
+            if inventory.present.contains_key(&blob_key) {
                 (
                     layout.snapshot_file_path(snapshot_name, index_name, &rel_path),
                     false,
@@ -615,12 +591,21 @@ fn upload_index_snapshot(
             shared,
         };
         if shared {
-            new_blobs.push((object_path, entry.clone()));
+            inventory.present.insert(object_path.clone(), entry.size);
+            inventory.known.insert(object_path, entry.clone());
         }
         files.push(entry);
     }
 
-    Ok((files, bytes_uploaded, bytes_reused, new_blobs))
+    Ok(ManifestIndex {
+        name: info.name,
+        uuid: info.uuid,
+        document_count: info.doc_count,
+        mappings: Some(info.mappings),
+        files,
+        bytes_uploaded,
+        bytes_reused,
+    })
 }
 
 /// Tantivy segment data files (32-hex UUID prefix + immutable extension) are write-once
@@ -685,14 +670,11 @@ fn list_completed_snapshots(
     Ok((refs, objects))
 }
 
-fn load_known_blobs(
-    store: &BackupStore,
-    layout: &StoreLayout,
-) -> (HashMap<String, SnapshotFile>, HashMap<String, u64>) {
+fn load_known_blobs(store: &BackupStore, layout: &StoreLayout) -> BlobInventory {
     let mut known = HashMap::new();
     let mut present = HashMap::new();
     let Ok((refs, all_objects)) = list_completed_snapshots(store, layout) else {
-        return (known, present);
+        return BlobInventory { known, present };
     };
     let blobs_prefix = layout.blobs_prefix();
     for obj in all_objects {
@@ -701,7 +683,7 @@ fn load_known_blobs(
         }
     }
     if present.is_empty() {
-        return (known, present);
+        return BlobInventory { known, present };
     }
     for r in refs {
         let Ok(bytes) = store.read_bytes(&layout.manifest_path(&r.name), MAX_MANIFEST_BYTES) else {
@@ -718,7 +700,7 @@ fn load_known_blobs(
             }
         }
     }
-    (known, present)
+    BlobInventory { known, present }
 }
 
 fn enforce_retention(store: &BackupStore, layout: &StoreLayout, keep: usize) -> Result<()> {

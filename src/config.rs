@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, Result};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub server: ServerConfig,
@@ -15,20 +15,6 @@ pub struct Config {
     pub cors: CorsConfig,
     pub backup: BackupConfig,
     pub logging: LoggingConfig,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            server: ServerConfig::default(),
-            data: DataConfig::default(),
-            writer: WriterConfig::default(),
-            auth: AuthConfig::default(),
-            cors: CorsConfig::default(),
-            backup: BackupConfig::default(),
-            logging: LoggingConfig::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,18 +160,39 @@ impl BackupConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", try_from = "String")]
+pub enum LogFormat {
+    Json,
+    Text,
+}
+
+impl TryFrom<String> for LogFormat {
+    type Error = AppError;
+
+    fn try_from(value: String) -> Result<Self> {
+        match value.as_str() {
+            "json" => Ok(Self::Json),
+            "text" => Ok(Self::Text),
+            _ => Err(AppError::Invalid(format!(
+                "logging.format must be json or text, got {value}"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoggingConfig {
     pub level: String,
-    pub format: String,
+    pub format: LogFormat,
 }
 
 impl Default for LoggingConfig {
     fn default() -> Self {
         Self {
             level: "info".to_string(),
-            format: "json".to_string(),
+            format: LogFormat::Json,
         }
     }
 }
@@ -257,7 +264,7 @@ impl Config {
             self.logging.level = v;
         }
         if let Ok(v) = std::env::var("TANTIVY_SERVER_LOGGING_FORMAT") {
-            self.logging.format = v;
+            self.logging.format = v.try_into()?;
         }
         if let Ok(v) = std::env::var("TANTIVY_SERVER_BACKUP_TEMP_DIR") {
             self.backup.temp_dir = v;
@@ -301,12 +308,6 @@ impl Config {
                 "auth.enabled is true but auth.api_keys is empty".to_string(),
             ));
         }
-        if self.logging.format != "json" && self.logging.format != "text" {
-            return Err(AppError::Invalid(format!(
-                "logging.format must be json or text, got {}",
-                self.logging.format
-            )));
-        }
         Ok(())
     }
 }
@@ -316,5 +317,23 @@ fn parse_bool_env(name: &str, v: &str) -> Result<bool> {
         "true" | "1" | "yes" => Ok(true),
         "false" | "0" | "no" => Ok(false),
         _ => Err(AppError::Invalid(format!("invalid {name}: {v}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_formats_round_trip_and_reject_unknown_names() {
+        assert_eq!(Config::default().logging.format, LogFormat::Json);
+        for (name, format) in [("json", LogFormat::Json), ("text", LogFormat::Text)] {
+            let raw = format!("logging:\n  format: {name}");
+            let config: Config = serde_yaml::from_str(&raw).unwrap();
+            assert_eq!(config.logging.format, format);
+            assert_eq!(serde_json::to_value(format).unwrap(), name);
+            assert_eq!(LogFormat::try_from(name.to_string()).unwrap(), format);
+        }
+        assert!(serde_yaml::from_str::<Config>("logging:\n  format: unknown").is_err());
     }
 }

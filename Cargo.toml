@@ -27,6 +27,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"]
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 tz-rs = "0.7"
+tzdb = { version = "0.7", default-features = false }
+parking_lot = "0.12"
 tempfile = "3"
 sha2 = "0.10"
 subtle = "2"

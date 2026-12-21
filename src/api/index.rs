@@ -1,23 +1,18 @@
-use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde_json::{json, Map, Value};
 
+use super::json::{DefaultJson, EsJson};
 use crate::api::{split_index_names, SharedState};
 use crate::engine::{AliasOp, CreateIndexRequest};
-use crate::error::{AppError, Result};
+use crate::error::Result;
 
 pub async fn create_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-    body: Bytes,
+    DefaultJson(req): DefaultJson<CreateIndexRequest>,
 ) -> Result<Json<Value>> {
-    let req: CreateIndexRequest = if body.is_empty() {
-        CreateIndexRequest::default()
-    } else {
-        serde_json::from_slice(&body)?
-    };
     let info = state.engine.create_index(&index, req).await?;
     Ok(Json(json!({
         "acknowledged": true,
@@ -198,53 +193,15 @@ pub async fn delete_index_alias(
     Ok(Json(json!({ "acknowledged": true })))
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct AliasActions {
+    actions: Vec<AliasOp>,
+}
+
 pub async fn update_aliases(
     State(state): State<SharedState>,
-    Json(body): Json<Value>,
+    EsJson(body): EsJson<AliasActions>,
 ) -> Result<Json<Value>> {
-    let actions = body
-        .get("actions")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| AppError::Invalid("actions array is required".into()))?;
-
-    let mut ops = Vec::with_capacity(actions.len());
-    for action in actions {
-        let obj = action
-            .as_object()
-            .ok_or_else(|| AppError::Invalid("alias action must be an object".into()))?;
-        if let Some(add) = obj.get("add").and_then(|v| v.as_object()) {
-            let index = add
-                .get("index")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| AppError::Invalid("add action requires 'index'".into()))?;
-            let alias = add
-                .get("alias")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| AppError::Invalid("add action requires 'alias'".into()))?;
-            ops.push(AliasOp::Add {
-                index: index.to_string(),
-                alias: alias.to_string(),
-            });
-        } else if let Some(rem) = obj.get("remove").and_then(|v| v.as_object()) {
-            let index = rem
-                .get("index")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| AppError::Invalid("remove action requires 'index'".into()))?;
-            let alias = rem
-                .get("alias")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| AppError::Invalid("remove action requires 'alias'".into()))?;
-            ops.push(AliasOp::Remove {
-                index: index.to_string(),
-                alias: alias.to_string(),
-            });
-        } else {
-            return Err(AppError::Invalid(
-                "unsupported alias action (expected add or remove)".into(),
-            ));
-        }
-    }
-
-    state.engine.update_aliases(ops).await?;
+    state.engine.update_aliases(body.actions).await?;
     Ok(Json(json!({ "acknowledged": true })))
 }

@@ -9,7 +9,7 @@ use crate::config::BackupConfig;
 use crate::error::{AppError, Result};
 
 #[derive(Debug, Clone)]
-pub struct ObjectInfo {
+pub(super) struct ObjectInfo {
     pub key: String,
     pub size: u64,
     pub updated: DateTime<Utc>,
@@ -17,7 +17,7 @@ pub struct ObjectInfo {
 
 /// Canonical forward-slash key layout for snapshot format v2 object stores.
 #[derive(Debug, Clone)]
-pub struct StoreLayout {
+pub(super) struct StoreLayout {
     prefix: String,
 }
 
@@ -79,7 +79,7 @@ fn normalize_prefix(p: &str) -> String {
 /// Pluggable object storage backend supporting local directories (`file://`, `local://`),
 /// Google Cloud Storage (`gs://`, `gcs://`), and S3-compatible stores (`s3://`).
 #[derive(Debug, Clone)]
-pub enum BackupStore {
+pub(super) enum BackupStore {
     Local(LocalStore),
     Gcs(GcsStore),
     S3(S3Store),
@@ -220,7 +220,7 @@ fn split_bucket_prefix(rest: &str, raw: &str) -> Result<(String, String)> {
 // --- Local filesystem Store ---
 
 #[derive(Debug, Clone)]
-pub struct LocalStore {
+pub(super) struct LocalStore {
     root: PathBuf,
 }
 
@@ -360,7 +360,7 @@ fn walk_local(root: &Path, dir: &Path, prefix: &str, out: &mut Vec<ObjectInfo>) 
 // --- Google Cloud Storage Store (via `gcloud storage`, preserving GCE ADC / Workload Identity) ---
 
 #[derive(Debug, Clone)]
-pub struct GcsStore {
+pub(super) struct GcsStore {
     bucket: String,
 }
 
@@ -521,7 +521,7 @@ impl GcsStore {
 // --- S3-compatible Store (via `aws s3api`) ---
 
 #[derive(Debug, Clone)]
-pub struct S3Store {
+pub(super) struct S3Store {
     bucket: String,
     endpoint: String,
     region: String,

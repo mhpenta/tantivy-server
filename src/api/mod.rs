@@ -1,9 +1,10 @@
-pub mod cluster;
-pub mod document;
-pub mod index;
-pub mod search;
-pub mod snapshot;
-pub mod v1;
+mod cluster;
+mod document;
+mod index;
+mod json;
+mod search;
+mod snapshot;
+mod v1;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -285,7 +286,7 @@ async fn request_observability_middleware(
         })
         .unwrap_or(0);
     let duration_ms = duration.as_millis() as u64;
-    let index = extract_index_name(path);
+    let index = extract_index_name(path).unwrap_or_default();
 
     state
         .metrics

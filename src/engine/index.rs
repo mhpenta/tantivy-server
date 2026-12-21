@@ -14,15 +14,15 @@ use tantivy::{Executor, Index, IndexReader, ReloadPolicy, Searcher, TantivyDocum
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock, RwLockReadGuard};
 
 use crate::config::WriterConfig;
-use crate::engine::agg::{execute_aggregations, execute_aggregations_with_count};
+use crate::engine::agg::{execute_aggregations, execute_aggregations_with_count, AggContext};
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::highlight::HighlightRequest;
 use crate::engine::query::function_score::MinScoreQuery;
 use crate::engine::query::{compile_es_query_with_cache, CompiledQuery};
 use crate::engine::schema::{register_analyzers, CompiledSchema, IndexSchemaSpec};
 use crate::engine::search::{
-    execute_single_index_hits_timed, run_search_with_executor, CollapseSpec, ScoringCollector,
-    SearchHit, SortSpec, SortValue, SourceFilter,
+    execute_single_index_hits_timed, run_search_with_executor, CollapseSpec, HitContext,
+    ScoringCollector, SearchContext, SearchHit, SortSpec, SortValue, SourceFilter,
 };
 use crate::engine::writer::{GroupCommitWriter, RefreshPolicy, WriteOp};
 use crate::error::{AppError, Result};
@@ -98,11 +98,19 @@ pub struct IndexMetadata {
     pub closed: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum IndexStatus {
+    #[serde(rename = "open")]
+    Open,
+    #[serde(rename = "close")]
+    Closed,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct IndexInfo {
     pub name: String,
     pub uuid: String,
-    pub state: String,
+    pub state: IndexStatus,
     pub doc_count: u64,
     pub disk_size_bytes: u64,
     pub created_at: DateTime<Utc>,
@@ -168,7 +176,11 @@ impl IndexState {
         IndexInfo {
             name: meta.name.clone(),
             uuid: meta.uuid.clone(),
-            state: if searcher.is_some() { "open" } else { "close" }.to_string(),
+            state: if searcher.is_some() {
+                IndexStatus::Open
+            } else {
+                IndexStatus::Closed
+            },
             doc_count: searcher.map_or(0, Searcher::num_docs),
             disk_size_bytes,
             created_at: meta.created_at,
@@ -221,6 +233,31 @@ pub struct ManagedIndex {
     writer_cfg: WriterConfig,
     state: Arc<RwLock<IndexState>>,
     in_flight_searches: Arc<AtomicUsize>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RawSearch<'a> {
+    pub(super) query_val: Option<&'a Value>,
+    pub(super) from: usize,
+    pub(super) size: usize,
+    pub(super) track_total_hits: bool,
+    pub(super) track_scores: bool,
+    pub(super) min_score: Option<f64>,
+    pub(super) sort_raw: Option<&'a Value>,
+    pub(super) search_after_raw: Option<&'a [Value]>,
+    pub(super) source_filter: &'a SourceFilter,
+    pub(super) hl_req: Option<&'a HighlightRequest>,
+    pub(super) collapse_raw: Option<&'a Value>,
+    pub(super) aggs_raw: Option<&'a Map<String, Value>>,
+}
+
+#[derive(Default)]
+pub(super) struct SearchResult {
+    pub(super) hits: Vec<SearchHit>,
+    pub(super) total: u64,
+    pub(super) max_score: Option<f64>,
+    pub(super) aggs: Option<Map<String, Value>>,
+    pub(super) sort_specs: Vec<SortSpec>,
 }
 
 impl ManagedIndex {
@@ -798,22 +835,21 @@ impl ManagedIndex {
         .map_err(|e| AppError::Internal(format!("count task panicked: {e}")))?
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn search_raw(
-        &self,
-        query_val: Option<&Value>,
-        from: usize,
-        size: usize,
-        track_total_hits: bool,
-        track_scores: bool,
-        min_score: Option<f64>,
-        sort_raw: Option<&Value>,
-        search_after_raw: Option<&[Value]>,
-        source_filter: &SourceFilter,
-        hl_req: Option<&HighlightRequest>,
-        collapse_raw: Option<&Value>,
-        aggs_raw: Option<&Map<String, Value>>,
-    ) -> Result<(Vec<SearchHit>, u64, Option<f64>, Option<Map<String, Value>>, Vec<SortSpec>)> {
+    pub(super) async fn search_raw(&self, request: RawSearch<'_>) -> Result<SearchResult> {
+        let RawSearch {
+            query_val,
+            from,
+            size,
+            track_total_hits,
+            track_scores,
+            min_score,
+            sort_raw,
+            search_after_raw,
+            source_filter,
+            hl_req,
+            collapse_raw,
+            aggs_raw,
+        } = request;
         let (searcher, index, fast_field_cache) = self.searcher_index_and_cache().await?;
         let schema = Arc::clone(&self.schema);
         let index_name = self.name.clone();
@@ -893,31 +929,31 @@ impl ManagedIndex {
             };
             let compile_ms = t_compile.elapsed().as_millis() as u64;
 
+            let agg_ctx = AggContext {
+                searcher: &searcher,
+                schema: &schema,
+                index: &index,
+                index_name: &index_name,
+                hl_spec: Some(&compiled.highlight),
+                force_scoring: force_scoring_for_filter,
+                fast_field_cache: Some(&fast_field_cache),
+            };
             // Fast single-pass path for aggregation-only queries (`size: 0` + `aggs` without
             // `collapse`): avoid scanning the index twice (once for `Count`, once for `aggs`).
-            if size == 0
-                && collapse_spec.is_none()
-                && aggs_owned.as_ref().map_or(false, |a| !a.is_empty())
+            if let Some(aggs_map) = aggs_owned
+                .as_ref()
+                .filter(|aggs| size == 0 && collapse_spec.is_none() && !aggs.is_empty())
             {
                 let t_aggs = Instant::now();
-                let aggs_map = aggs_owned.as_ref().unwrap();
                 let (aggs, total) = execute_aggregations_with_count(
                     aggs_map,
                     &*effective_query,
-                    &searcher,
-                    &schema,
-                    &index,
-                    &index_name,
-                    Some(&compiled.highlight),
-                    force_scoring_for_filter,
-                    Some(&fast_field_cache),
+                    agg_ctx,
                     track_total_hits,
                 )?;
                 let aggs_ms = t_aggs.elapsed().as_millis() as u64;
-                if let Ok(mut guard) = compiled.runtime_error.lock() {
-                    if let Some(msg) = guard.take() {
-                        return Err(AppError::Invalid(msg));
-                    }
+                if let Some(msg) = compiled.runtime_error.get() {
+                    return Err(AppError::Invalid(msg.clone()));
                 }
                 let total_ms = t_total.elapsed().as_millis() as u64;
                 if total_ms >= slow_query_threshold_ms() {
@@ -942,57 +978,54 @@ impl ManagedIndex {
                         "slow search query"
                     );
                 }
-                return Ok((Vec::new(), total, None, Some(aggs), sort_specs));
+                return Ok(SearchResult {
+                    total,
+                    aggs: Some(aggs),
+                    sort_specs,
+                    ..Default::default()
+                });
             }
 
             let (hits, total, max_score, hit_timings) = execute_single_index_hits_timed(
-                &searcher,
-                &schema,
-                &index_name,
-                &*effective_query,
-                from,
-                size,
-                track_total_hits,
-                track_scores,
-                force_scoring_for_filter,
-                &sort_specs,
-                has_explicit_sort,
-                search_after.as_deref(),
-                &source_filter,
-                hl_req.as_ref(),
-                Some(&compiled.highlight),
-                collapse_spec.as_ref(),
-                Some(&fast_field_cache),
+                SearchContext {
+                    hit: HitContext {
+                        searcher: &searcher,
+                        schema: &schema,
+                        index_name: &index_name,
+                        source_filter: &source_filter,
+                        hl_req: hl_req.as_ref(),
+                        hl_spec: Some(&compiled.highlight),
+                    },
+                    query: &*effective_query,
+                    from,
+                    size,
+                    track_total_hits,
+                    track_scores,
+                    force_scoring_for_filter,
+                    sort_specs: &sort_specs,
+                    has_explicit_sort,
+                    search_after: search_after.as_deref(),
+                    collapse: collapse_spec.as_ref(),
+                    fast_field_cache: Some(&fast_field_cache),
+                },
                 exec_opt.as_ref(),
             )?;
 
-            if let Ok(mut guard) = compiled.runtime_error.lock() {
-                if let Some(msg) = guard.take() {
-                    return Err(AppError::Invalid(msg));
-                }
+            if let Some(msg) = compiled.runtime_error.get() {
+                return Err(AppError::Invalid(msg.clone()));
             }
 
             let t_aggs = Instant::now();
             let aggs = match &aggs_owned {
-                Some(a) if !a.is_empty() => Some(execute_aggregations(
-                    a,
-                    &*effective_query,
-                    &searcher,
-                    &schema,
-                    &index,
-                    &index_name,
-                    Some(&compiled.highlight),
-                    force_scoring_for_filter,
-                    Some(&fast_field_cache),
-                )?),
+                Some(a) if !a.is_empty() => {
+                    Some(execute_aggregations(a, &*effective_query, agg_ctx)?)
+                }
                 _ => None,
             };
             let aggs_ms = t_aggs.elapsed().as_millis() as u64;
 
-            if let Ok(mut guard) = compiled.runtime_error.lock() {
-                if let Some(msg) = guard.take() {
-                    return Err(AppError::Invalid(msg));
-                }
+            if let Some(msg) = compiled.runtime_error.get() {
+                return Err(AppError::Invalid(msg.clone()));
             }
 
             let total_ms = t_total.elapsed().as_millis() as u64;
@@ -1019,7 +1052,13 @@ impl ManagedIndex {
                 );
             }
 
-            Ok((hits, total, max_score, aggs, sort_specs))
+            Ok(SearchResult {
+                hits,
+                total,
+                max_score,
+                aggs,
+                sort_specs,
+            })
         })
         .await
         .map_err(|e| AppError::Internal(format!("search task panicked: {e}")))?
