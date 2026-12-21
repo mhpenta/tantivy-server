@@ -15,7 +15,7 @@ use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery,
     FuzzyTermQuery, Occur, PhraseQuery, Query, RegexQuery, TermQuery, TermSetQuery,
 };
-use tantivy::schema::IndexRecordOption;
+use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DateTime, Index, Score, Term};
 
 use crate::engine::fast_field_cache::FastFieldCache;
@@ -52,10 +52,14 @@ pub struct HighlightSpec {
 
 impl HighlightSpec {
     pub fn add_term(&mut self, field: &str, term: String) {
-        self.terms
-            .entry(field.to_string())
-            .or_default()
-            .insert(term);
+        self.add_terms(field, [term]);
+    }
+
+    fn add_terms(&mut self, field: &str, terms: impl IntoIterator<Item = String>) {
+        let entry = self.terms.entry(field.to_owned()).or_default();
+        for term in terms {
+            entry.insert(term);
+        }
     }
 
     pub fn add_prefix(&mut self, field: &str, prefix: String) {
@@ -72,6 +76,17 @@ impl HighlightSpec {
         }
     }
 
+    fn add_analyzed_phrase(
+        &mut self,
+        field: &str,
+        tokens: Vec<(usize, String)>,
+        slop: u32,
+        last_is_prefix: bool,
+    ) {
+        let words = tokens.into_iter().map(|(_, word)| word);
+        self.add_phrase_words(field, words, slop as usize, last_is_prefix);
+    }
+
     pub fn add_phrase(
         &mut self,
         field: &str,
@@ -79,16 +94,26 @@ impl HighlightSpec {
         slop: usize,
         last_is_prefix: bool,
     ) {
-        if terms.len() >= 2 {
+        self.add_phrase_words(field, terms.into_iter(), slop, last_is_prefix);
+    }
+
+    fn add_phrase_words(
+        &mut self,
+        field: &str,
+        mut words: impl ExactSizeIterator<Item = String>,
+        slop: usize,
+        last_is_prefix: bool,
+    ) {
+        if words.len() >= 2 {
             self.phrases
                 .entry(field.to_string())
                 .or_default()
                 .push(HighlightPhrase {
-                    terms,
+                    terms: words.collect(),
                     slop,
                     last_is_prefix,
                 });
-        } else if let Some(single) = terms.into_iter().next() {
+        } else if let Some(single) = words.next() {
             if last_is_prefix {
                 self.add_prefix(field, single);
             } else {
@@ -696,60 +721,66 @@ fn compile_match_field(
         return Ok(Box::new(EmptyQuery));
     }
 
-    let mut subqueries: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(tokens.len());
-    let mut exact_terms: Vec<(Term, IndexRecordOption)> = Vec::with_capacity(tokens.len());
-    let mut any_fuzzy = false;
-    let occur = if operator_and {
-        Occur::Must
-    } else {
-        Occur::Should
+    let fuzziness = match fuzziness {
+        Some(value) => Fuzziness::try_from(value)?,
+        None => Fuzziness::Exact,
     };
     let rec_opt = if filter_context {
         IndexRecordOption::Basic
     } else {
         IndexRecordOption::WithFreqs
     };
-
-    for (_, tok) in tokens {
-        if !filter_context {
-            hl.add_term(field_name, tok.clone());
+    let token_query = |word: &str| -> Box<dyn Query> {
+        let term = Term::from_field_text(handle, word);
+        match fuzziness.distance(word) {
+            0 => Box::new(TermQuery::new(term, rec_opt)),
+            dist => Box::new(FuzzyTermQuery::new(term, dist, true)),
         }
-        let term = Term::from_field_text(handle, &tok);
-        let dist = resolve_fuzziness(fuzziness, tok.len())?;
-        let sub: Box<dyn Query> = if dist > 0 {
-            any_fuzzy = true;
-            Box::new(FuzzyTermQuery::new(term, dist, true))
+    };
+    let min_should = if operator_and || tokens.len() == 1 {
+        0
+    } else {
+        parse_min_should_match(min_should_raw, tokens.len(), false)?
+    };
+    // AUTO can still produce an exact union when every token is short.
+    let use_seekable_union = in_conjunction
+        && !operator_and
+        && min_should <= 1
+        && (2..=32).contains(&tokens.len())
+        && (fuzziness == Fuzziness::Exact
+            || tokens.iter().all(|(_, word)| fuzziness.distance(word) == 0));
+
+    let query: Box<dyn Query> = if let [(_, word)] = tokens.as_slice() {
+        apply_boost(token_query(word), boost)
+    } else if min_should > tokens.len() {
+        Box::new(EmptyQuery)
+    } else if use_seekable_union {
+        let terms = tokens
+            .iter()
+            .map(|(_, word)| (Term::from_field_text(handle, word), rec_opt))
+            .collect();
+        apply_boost(Box::new(SeekableTermUnionQuery::new(terms)), boost)
+    } else {
+        let occur = if operator_and {
+            Occur::Must
         } else {
-            exact_terms.push((term.clone(), rec_opt));
-            Box::new(TermQuery::new(term, rec_opt))
+            Occur::Should
         };
-        subqueries.push((occur, sub));
-    }
-
-    if subqueries.len() == 1 {
-        return Ok(apply_boost(subqueries.pop().unwrap().1, boost));
-    }
-
-    if !operator_and {
-        let min_m = parse_min_should_match(min_should_raw, subqueries.len(), false)?;
-        if min_m > subqueries.len() {
-            return Ok(Box::new(EmptyQuery));
+        let clauses = tokens
+            .iter()
+            .map(|(_, word)| (occur, token_query(word)))
+            .collect();
+        let mut boolean = BooleanQuery::new(clauses);
+        if min_should > 0 {
+            boolean.set_minimum_number_should_match(min_should);
         }
-        if in_conjunction && !any_fuzzy && min_m <= 1 && exact_terms.len() <= 32 {
-            return Ok(apply_boost(
-                Box::new(SeekableTermUnionQuery::new(exact_terms)),
-                boost,
-            ));
-        }
-        let mut bq = BooleanQuery::new(subqueries);
-        if min_m > 0 {
-            bq.set_minimum_number_should_match(min_m);
-        }
-        return Ok(apply_boost(Box::new(bq), boost));
-    }
+        apply_boost(Box::new(boolean), boost)
+    };
 
-    let bq = BooleanQuery::new(subqueries);
-    Ok(apply_boost(Box::new(bq), boost))
+    if !filter_context {
+        hl.add_terms(field_name, tokens.into_iter().map(|(_, word)| word));
+    }
+    Ok(query)
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -816,37 +847,39 @@ fn compile_phrase_field(
         return Ok(Box::new(EmptyQuery));
     }
 
+    let query = phrase_query(handle, &tokens, slop, max_expansions);
     if !filter_context {
-        let phrase_words: Vec<String> = tokens.iter().map(|(_, t)| t.clone()).collect();
-        hl.add_phrase(
-            field_name,
-            phrase_words,
-            slop as usize,
-            max_expansions.is_some(),
-        );
+        hl.add_analyzed_phrase(field_name, tokens, slop, max_expansions.is_some());
+    }
+    Ok(apply_boost(query, boost))
+}
+
+fn phrase_query(
+    field: Field,
+    tokens: &[(usize, String)],
+    slop: u32,
+    max_expansions: Option<u32>,
+) -> Box<dyn Query> {
+    match tokens {
+        [] => return Box::new(EmptyQuery),
+        [(_, word)] if max_expansions.is_none() => {
+            let term = Term::from_field_text(field, word);
+            return Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs));
+        }
+        _ => {}
     }
 
-    if max_expansions.is_none() && tokens.len() == 1 {
-        let term = Term::from_field_text(handle, &tokens[0].1);
-        return Ok(apply_boost(
-            Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)),
-            boost,
-        ));
-    }
-
-    let terms_with_offset: Vec<(usize, Term)> = tokens
-        .into_iter()
-        .map(|(pos, tok)| (pos, Term::from_field_text(handle, &tok)))
+    let terms = tokens
+        .iter()
+        .map(|(pos, word)| (*pos, Term::from_field_text(field, word)))
         .collect();
-    if let Some(max_expansions) = max_expansions {
-        let mut ppq = ScoredPhrasePrefixQuery::new_with_offset(terms_with_offset);
-        ppq.set_max_expansions(max_expansions);
-        ppq.set_slop(slop);
-        Ok(apply_boost(Box::new(ppq), boost))
+    if let Some(limit) = max_expansions {
+        let mut query = ScoredPhrasePrefixQuery::new_with_offset(terms);
+        query.set_max_expansions(limit);
+        query.set_slop(slop);
+        Box::new(query)
     } else {
-        let mut pq = PhraseQuery::new_with_offset(terms_with_offset);
-        pq.set_slop(slop);
-        Ok(apply_boost(Box::new(pq), boost))
+        Box::new(PhraseQuery::new_with_offset_and_slop(terms, slop))
     }
 }
 
@@ -1036,6 +1069,8 @@ fn compile_intervals(
         .map(|b| b as Score)
         .unwrap_or(1.0);
     let boost = top_boost.unwrap_or(1.0) * rule_boost;
+    let exact_leaf =
+        |(_, word): &(usize, String)| IntervalLeafTerm::Exact(Term::from_field_text(handle, word));
 
     if let Some(match_rule) = rule.get("match").and_then(|v| v.as_object()) {
         let query_str = match_rule
@@ -1052,39 +1087,18 @@ fn compile_intervals(
             return Ok(Box::new(EmptyQuery));
         }
 
-        if !filter_context {
-            let words: Vec<String> = tokens.iter().map(|(_, t)| t.clone()).collect();
-            if ordered && max_gaps == Some(0) {
-                hl.add_phrase(field_name, words, 0, false);
-            } else {
-                for w in words {
-                    hl.add_term(field_name, w);
-                }
+        if tokens.len() == 1 || (ordered && max_gaps == Some(0)) {
+            let query = phrase_query(handle, &tokens, 0, None);
+            if !filter_context {
+                hl.add_analyzed_phrase(field_name, tokens, 0, false);
             }
+            return Ok(apply_boost(query, Some(boost)));
         }
 
-        if tokens.len() == 1 {
-            let term = Term::from_field_text(handle, &tokens[0].1);
-            return Ok(apply_boost(
-                Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)),
-                Some(boost),
-            ));
+        let leaves = tokens.iter().map(exact_leaf).collect();
+        if !filter_context {
+            hl.add_terms(field_name, tokens.into_iter().map(|(_, word)| word));
         }
-
-        // Fast path: exact ordered phrase (max_gaps == 0) uses Tantivy's native PhraseQuery!
-        if ordered && max_gaps == Some(0) {
-            let terms_with_offset: Vec<(usize, Term)> = tokens
-                .into_iter()
-                .map(|(pos, tok)| (pos, Term::from_field_text(handle, &tok)))
-                .collect();
-            let pq = PhraseQuery::new_with_offset(terms_with_offset);
-            return Ok(apply_boost(Box::new(pq), Some(boost)));
-        }
-
-        let leaves: Vec<IntervalLeafTerm> = tokens
-            .into_iter()
-            .map(|(_, tok)| IntervalLeafTerm::Exact(Term::from_field_text(handle, &tok)))
-            .collect();
         return Ok(Box::new(IntervalsQuery::new(
             handle, leaves, ordered, max_gaps, boost,
         )));
@@ -1096,10 +1110,10 @@ fn compile_intervals(
             .and_then(|v| v.as_str())
             .ok_or_else(|| AppError::Invalid("intervals.prefix requires 'prefix'".into()))?
             .to_lowercase();
-        if !filter_context {
-            hl.add_prefix(field_name, p.clone());
-        }
         let pattern = format!("{}.*", escape_regex(&p));
+        if !filter_context {
+            hl.add_prefix(field_name, p);
+        }
         let q: Box<dyn Query> = Box::new(
             RegexQuery::from_pattern(&pattern, handle)
                 .map_err(|e| AppError::Invalid(format!("invalid interval prefix: {e}")))?,
@@ -1136,15 +1150,13 @@ fn compile_intervals(
                     .get("query")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| AppError::Invalid("intervals leaf match requires 'query'".into()))?;
-                let toks = analyze_terms(index, analyzer, qs);
-                if toks.is_empty() {
+                let tokens = analyze_terms(index, analyzer, qs);
+                if tokens.is_empty() {
                     return Ok(Box::new(EmptyQuery));
                 }
-                for (_, tok) in toks {
-                    if !filter_context {
-                        hl.add_term(field_name, tok.clone());
-                    }
-                    leaves.push(IntervalLeafTerm::Exact(Term::from_field_text(handle, &tok)));
+                leaves.extend(tokens.iter().map(exact_leaf));
+                if !filter_context {
+                    hl.add_terms(field_name, tokens.into_iter().map(|(_, word)| word));
                 }
             } else if let Some(p) = item_obj.get("prefix").and_then(|v| v.as_object()) {
                 let pref = p
@@ -1348,31 +1360,50 @@ fn parse_min_should_match(
     }
 }
 
-fn resolve_fuzziness(raw: Option<&Value>, token_len: usize) -> Result<u8> {
-    let Some(v) = raw else {
-        return Ok(0);
-    };
-    match v {
-        Value::Number(n) => match n.as_u64() {
-            Some(0) => Ok(0),
-            Some(1) => Ok(1),
-            Some(2) => Ok(2),
-            _ => Err(AppError::Invalid("fuzziness must be 0, 1, 2, or AUTO".into())),
-        },
-        Value::String(s) => match s.trim().to_ascii_uppercase().as_str() {
-            "0" => Ok(0),
-            "1" => Ok(1),
-            "2" => Ok(2),
-            "AUTO" => Ok(if token_len <= 2 {
-                0
-            } else if token_len <= 5 {
-                1
-            } else {
-                2
-            }),
-            _ => Err(AppError::Invalid(format!("unsupported fuzziness '{s}'"))),
-        },
-        _ => Err(AppError::Invalid("invalid fuzziness value".into())),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fuzziness {
+    Exact,
+    Distance(u8),
+    Auto,
+}
+
+impl TryFrom<&Value> for Fuzziness {
+    type Error = AppError;
+
+    fn try_from(raw: &Value) -> Result<Self> {
+        match raw {
+            Value::Number(n) => match n.as_u64() {
+                Some(0) => Ok(Self::Exact),
+                Some(1) => Ok(Self::Distance(1)),
+                Some(2) => Ok(Self::Distance(2)),
+                _ => Err(AppError::Invalid(
+                    "fuzziness must be 0, 1, 2, or AUTO".into(),
+                )),
+            },
+            Value::String(s) => match s.trim() {
+                "0" => Ok(Self::Exact),
+                "1" => Ok(Self::Distance(1)),
+                "2" => Ok(Self::Distance(2)),
+                v if v.eq_ignore_ascii_case("auto") => Ok(Self::Auto),
+                _ => Err(AppError::Invalid(format!("unsupported fuzziness '{s}'"))),
+            },
+            _ => Err(AppError::Invalid("invalid fuzziness value".into())),
+        }
+    }
+}
+
+impl Fuzziness {
+    /// AUTO counts Unicode characters in the analyzed token, up to its last threshold.
+    fn distance(self, token: &str) -> u8 {
+        match self {
+            Self::Exact => 0,
+            Self::Distance(edits) => edits,
+            Self::Auto => match token.chars().take(6).count() {
+                0..=2 => 0,
+                3..=5 => 1,
+                _ => 2,
+            },
+        }
     }
 }
 
@@ -1416,4 +1447,239 @@ pub(crate) fn wildcard_to_regex(pat: &str, case_insensitive: bool) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tantivy::collector::Count;
+
+    #[test]
+    fn match_selects_a_seekable_union_only_for_eligible_clauses() -> Result<()> {
+        let mappings = json!({"properties": {"body": {"type": "text"}}});
+        let schema = CompiledSchema::from_es_definition(None, Some(&mappings))?;
+        let index = Index::create_in_ram(schema.tantivy_schema.clone());
+        crate::engine::schema::register_analyzers(&index);
+        let compile = |raw: Value, in_conjunction| {
+            compile_match_field(
+                "body",
+                MatchOptions::parse(&raw)?,
+                &schema,
+                &index,
+                false,
+                in_conjunction,
+                &mut HighlightSpec::default(),
+            )
+        };
+
+        assert!(compile(json!("net income"), false)?.is::<BooleanQuery>());
+        for raw in [
+            json!("net income"),
+            json!("tax ".repeat(32)),
+            json!({"query": "US EU", "fuzziness": "AUTO"}),
+            json!({"query": "net income", "minimum_should_match": "50%"}),
+        ] {
+            assert!(compile(raw, true)?.is::<SeekableTermUnionQuery>());
+        }
+        for raw in [
+            json!("tax ".repeat(33)),
+            json!({"query": "US risk", "fuzziness": "AUTO"}),
+            json!({"query": "net income", "fuzziness": 1}),
+            json!({"query": "net income", "minimum_should_match": 2}),
+            json!({"query": "net income", "operator": "and", "minimum_should_match": -1}),
+        ] {
+            assert!(compile(raw, true)?.is::<BooleanQuery>());
+        }
+        let single = json!({"query": "risk", "minimum_should_match": -1});
+        assert!(compile(single, true)?.is::<TermQuery>());
+        let impossible = json!({"query": "net income", "minimum_should_match": 3});
+        assert!(compile(impossible, true)?.is::<EmptyQuery>());
+        let invalid = json!({"query": "net income", "minimum_should_match": -1});
+        assert!(compile(invalid, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn analyzed_highlights_preserve_term_phrase_and_prefix_rules() -> Result<()> {
+        let mappings = json!({"properties": {"body": {"type": "text"}}});
+        let schema = CompiledSchema::from_es_definition(None, Some(&mappings))?;
+        let index = Index::create_in_ram(schema.tantivy_schema.clone());
+        crate::engine::schema::register_analyzers(&index);
+        let highlights = |query: Value| -> Result<HighlightSpec> {
+            Ok(compile_es_query(&query, &schema, &index)?.highlight)
+        };
+        let hl = highlights(json!({"bool": {"must": [
+            {"match": {"body": "Revenue"}},
+            {"match_phrase": {"body": "Profit"}},
+            {"match_phrase_prefix": {"body": "Oper"}},
+            {"intervals": {"body": {"match": {"query": "Net Income"}}}},
+            {"query_string": {"query": "Cash~1 AND \"Bonds\" NOT \"Tax Rate\" NOT Fee"}}
+        ]}}))?;
+        assert_eq!(
+            hl.terms["body"],
+            ["revenue", "profit", "net", "income", "cash", "bonds"]
+                .map(String::from)
+                .into()
+        );
+        assert_eq!(hl.prefixes["body"], ["oper"]);
+        assert!(hl.phrases.is_empty());
+
+        let clauses = json!([
+            {"match": {"body": "Net net income"}},
+            {"intervals": {"body": {"all_of": {"intervals": [
+                {"match": {"query": "Gross Income"}},
+                {"prefix": {"prefix": "Oper"}},
+                {"match": {"query": "Gross Margin"}}
+            ]}}}}
+        ]);
+        let hl = highlights(json!({"bool": {"must": clauses}}))?;
+        assert_eq!(
+            hl.terms["body"],
+            ["net", "income", "gross", "margin"]
+                .map(String::from)
+                .into()
+        );
+        assert_eq!(hl.prefixes["body"], ["oper"]);
+        let filtered = highlights(json!({"bool": {"filter": clauses}}))?;
+        assert!(filtered.terms.is_empty());
+        assert!(filtered.prefixes.is_empty());
+
+        for (query, slop, prefix) in [
+            (
+                json!({"match_phrase": {"body": {"query": "Net Income", "slop": 2}}}),
+                2,
+                false,
+            ),
+            (
+                json!({"match_phrase_prefix": {"body": "Net Income"}}),
+                0,
+                true,
+            ),
+            (
+                json!({"intervals": {"body": {"match": {
+                    "query": "Net Income", "ordered": true, "max_gaps": 0
+                }}}}),
+                0,
+                false,
+            ),
+            (
+                json!({"query_string": {"query": "\"Net Income\"~3"}}),
+                3,
+                false,
+            ),
+            (json!({"query_string": {"query": "Net-Income"}}), 0, false),
+        ] {
+            let hl = highlights(query.clone())?;
+            assert!(hl.terms.is_empty());
+            let phrases = &hl.phrases["body"];
+            assert_eq!(phrases.len(), 1);
+            assert_eq!(phrases[0].terms, ["net", "income"]);
+            assert_eq!(phrases[0].slop, slop);
+            assert_eq!(phrases[0].last_is_prefix, prefix);
+
+            let filtered = highlights(json!({"bool": {"filter": query}}))?;
+            assert!(filtered.terms.is_empty());
+            assert!(filtered.prefixes.is_empty());
+            assert!(filtered.phrases.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn phrase_queries_preserve_gaps_left_by_stop_words() -> Result<()> {
+        let mappings = json!({"properties": {"body": {"type": "text", "analyzer": "english"}}});
+        let schema = CompiledSchema::from_es_definition(None, Some(&mappings))?;
+        let index = Index::create_in_ram(schema.tantivy_schema.clone());
+        crate::engine::schema::register_analyzers(&index);
+        let mut writer = index.writer_with_num_threads(1, 15_000_000)?;
+        writer.add_document(schema.build_document("1", &json!({"body": "risk and return"}))?)?;
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        for query in [
+            json!({"match_phrase": {"body": "risk and return"}}),
+            json!({"query_string": {"query": "\"risk and return\""}}),
+            json!({"intervals": {"body": {"match": {
+                "query": "risk and return", "ordered": true, "max_gaps": 0
+            }}}}),
+        ] {
+            let compiled = compile_es_query(&query, &schema, &index)?;
+            assert_eq!(searcher.search(&*compiled.query, &Count)?, 1, "{query}");
+        }
+        let adjacent = json!({"match_phrase": {"body": "risk return"}});
+        let compiled = compile_es_query(&adjacent, &schema, &index)?;
+        assert_eq!(searcher.search(&*compiled.query, &Count)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn fuzziness_accepts_only_supported_edit_limits() -> Result<()> {
+        let auto = Fuzziness::try_from(&json!("AUTO"))?;
+        for tokens in [
+            ["", "a", "ab", "sec", "stock", "filing", "revenue"],
+            ["", "猫", "éé", "São", "Mærsk", "Zürich", "société"],
+        ] {
+            assert_eq!(tokens.map(|s| auto.distance(s)), [0, 0, 0, 1, 1, 2, 2]);
+        }
+        for edits in 0..=2 {
+            let fixed = Fuzziness::try_from(&json!(edits))?;
+            assert_eq!(fixed, Fuzziness::try_from(&json!(edits.to_string()))?);
+            assert_eq!(fixed.distance("猫"), edits);
+            assert_eq!(fixed.distance("filing"), edits);
+        }
+        for invalid in [json!(-1), json!(3), json!(1.5), json!("3"), json!(true)] {
+            assert!(Fuzziness::try_from(&invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fuzziness_applies_per_analyzed_token() -> Result<()> {
+        let mappings = json!({"properties": {
+            "title": {"type": "text"}, "tag": {"type": "keyword"}
+        }});
+        let schema = CompiledSchema::from_es_definition(None, Some(&mappings))?;
+        let index = Index::create_in_ram(schema.tantivy_schema.clone());
+        crate::engine::schema::register_analyzers(&index);
+        let mut writer = index.writer_with_num_threads(1, 15_000_000)?;
+        let doc = json!({"title": "ab rust planet éa Maersk", "tag": "rust"});
+        writer.add_document(schema.build_document("1", &doc)?)?;
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let count = |query: Value| -> Result<usize> {
+            let compiled = compile_es_query(&query, &schema, &index)?;
+            Ok(searcher.search(&*compiled.query, &Count)?)
+        };
+        let auto = |text: &str| {
+            count(json!({"match": {"title": {
+                "query": text, "operator": "and", "fuzziness": " AuTo "
+            }}}))
+        };
+
+        assert_eq!(auto("ab ruts planxx")?, 1);
+        assert_eq!(auto("ac ruts planxx")?, 0);
+        assert_eq!(auto("éa")?, 1);
+        assert_eq!(auto("éé")?, 0);
+        assert_eq!(auto("Mærsk")?, 0);
+        let fixed = json!({"match": {"title": {"query": "Mærsk", "fuzziness": 2}}});
+        assert_eq!(count(fixed)?, 1);
+        assert_eq!(count(json!({"match": {"title": "ruts"}}))?, 0);
+        let multi = json!({"multi_match": {
+            "query": "ruts", "fields": ["title", "tag"], "fuzziness": "1"
+        }});
+        assert_eq!(count(multi)?, 1);
+
+        // Validate fuzziness only when the field actually produces text tokens.
+        let invalid = |field: &str, text: &str| {
+            count(json!({"match": {(field): {"query": text, "fuzziness": null}}}))
+        };
+        assert!(matches!(
+            invalid("title", "rust"),
+            Err(AppError::Invalid(_))
+        ));
+        assert_eq!(invalid("title", "")?, 0);
+        assert_eq!(invalid("tag", "rust")?, 1);
+        assert_eq!(invalid("missing", "rust")?, 0);
+        Ok(())
+    }
 }

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use chrono::{DateTime as ChronoDateTime, Utc};
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use tantivy::collector::{Collector, Count, SegmentCollector, TopDocs};
 use tantivy::columnar::{Cardinality, StrColumn, TermOrdHit};
 use tantivy::query::{EnableScoring, Query};
@@ -83,14 +83,20 @@ pub enum SortValue {
     Missing,
 }
 
+impl From<SortValue> for Value {
+    fn from(value: SortValue) -> Self {
+        match value {
+            SortValue::F64(f) => f.into(),
+            SortValue::I64(i) => i.into(),
+            SortValue::Str(s) => Self::String(s),
+            SortValue::Missing => Self::Null,
+        }
+    }
+}
+
 impl SortValue {
     pub fn to_json(&self) -> Value {
-        match self {
-            SortValue::F64(f) => json!(f),
-            SortValue::I64(i) => json!(i),
-            SortValue::Str(s) => Value::String(s.clone()),
-            SortValue::Missing => Value::Null,
-        }
+        self.clone().into()
     }
 
     pub fn from_json(v: &Value, spec: &SortSpec) -> Result<Self> {
@@ -666,13 +672,17 @@ pub enum CollapseKey {
 
 impl CollapseKey {
     pub fn to_es_field_value(&self) -> Option<Value> {
+        self.clone().into_es_field_value()
+    }
+
+    pub fn into_es_field_value(self) -> Option<Value> {
         match self {
             CollapseKey::Missing => None,
-            CollapseKey::Str(s) => Some(Value::String(s.clone())),
-            CollapseKey::I64(n) => Some(json!(n)),
-            CollapseKey::F64Bits(b) => Some(json!(f64::from_bits(*b))),
+            CollapseKey::Str(s) => Some(Value::String(s)),
+            CollapseKey::I64(n) => Some(n.into()),
+            CollapseKey::F64Bits(b) => Some(f64::from_bits(b).into()),
             CollapseKey::DateNs(ns) => {
-                let dt = ChronoDateTime::<Utc>::from_timestamp_nanos(*ns);
+                let dt = ChronoDateTime::<Utc>::from_timestamp_nanos(ns);
                 Some(Value::String(dt.to_rfc3339()))
             }
         }
@@ -1920,10 +1930,23 @@ pub(super) fn hydrate_hit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use tantivy::merge_policy::NoMergePolicy;
     use tantivy::query::{AllQuery, EmptyQuery, TermQuery};
     use tantivy::schema::IndexRecordOption;
     use tantivy::{Index, ReloadPolicy, Term};
+
+    #[test]
+    fn owned_sort_and_collapse_keys_reuse_string_storage() {
+        let sort = String::from("doc42");
+        let group = String::from("red");
+        let sort_ptr = sort.as_ptr();
+        let group_ptr = group.as_ptr();
+        let value = Value::from(SortValue::Str(sort));
+        let field = CollapseKey::Str(group).into_es_field_value().unwrap();
+        assert_eq!(value.as_str().unwrap().as_ptr(), sort_ptr);
+        assert_eq!(field.as_str().unwrap().as_ptr(), group_ptr);
+    }
 
     #[test]
     fn source_filter_keeps_dotted_parents_and_reuses_their_storage() {

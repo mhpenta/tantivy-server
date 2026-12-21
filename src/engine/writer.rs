@@ -1,3 +1,4 @@
+use std::str::FromStr;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle};
@@ -22,21 +23,30 @@ pub enum RefreshPolicy {
     WaitFor,
 }
 
+impl FromStr for RefreshPolicy {
+    type Err = AppError;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        let value = raw.trim();
+        if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("wait_for") {
+            Ok(Self::WaitFor)
+        } else if value.eq_ignore_ascii_case("false") {
+            Ok(Self::None)
+        } else {
+            Err(AppError::Invalid(format!(
+                "invalid refresh parameter '{}'; expected true, false, or wait_for",
+                value.to_ascii_lowercase()
+            )))
+        }
+    }
+}
+
 impl RefreshPolicy {
     pub fn from_param(param: Option<&str>, default_wait: bool) -> Result<Self> {
-        match param.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-            None | Some("") => {
-                if default_wait {
-                    Ok(RefreshPolicy::WaitFor)
-                } else {
-                    Ok(RefreshPolicy::None)
-                }
-            }
-            Some("true") | Some("wait_for") => Ok(RefreshPolicy::WaitFor),
-            Some("false") => Ok(RefreshPolicy::None),
-            Some(other) => Err(AppError::Invalid(format!(
-                "invalid refresh parameter '{other}'; expected true, false, or wait_for"
-            ))),
+        match param {
+            Some(value) if !value.trim().is_empty() => value.parse(),
+            _ if default_wait => Ok(Self::WaitFor),
+            _ => Ok(Self::None),
         }
     }
 }
@@ -325,6 +335,41 @@ fn run_writer_loop(
 mod tests {
     use super::*;
     use tantivy::schema::{Schema, STRING};
+
+    #[test]
+    fn refresh_param_defaults_only_when_missing_or_blank() {
+        assert!("  ".parse::<RefreshPolicy>().is_err());
+        for param in [None, Some(""), Some(" \t ")] {
+            assert_eq!(
+                RefreshPolicy::from_param(param, true).unwrap(),
+                RefreshPolicy::WaitFor
+            );
+            assert_eq!(
+                RefreshPolicy::from_param(param, false).unwrap(),
+                RefreshPolicy::None
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_refresh_values_override_both_defaults() {
+        for (raw, expected) in [
+            (" TrUe ", RefreshPolicy::WaitFor),
+            ("WAIT_FOR", RefreshPolicy::WaitFor),
+            (" false\t", RefreshPolicy::None),
+        ] {
+            assert_eq!(raw.parse::<RefreshPolicy>().unwrap(), expected);
+            for default_wait in [true, false] {
+                assert_eq!(
+                    RefreshPolicy::from_param(Some(raw), default_wait).unwrap(),
+                    expected
+                );
+            }
+        }
+        let err = RefreshPolicy::from_param(Some(" YeS "), true).unwrap_err();
+        assert!(matches!(err, AppError::Invalid(message)
+            if message == "invalid refresh parameter 'yes'; expected true, false, or wait_for"));
+    }
 
     #[tokio::test]
     async fn shutdown_reports_an_exited_worker() {

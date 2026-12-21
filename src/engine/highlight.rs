@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::str::FromStr;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -16,6 +17,25 @@ pub enum BoundaryScanner {
     Sentence,
     Word,
     Chars,
+}
+
+impl FromStr for BoundaryScanner {
+    type Err = AppError;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        if raw.eq_ignore_ascii_case("sentence") {
+            Ok(Self::Sentence)
+        } else if raw.eq_ignore_ascii_case("word") {
+            Ok(Self::Word)
+        } else if raw.eq_ignore_ascii_case("chars") {
+            Ok(Self::Chars)
+        } else {
+            Err(AppError::Invalid(format!(
+                "unsupported boundary_scanner '{}'",
+                raw.to_ascii_lowercase()
+            )))
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -108,7 +128,11 @@ impl HighlightRequest {
             .encoder
             .is_some_and(|s| s.eq_ignore_ascii_case("html"));
         let hl_type = defaults.highlighter.unwrap_or_default();
-        let scanner = parse_scanner(defaults.boundary_scanner, hl_type)?;
+        let scanner = match defaults.boundary_scanner {
+            Some(raw) => raw.parse()?,
+            None if hl_type.eq_ignore_ascii_case("unified") => BoundaryScanner::Sentence,
+            None => BoundaryScanner::Word,
+        };
         let size = defaults.fragment_size().unwrap_or(150);
         let max_scan =
             defaults
@@ -148,7 +172,7 @@ impl HighlightRequest {
                         .unwrap_or(3)
                         .clamp(1, 20),
                     boundary_scanner: match opts.boundary_scanner {
-                        Some(s) => parse_scanner(Some(s), hl_type)?,
+                        Some(s) => s.parse()?,
                         None => scanner,
                     },
                     boundary_max_scan: opts.boundary_max_scan.unwrap_or(max_scan),
@@ -187,26 +211,6 @@ impl HighlightRequest {
             None
         } else {
             Some(out)
-        }
-    }
-}
-
-fn parse_scanner(v: Option<&str>, hl_type: &str) -> Result<BoundaryScanner> {
-    match v {
-        Some(s) => match s.to_ascii_lowercase().as_str() {
-            "sentence" => Ok(BoundaryScanner::Sentence),
-            "word" => Ok(BoundaryScanner::Word),
-            "chars" => Ok(BoundaryScanner::Chars),
-            other => Err(AppError::Invalid(format!(
-                "unsupported boundary_scanner '{other}'"
-            ))),
-        },
-        None => {
-            if hl_type.eq_ignore_ascii_case("unified") {
-                Ok(BoundaryScanner::Sentence)
-            } else {
-                Ok(BoundaryScanner::Word)
-            }
         }
     }
 }
@@ -733,6 +737,18 @@ fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn boundary_scanners_ignore_case_and_default_to_words() -> Result<()> {
+        let req = HighlightRequest::from_es_value(&json!({
+            "fields": {"title": {}, "body": {"boundary_scanner": "ChArS"}}
+        }))?;
+        assert_eq!(req.fields["title"].boundary_scanner, BoundaryScanner::Word);
+        assert_eq!(req.fields["body"].boundary_scanner, BoundaryScanner::Chars);
+        assert!(" word ".parse::<BoundaryScanner>().is_err());
+        assert!("none".parse::<BoundaryScanner>().is_err());
+        Ok(())
+    }
 
     #[test]
     fn field_options_inherit_defaults_and_override_tags_and_limits() {

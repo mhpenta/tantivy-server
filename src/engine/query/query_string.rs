@@ -2,15 +2,15 @@ use std::ops::Bound;
 
 use serde_json::Value;
 use tantivy::query::{
-    AllQuery, BooleanQuery, EmptyQuery, FuzzyTermQuery, Occur, PhraseQuery, Query, RangeQuery,
-    RegexQuery, TermQuery,
+    AllQuery, BooleanQuery, EmptyQuery, FuzzyTermQuery, Occur, Query, RangeQuery, RegexQuery,
+    TermQuery,
 };
 use tantivy::schema::IndexRecordOption;
 use tantivy::{Index, Score, Term};
 
 use crate::engine::query::range::build_range_bound_term;
 use crate::engine::query::{
-    apply_boost, build_exact_term, escape_regex, wildcard_to_regex, HighlightSpec,
+    apply_boost, build_exact_term, escape_regex, phrase_query, wildcard_to_regex, HighlightSpec,
 };
 use crate::engine::schema::{analyze_terms, CompiledSchema, FieldKind};
 use crate::error::{AppError, Result};
@@ -753,31 +753,19 @@ impl<'a> QsParser<'a> {
         match spec.kind {
             FieldKind::Text => {
                 let analyzer = spec.analyzer.unwrap_or_default().as_str();
-                let toks = analyze_terms(self.index, analyzer, text);
-                if toks.is_empty() {
-                    return Ok(Box::new(EmptyQuery));
-                }
-                if toks.len() == 1 {
-                    let (_, tok) = &toks[0];
-                    if !negated && !self.filter_context {
-                        self.hl.add_term(field_name, tok.clone());
+                let tokens = analyze_terms(self.index, analyzer, text);
+                let query: Box<dyn Query> = match (tokens.as_slice(), fuzziness) {
+                    ([(_, word)], Some(dist)) if dist > 0 => {
+                        let term = Term::from_field_text(handle, word);
+                        Box::new(FuzzyTermQuery::new(term, dist, true))
                     }
-                    let term = Term::from_field_text(handle, tok);
-                    if let Some(dist) = fuzziness.filter(|&d| d > 0) {
-                        return Ok(Box::new(FuzzyTermQuery::new(term, dist, true)));
-                    }
-                    return Ok(Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)));
-                }
-                // Multi-token unquoted term (e.g. "10-K" -> ["10", "k"]): match consecutive phrase.
-                let words: Vec<String> = toks.iter().map(|(_, t)| t.clone()).collect();
+                    // A term such as 10-K analyzes to a consecutive phrase.
+                    _ => phrase_query(handle, &tokens, 0, None),
+                };
                 if !negated && !self.filter_context {
-                    self.hl.add_phrase(field_name, words, 0, false);
+                    self.hl.add_analyzed_phrase(field_name, tokens, 0, false);
                 }
-                let terms_with_pos: Vec<(usize, Term)> = toks
-                    .into_iter()
-                    .map(|(pos, t)| (pos, Term::from_field_text(handle, &t)))
-                    .collect();
-                Ok(Box::new(PhraseQuery::new_with_offset(terms_with_pos)))
+                Ok(query)
             }
             _ => {
                 let val = Value::String(text.to_string());
@@ -815,34 +803,12 @@ impl<'a> QsParser<'a> {
             let q: Box<dyn Query> = match spec.kind {
                 FieldKind::Text => {
                     let analyzer = spec.analyzer.unwrap_or_default().as_str();
-                    let toks = analyze_terms(self.index, analyzer, phrase_text);
-                    if toks.is_empty() {
-                        Box::new(EmptyQuery)
-                    } else if toks.len() == 1 {
-                        let (_, tok) = &toks[0];
-                        if !negated && !self.filter_context {
-                            self.hl.add_term(field_name, tok.clone());
-                        }
-                        Box::new(TermQuery::new(
-                            Term::from_field_text(handle, tok),
-                            IndexRecordOption::WithFreqs,
-                        ))
-                    } else {
-                        let words: Vec<String> = toks.iter().map(|(_, t)| t.clone()).collect();
-                        if !negated && !self.filter_context {
-                            self.hl
-                                .add_phrase(field_name, words, slop as usize, false);
-                        }
-                        let terms_with_pos: Vec<(usize, Term)> = toks
-                            .into_iter()
-                            .map(|(pos, t)| (pos, Term::from_field_text(handle, &t)))
-                            .collect();
-                        let mut pq = PhraseQuery::new_with_offset(terms_with_pos);
-                        if slop > 0 {
-                            pq.set_slop(slop);
-                        }
-                        Box::new(pq)
+                    let tokens = analyze_terms(self.index, analyzer, phrase_text);
+                    let query = phrase_query(handle, &tokens, slop, None);
+                    if !negated && !self.filter_context {
+                        self.hl.add_analyzed_phrase(field_name, tokens, slop, false);
                     }
+                    query
                 }
                 _ => {
                     let val = Value::String(phrase_text.to_string());

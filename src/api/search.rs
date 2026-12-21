@@ -253,31 +253,22 @@ impl SearchHit {
         let mut obj = Map::new();
         obj.insert("_index".into(), Value::String(self.index));
         obj.insert("_id".into(), Value::String(self.id));
-        obj.insert(
-            "_score".into(),
-            self.score.map(|s| json!(s)).unwrap_or(Value::Null),
-        );
+        obj.insert("_score".into(), Value::from(self.score));
         if let Some(src) = self.source {
             obj.insert("_source".into(), src);
         }
         if let Some(field) = self.collapse {
-            if let Some(value) = field.key.to_es_field_value() {
+            if let Some(value) = field.key.into_es_field_value() {
                 let mut fields = Map::new();
                 fields.insert(field.name, Value::Array(vec![value]));
                 obj.insert("fields".into(), Value::Object(fields));
             }
         }
         if let Some(hl) = self.highlight {
-            obj.insert(
-                "highlight".into(),
-                serde_json::to_value(hl).unwrap_or(Value::Null),
-            );
+            obj.insert("highlight".into(), Value::from_iter(hl));
         }
         if let Some(sort) = self.sort {
-            obj.insert(
-                "sort".into(),
-                Value::Array(sort.into_iter().map(|s| s.to_json()).collect()),
-            );
+            obj.insert("sort".into(), Value::from(sort));
         }
         if let Some(ih) = self.inner_hits {
             obj.insert("inner_hits".into(), Value::Object(render_inner_hits(ih)));
@@ -316,10 +307,7 @@ fn render_es(response: SearchResponse) -> Value {
         };
         hits_obj.insert("total".into(), json!({ "value": val, "relation": rel }));
     }
-    hits_obj.insert(
-        "max_score".into(),
-        max_score.map(|s| json!(s)).unwrap_or(Value::Null),
-    );
+    hits_obj.insert("max_score".into(), Value::from(max_score));
     hits_obj.insert("hits".into(), Value::Array(hits_json));
 
     let mut resp = Map::new();

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -39,12 +39,22 @@ impl HistogramData {
     }
 }
 
+type Counters = BTreeMap<String, u64>;
+
+fn increment(counters: &mut Counters, label: &str) {
+    if let Some(count) = counters.get_mut(label) {
+        *count += 1;
+    } else {
+        counters.insert(label.to_owned(), 1);
+    }
+}
+
 #[derive(Debug, Default)]
 struct MetricsInner {
     http: BTreeMap<String, BTreeMap<String, RouteMetrics>>,
-    index_ops: BTreeMap<(String, String), u64>,
-    searches: BTreeMap<String, u64>,
-    backup_runs: BTreeMap<String, u64>,
+    index_ops: BTreeMap<String, Counters>,
+    searches: Counters,
+    backup_runs: Counters,
     backup_latency: BTreeMap<String, HistogramData>,
 }
 
@@ -89,21 +99,23 @@ impl Metrics {
 
     pub fn record_index_operation(&self, index: &str, operation: &str) {
         let mut g = self.inner.lock();
-        *g.index_ops
-            .entry((index.to_string(), operation.to_string()))
-            .or_insert(0) += 1;
+        let operations = match g.index_ops.get_mut(index) {
+            Some(operations) => operations,
+            None => g.index_ops.entry(index.to_owned()).or_default(),
+        };
+        increment(operations, operation);
     }
 
     pub fn record_search(&self, indexes: &[String]) {
-        let mut g = self.inner.lock();
-        if indexes.is_empty() {
-            *g.searches.entry("_all".to_string()).or_insert(0) += 1;
-            return;
-        }
-        let mut seen = std::collections::HashSet::new();
-        for idx in indexes {
-            if seen.insert(idx.as_str()) {
-                *g.searches.entry(idx.clone()).or_insert(0) += 1;
+        match indexes {
+            [] => increment(&mut self.inner.lock().searches, "_all"),
+            [index] => increment(&mut self.inner.lock().searches, index),
+            indexes => {
+                let unique: HashSet<_> = indexes.iter().map(String::as_str).collect();
+                let mut g = self.inner.lock();
+                for index in unique {
+                    increment(&mut g.searches, index);
+                }
             }
         }
     }
@@ -111,7 +123,7 @@ impl Metrics {
     pub fn record_backup(&self, status: &str, duration: Duration) {
         let secs = duration.as_secs_f64();
         let mut g = self.inner.lock();
-        *g.backup_runs.entry(status.to_string()).or_insert(0) += 1;
+        increment(&mut g.backup_runs, status);
         g.backup_latency
             .entry(status.to_string())
             .or_insert_with(|| HistogramData::new(BACKUP_BUCKETS.len()))
@@ -144,7 +156,9 @@ impl Metrics {
             }
         }
 
-        out.push_str("# HELP tantivy_server_http_request_duration_seconds HTTP request duration by route.\n");
+        out.push_str(
+            "# HELP tantivy_server_http_request_duration_seconds HTTP request duration by route.\n",
+        );
         out.push_str("# TYPE tantivy_server_http_request_duration_seconds histogram\n");
         for (m, r, data) in routes() {
             let h = &data.latency;
@@ -172,13 +186,14 @@ impl Metrics {
 
         out.push_str("# HELP tantivy_server_index_operations_total Index operation counts by index and operation.\n");
         out.push_str("# TYPE tantivy_server_index_operations_total counter\n");
-        for ((idx, op), cnt) in &g.index_ops {
-            out.push_str(&format!(
-                "tantivy_server_index_operations_total{{index=\"{}\",operation=\"{}\"}} {}\n",
-                esc(idx),
-                esc(op),
-                cnt
-            ));
+        for (index, operations) in &g.index_ops {
+            let index = esc(index);
+            for (operation, count) in operations {
+                out.push_str(&format!(
+                    "tantivy_server_index_operations_total{{index=\"{index}\",operation=\"{}\"}} {count}\n",
+                    esc(operation)
+                ));
+            }
         }
 
         out.push_str("# HELP tantivy_server_search_total Successful search requests per searched index (_all for all open indexes).\n");
@@ -264,4 +279,57 @@ fn esc(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Metrics;
+
+    #[test]
+    fn index_operations_are_counted_and_sorted_by_index_then_operation() {
+        let metrics = Metrics::new();
+        metrics.record_index_operation("logs", "bulk_index");
+        metrics.record_index_operation("docs", "delete");
+        metrics.record_index_operation("docs", "bulk_index");
+        metrics.record_index_operation("docs", "bulk_index");
+
+        let output = metrics.render_prometheus(&[], 0);
+        let counters: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with("tantivy_server_index_operations_total{"))
+            .collect();
+        assert_eq!(
+            counters,
+            [
+                r#"tantivy_server_index_operations_total{index="docs",operation="bulk_index"} 2"#,
+                r#"tantivy_server_index_operations_total{index="docs",operation="delete"} 1"#,
+                r#"tantivy_server_index_operations_total{index="logs",operation="bulk_index"} 1"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn search_counts_each_index_once_per_request() {
+        let metrics = Metrics::new();
+        let docs = ["docs".to_owned()];
+        for _ in 0..2 {
+            metrics.record_search(&[]);
+            metrics.record_search(&docs);
+        }
+        metrics.record_search(&["docs".into(), "logs".into(), "docs".into()]);
+
+        let output = metrics.render_prometheus(&[], 0);
+        let counters: Vec<_> = output
+            .lines()
+            .filter(|line| line.starts_with("tantivy_server_search_total{"))
+            .collect();
+        assert_eq!(
+            counters,
+            [
+                r#"tantivy_server_search_total{index="_all"} 2"#,
+                r#"tantivy_server_search_total{index="docs"} 3"#,
+                r#"tantivy_server_search_total{index="logs"} 1"#,
+            ]
+        );
+    }
 }

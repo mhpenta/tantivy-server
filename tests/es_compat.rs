@@ -2287,6 +2287,55 @@ async fn boundary_v1_omits_untracked_totals() {
 }
 
 #[tokio::test]
+async fn es_and_v1_bulk_metrics_count_only_items_without_errors() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    engine
+        .create_index("docs", Default::default())
+        .await
+        .unwrap();
+    let payload = r#"{"create":{"_id":"x"}}
+{}
+{"update":{"_id":"x"}}
+{"doc":{"n":1}}
+{"create":{"_id":"x"}}
+{}
+"#;
+    let (status, es) = send_raw(&app, Method::POST, "/docs/_bulk", payload).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(es["errors"], true);
+
+    let body = json!({"operations":[
+        {"action":"index","index":"docs","id":"y","document":{}},
+        {"action":"create","index":"docs","id":"y","document":{}},
+        {"action":"delete","index":"docs","id":"missing"}
+    ]});
+    let (status, v1, _) = send_json(&app, Method::POST, "/v1/bulk", Some(body)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v1["errors"], true);
+    assert_eq!(v1["items"][2]["result"], "not_found");
+
+    let request = Request::get("/_metrics").body(Body::empty()).unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let counters: Vec<_> = std::str::from_utf8(&bytes)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with("tantivy_server_index_operations_total{"))
+        .collect();
+    assert_eq!(
+        counters,
+        [
+            r#"tantivy_server_index_operations_total{index="docs",operation="bulk_create"} 1"#,
+            r#"tantivy_server_index_operations_total{index="docs",operation="bulk_delete"} 1"#,
+            r#"tantivy_server_index_operations_total{index="docs",operation="bulk_index"} 1"#,
+            r#"tantivy_server_index_operations_total{index="docs",operation="bulk_update"} 1"#,
+        ]
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn v1_bulk_routes_aliases_once_and_preserves_item_results() {
     use tantivy_server::engine::AliasOp;
     let dir = TempDir::new().unwrap();

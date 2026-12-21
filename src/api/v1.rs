@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use super::bulk::record_bulk_operation;
 use super::json::{AppJson, DefaultJson};
 use crate::api::{decode_path_segment, SharedState};
 use crate::engine::index::{BulkAction, BulkItemResult, IndexInfo, IndexStatus};
@@ -267,14 +268,9 @@ pub async fn bulk(State(state): State<SharedState>, body: Bytes) -> Result<Json<
     crate::blocking(move || {
         let mut has_errors = false;
         let mut items = Vec::with_capacity(results.len());
-        for r in results.into_iter().map(BulkItemResult::from) {
-            if r.error.is_some() {
-                has_errors = true;
-            } else {
-                state
-                    .metrics
-                    .record_index_operation(&r.index, &format!("bulk_{}", r.action));
-            }
+        for item in results {
+            record_bulk_operation(&state.metrics, &item);
+            let r = BulkItemResult::from(item);
             let mut obj = serde_json::Map::new();
             obj.insert("action".into(), Value::String(r.action));
             obj.insert("index".into(), Value::String(r.index));
@@ -284,6 +280,7 @@ pub async fn bulk(State(state): State<SharedState>, body: Bytes) -> Result<Json<
                 obj.insert("result".into(), Value::String(res));
             }
             if let Some(err) = r.error {
+                has_errors = true;
                 obj.insert("error".into(), err);
             }
             items.push(Value::Object(obj));
@@ -377,7 +374,7 @@ impl From<SearchHit> for V1Hit {
     fn from(hit: SearchHit) -> Self {
         let collapse_key = hit
             .collapse
-            .and_then(|field| field.key.to_es_field_value())
+            .and_then(|field| field.key.into_es_field_value())
             .map(|v| match v {
                 Value::String(s) => s,
                 other => other.to_string(),
@@ -392,7 +389,7 @@ impl From<SearchHit> for V1Hit {
             highlight: hit.highlight,
             sort: hit
                 .sort
-                .map(|values| values.into_iter().map(|v| v.to_json()).collect()),
+                .map(|values| values.into_iter().map(Value::from).collect()),
             collapse_key,
             inner_hits: hit.inner_hits.map(super::search::render_inner_hits),
         }

@@ -4,7 +4,23 @@ use crate::engine::{
     BulkItem, BulkRequest, Engine, Operation, WriteOutcome,
 };
 use crate::error::{AppError, Result};
+use crate::metrics::Metrics;
 use serde_json::json;
+
+fn bulk_metric_label(operation: Operation) -> &'static str {
+    match operation {
+        Operation::Index => "bulk_index",
+        Operation::Create => "bulk_create",
+        Operation::Update => "bulk_update",
+        Operation::Delete => "bulk_delete",
+    }
+}
+
+pub(super) fn record_bulk_operation(metrics: &Metrics, item: &BulkItem) {
+    if item.outcome.is_ok() {
+        metrics.record_index_operation(&item.index, bulk_metric_label(item.action));
+    }
+}
 
 impl From<BulkItem> for BulkItemResult {
     fn from(item: BulkItem) -> Self {

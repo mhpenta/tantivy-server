@@ -1,4 +1,5 @@
 use std::fmt;
+use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 
 use chrono::Utc;
@@ -136,8 +137,9 @@ impl Scorer for MinScoreScorer {
 
 // --- function_score ---
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScoreMode {
+    #[default]
     Multiply,
     Sum,
     Avg,
@@ -146,14 +148,51 @@ pub enum ScoreMode {
     Min,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl FromStr for ScoreMode {
+    type Err = AppError;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        match raw {
+            "multiply" => Ok(Self::Multiply),
+            "sum" => Ok(Self::Sum),
+            "avg" => Ok(Self::Avg),
+            "first" => Ok(Self::First),
+            "max" => Ok(Self::Max),
+            "min" => Ok(Self::Min),
+            _ => Err(AppError::Invalid(format!(
+                "unsupported function_score.score_mode '{raw}'"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BoostMode {
+    #[default]
     Multiply,
     Replace,
     Sum,
     Avg,
     Max,
     Min,
+}
+
+impl FromStr for BoostMode {
+    type Err = AppError;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        match raw {
+            "multiply" => Ok(Self::Multiply),
+            "replace" => Ok(Self::Replace),
+            "sum" => Ok(Self::Sum),
+            "avg" => Ok(Self::Avg),
+            "max" => Ok(Self::Max),
+            "min" => Ok(Self::Min),
+            _ => Err(AppError::Invalid(format!(
+                "unsupported function_score.boost_mode '{raw}'"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
@@ -173,12 +212,29 @@ pub enum FvfModifier {
     Reciprocal,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MultiValueMode {
+    #[default]
     Min,
     Max,
     Avg,
     Sum,
+}
+
+impl FromStr for MultiValueMode {
+    type Err = AppError;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        match raw {
+            "min" => Ok(Self::Min),
+            "max" => Ok(Self::Max),
+            "avg" => Ok(Self::Avg),
+            "sum" => Ok(Self::Sum),
+            _ => Err(AppError::Invalid(format!(
+                "unsupported multi_value_mode '{raw}'"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -810,8 +866,8 @@ pub(super) fn compile_function_score(
         _ => Box::new(AllQuery),
     };
 
-    let score_mode = parse_score_mode(obj.get("score_mode").and_then(|v| v.as_str()))?;
-    let boost_mode = parse_boost_mode(obj.get("boost_mode").and_then(|v| v.as_str()))?;
+    let score_mode: ScoreMode = parse_mode(obj.get("score_mode").and_then(Value::as_str))?;
+    let boost_mode: BoostMode = parse_mode(obj.get("boost_mode").and_then(Value::as_str))?;
     let boost = match obj.get("boost") {
         Some(v) if !v.is_null() => parse_finite_nonneg(v, "function_score.boost")?,
         _ => 1.0,
@@ -1081,7 +1137,7 @@ fn compile_decay(
         }
         _ => 0.5,
     };
-    let mv_mode = parse_mv_mode(mv_mode_str)?;
+    let mv_mode: MultiValueMode = parse_mode(mv_mode_str)?;
     let scale_val = params
         .get("scale")
         .filter(|v| !v.is_null())
@@ -1202,50 +1258,32 @@ fn parse_finite_nonneg(v: &Value, name: &str) -> Result<f64> {
     Ok(f)
 }
 
-fn parse_score_mode(raw: Option<&str>) -> Result<ScoreMode> {
+fn parse_mode<T: FromStr<Err = AppError> + Default>(raw: Option<&str>) -> Result<T> {
     match raw {
-        None | Some("") | Some("multiply") => Ok(ScoreMode::Multiply),
-        Some("sum") => Ok(ScoreMode::Sum),
-        Some("avg") => Ok(ScoreMode::Avg),
-        Some("first") => Ok(ScoreMode::First),
-        Some("max") => Ok(ScoreMode::Max),
-        Some("min") => Ok(ScoreMode::Min),
-        Some(other) => Err(AppError::Invalid(format!(
-            "unsupported function_score.score_mode '{other}'"
-        ))),
-    }
-}
-
-fn parse_boost_mode(raw: Option<&str>) -> Result<BoostMode> {
-    match raw {
-        None | Some("") | Some("multiply") => Ok(BoostMode::Multiply),
-        Some("replace") => Ok(BoostMode::Replace),
-        Some("sum") => Ok(BoostMode::Sum),
-        Some("avg") => Ok(BoostMode::Avg),
-        Some("max") => Ok(BoostMode::Max),
-        Some("min") => Ok(BoostMode::Min),
-        Some(other) => Err(AppError::Invalid(format!(
-            "unsupported function_score.boost_mode '{other}'"
-        ))),
-    }
-}
-
-
-fn parse_mv_mode(raw: Option<&str>) -> Result<MultiValueMode> {
-    match raw {
-        None | Some("") | Some("min") => Ok(MultiValueMode::Min),
-        Some("max") => Ok(MultiValueMode::Max),
-        Some("avg") => Ok(MultiValueMode::Avg),
-        Some("sum") => Ok(MultiValueMode::Sum),
-        Some(other) => Err(AppError::Invalid(format!(
-            "unsupported multi_value_mode '{other}'"
-        ))),
+        None | Some("") => Ok(T::default()),
+        Some(value) => value.parse(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modes_keep_their_defaults_and_distinct_names() -> Result<()> {
+        for raw in [None, Some("")] {
+            assert_eq!(parse_mode::<ScoreMode>(raw)?, ScoreMode::Multiply);
+            assert_eq!(parse_mode::<BoostMode>(raw)?, BoostMode::Multiply);
+            assert_eq!(parse_mode::<MultiValueMode>(raw)?, MultiValueMode::Min);
+        }
+        assert_eq!("first".parse::<ScoreMode>()?, ScoreMode::First);
+        assert_eq!("replace".parse::<BoostMode>()?, BoostMode::Replace);
+        assert_eq!("sum".parse::<MultiValueMode>()?, MultiValueMode::Sum);
+        assert!("replace".parse::<ScoreMode>().is_err());
+        assert!("first".parse::<BoostMode>().is_err());
+        assert!("MIN".parse::<MultiValueMode>().is_err());
+        Ok(())
+    }
 
     #[test]
     fn streaming_decay_handles_absent_and_multivalued_fields() {

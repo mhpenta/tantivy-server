@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use super::bulk::record_bulk_operation;
 use super::json::EsJson;
 use crate::api::{decode_path_segment, SharedState};
 use crate::engine::writer::RefreshPolicy;
@@ -216,14 +217,9 @@ async fn execute_bulk(
     crate::blocking(move || {
         let mut has_errors = false;
         let mut items = Vec::with_capacity(results.len());
-        for r in results.into_iter().map(BulkItemResult::from) {
-            if r.error.is_some() {
-                has_errors = true;
-            } else {
-                state
-                    .metrics
-                    .record_index_operation(&r.index, &format!("bulk_{}", r.action));
-            }
+        for item in results {
+            record_bulk_operation(&state.metrics, &item);
+            let r = BulkItemResult::from(item);
             let mut inner = Map::new();
             inner.insert("_index".into(), Value::String(r.index));
             inner.insert("_id".into(), Value::String(r.id));
@@ -232,6 +228,7 @@ async fn execute_bulk(
                 inner.insert("result".into(), Value::String(res));
             }
             if let Some(err) = r.error {
+                has_errors = true;
                 inner.insert("error".into(), err);
             }
             let mut wrapper = Map::new();
