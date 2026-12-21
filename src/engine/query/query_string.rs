@@ -8,6 +8,7 @@ use tantivy::query::{
 use tantivy::schema::IndexRecordOption;
 use tantivy::{Index, Score, Term};
 
+use crate::engine::query::options::{Operator, QueryStringOptions};
 use crate::engine::query::range::build_range_bound_term;
 use crate::engine::query::{
     apply_boost, build_exact_term, escape_regex, phrase_query, wildcard_to_regex, ClauseMode,
@@ -64,19 +65,9 @@ pub(super) fn compile_query_string(
     mode: ClauseMode,
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| AppError::Invalid("query_string must be an object".into()))?;
-    let raw_query = obj
-        .get("query")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let boost = obj
-        .get("boost")
-        .and_then(|v| v.as_f64())
-        .map(|b| b as Score);
-
+    let options = QueryStringOptions::parse(val)?;
+    let raw_query = options.query.unwrap_or_default().trim();
+    let boost = options.boost;
     if raw_query.is_empty() {
         return Ok(Box::new(EmptyQuery));
     }
@@ -84,8 +75,8 @@ pub(super) fn compile_query_string(
         return Ok(apply_boost(Box::new(AllQuery), boost));
     }
 
-    let default_field_name = obj.get("default_field").and_then(|v| v.as_str());
-    let default_fields: Vec<String> = if let Some(df) = default_field_name {
+    let default_operator = options.operator()?;
+    let default_fields: Vec<String> = if let Some(df) = options.default_field {
         if schema.field_handle(df).is_some() {
             vec![df.to_string()]
         } else {
@@ -101,17 +92,6 @@ pub(super) fn compile_query_string(
             .collect()
     };
 
-    let default_and = match obj.get("default_operator").and_then(|v| v.as_str()) {
-        None => false,
-        Some(op) if op.eq_ignore_ascii_case("or") => false,
-        Some(op) if op.eq_ignore_ascii_case("and") => true,
-        Some(other) => {
-            return Err(AppError::Invalid(format!(
-                "invalid query_string.default_operator '{other}'"
-            )));
-        }
-    };
-
     // Always lex and parse strictly even if default_fields is empty so syntax errors still 400.
     let tokens = lex_qs(raw_query)?;
     if tokens.is_empty() {
@@ -123,7 +103,7 @@ pub(super) fn compile_query_string(
         pos: 0,
         schema,
         index,
-        default_and,
+        default_operator,
         mode,
         hl,
     };
@@ -441,7 +421,7 @@ struct QsParser<'a> {
     pos: usize,
     schema: &'a CompiledSchema,
     index: &'a Index,
-    default_and: bool,
+    default_operator: Operator,
     mode: ClauseMode,
     hl: &'a mut HighlightSpec,
 }
@@ -483,7 +463,7 @@ impl<'a> QsParser<'a> {
                 return Ok(finalize_group(clauses));
             }
 
-            let mut required = self.default_and;
+            let mut required = self.default_operator == Operator::And;
             let mut explicit_binary = false;
             match tok {
                 QsToken::And => {

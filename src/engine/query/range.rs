@@ -4,7 +4,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 use tantivy::query::{EmptyQuery, Query, RangeQuery};
 use tantivy::schema::Field;
-use tantivy::{DateTime, Score, Term};
+use tantivy::{DateTime, Term};
 
 use super::fast_range::{CachedFastFieldRangeQuery, CachedRangeBounds};
 use super::{apply_boost, single_entry, CompileContext};
@@ -18,7 +18,7 @@ pub(super) fn compile(val: &Value, ctx: CompileContext<'_>) -> Result<Box<dyn Qu
     let obj = raw
         .as_object()
         .ok_or_else(|| AppError::Invalid("range clause must be an object".into()))?;
-    let boost = obj.get("boost").and_then(Value::as_f64).map(|b| b as Score);
+    let boost = super::options::boost(raw);
     let (Some(spec), Some(field)) = (ctx.schema.field_spec(name), ctx.schema.field_handle(name))
     else {
         return Ok(Box::new(EmptyQuery));

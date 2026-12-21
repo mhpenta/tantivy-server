@@ -1,15 +1,16 @@
 pub mod fast_range;
 pub mod function_score;
 pub mod intervals;
+mod options;
 pub mod phrase_prefix;
 pub mod query_string;
 mod range;
 pub mod seek_union;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-use serde::Deserialize;
 use serde_json::Value;
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery,
@@ -21,6 +22,10 @@ use tantivy::{DateTime, Index, Score, Term};
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::query::function_score::compile_function_score;
 use crate::engine::query::intervals::{IntervalLeafTerm, IntervalsQuery};
+use crate::engine::query::options::{
+    MatchInput, MultiMatchOptions, MultiMatchType, Operator, PatternInput, PatternKind,
+    PatternOptions, PhraseOptions, TermOptions, TermsOptions,
+};
 use crate::engine::query::phrase_prefix::ScoredPhrasePrefixQuery;
 use crate::engine::query::seek_union::SeekableTermUnionQuery;
 use crate::engine::schema::{
@@ -247,7 +252,7 @@ fn compile_clause(
     }
     let (key, val) = obj.iter().next().unwrap();
     let q = match key.as_str() {
-        "match_all" => compile_match_all(val)?,
+        "match_all" => apply_boost(Box::new(AllQuery), options::boost(val)),
         "match_none" => Box::new(EmptyQuery),
         "bool" => compile_bool(val, mode, hl, ctx)?,
         "term" => compile_term(val, schema, mode, hl)?,
@@ -255,8 +260,8 @@ fn compile_clause(
         "ids" => compile_ids(val, schema)?,
         "range" => range::compile(val, ctx)?,
         "exists" => compile_exists(val, schema)?,
-        "prefix" => compile_prefix(val, schema, mode, hl)?,
-        "wildcard" => compile_wildcard(val, schema)?,
+        "prefix" => compile_pattern(PatternKind::Prefix, val, schema, mode, hl)?,
+        "wildcard" => compile_pattern(PatternKind::Wildcard, val, schema, mode, hl)?,
         "match" => compile_match(val, schema, index, clause, hl)?,
         "match_phrase" | "match_phrase_prefix" => {
             let (field, raw) = single_entry(val, key)?;
@@ -277,16 +282,6 @@ fn compile_clause(
     Ok(q)
 }
 
-fn compile_match_all(val: &Value) -> Result<Box<dyn Query>> {
-    let boost = val
-        .as_object()
-        .and_then(|o| o.get("boost"))
-        .and_then(|v| v.as_f64())
-        .map(|b| b as Score);
-    let q: Box<dyn Query> = Box::new(AllQuery);
-    Ok(apply_boost(q, boost))
-}
-
 fn must_clause_priority(raw: &Value) -> u8 {
     let Some(obj) = raw.as_object() else {
         return 2;
@@ -301,15 +296,15 @@ fn must_clause_priority(raw: &Value) -> u8 {
         "term" | "ids" | "exists" | "terms" => 0,
         "match_phrase" | "intervals" => 1,
         "match" => {
-            let is_and = val
+            let operator = val
                 .as_object()
-                .and_then(|o| o.values().next())
-                .and_then(|inner| inner.as_object())
+                .and_then(|fields| fields.values().next())
                 .and_then(|inner| inner.get("operator"))
-                .and_then(|op| op.as_str())
-                .map(|s| s.eq_ignore_ascii_case("and"))
-                .unwrap_or(false);
-            if is_and { 1 } else { 2 }
+                .and_then(Value::as_str);
+            match Operator::for_match(operator) {
+                Operator::And => 1,
+                Operator::Or => 2,
+            }
         }
         // Range filters run last so their lazy `scorer_danger` performs O(1) point checks
         // against candidates supplied by the inverted-index clauses above.
@@ -419,11 +414,7 @@ fn compile_bool(
             if has_must_or_filter {
                 clauses.push((Occur::Must, Box::new(should_bq)));
             } else if clauses.is_empty() {
-                let boost = obj
-                    .get("boost")
-                    .and_then(|v| v.as_f64())
-                    .map(|b| b as Score);
-                return Ok(apply_boost(Box::new(should_bq), boost));
+                return Ok(apply_boost(Box::new(should_bq), options::boost(val)));
             } else {
                 // Only must_not + should: require the should group to match.
                 clauses.push((Occur::Must, Box::new(should_bq)));
@@ -443,12 +434,8 @@ fn compile_bool(
         clauses.push((Occur::Must, Box::new(AllQuery)));
     }
 
-    let boost = obj
-        .get("boost")
-        .and_then(|v| v.as_f64())
-        .map(|b| b as Score);
     let bq: Box<dyn Query> = Box::new(BooleanQuery::new(clauses));
-    Ok(apply_boost(bq, boost))
+    Ok(apply_boost(bq, options::boost(val)))
 }
 
 fn compile_term(
@@ -457,17 +444,11 @@ fn compile_term(
     mode: ClauseMode,
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
-    let (field_name, raw_v) = single_entry(val, "term")?;
-    let (term_val, boost) = if let Some(obj) = raw_v.as_object() {
-        let v = obj
-            .get("value")
-            .ok_or_else(|| AppError::Invalid("term object requires 'value'".into()))?;
-        let b = obj.get("boost").and_then(|x| x.as_f64()).map(|x| x as Score);
-        (v, b)
-    } else {
-        (raw_v, None)
-    };
-
+    let TermOptions {
+        field: field_name,
+        value: term_val,
+        boost,
+    } = TermOptions::try_from(val)?;
     let Some(term) = build_exact_term(schema, field_name, term_val)? else {
         return Ok(Box::new(EmptyQuery));
     };
@@ -484,32 +465,14 @@ fn compile_term(
 }
 
 fn compile_terms(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| AppError::Invalid("terms query must be an object".into()))?;
-    let mut boost = None;
-    let mut field_entry: Option<(&str, &Value)> = None;
-    for (k, v) in obj {
-        if k == "boost" {
-            boost = v.as_f64().map(|x| x as Score);
-        } else if field_entry.is_none() {
-            field_entry = Some((k.as_str(), v));
-        } else {
-            return Err(AppError::Invalid("terms query accepts only one field".into()));
-        }
-    }
-    let (field_name, arr_val) =
-        field_entry.ok_or_else(|| AppError::Invalid("terms query requires a field".into()))?;
-    let arr = arr_val
-        .as_array()
-        .ok_or_else(|| AppError::Invalid("terms values must be an array".into()))?;
-    if arr.is_empty() {
-        return Ok(Box::new(EmptyQuery));
-    }
-
-    let mut terms = Vec::with_capacity(arr.len());
-    for v in arr {
-        if let Some(t) = build_exact_term(schema, field_name, v)? {
+    let TermsOptions {
+        field,
+        values,
+        boost,
+    } = TermsOptions::try_from(val)?;
+    let mut terms = Vec::with_capacity(values.len());
+    for v in values {
+        if let Some(t) = build_exact_term(schema, field, v)? {
             terms.push(t);
         }
     }
@@ -521,17 +484,7 @@ fn compile_terms(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>>
 }
 
 fn compile_ids(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| AppError::Invalid("ids query must be an object".into()))?;
-    let arr = obj
-        .get("values")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| AppError::Invalid("ids query requires 'values' array".into()))?;
-    if arr.is_empty() {
-        return Ok(Box::new(EmptyQuery));
-    }
-    let terms: Vec<Term> = arr
+    let terms: Vec<Term> = options::ids(val)?
         .iter()
         .filter_map(value_as_string)
         .map(|s| Term::from_field_text(schema.id_field, &s))
@@ -543,131 +496,56 @@ fn compile_ids(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
 }
 
 fn compile_exists(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
-    let field_name = val
-        .as_object()
-        .and_then(|o| o.get("field"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AppError::Invalid("exists query requires 'field'".into()))?;
+    let field_name = options::exists_field(val)?;
     let term = Term::from_field_text(schema.exists_field, field_name);
     Ok(Box::new(TermQuery::new(term, IndexRecordOption::Basic)))
 }
 
-fn compile_prefix(
+fn compile_pattern(
+    kind: PatternKind,
     val: &Value,
     schema: &CompiledSchema,
     mode: ClauseMode,
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
-    let (field_name, raw_v) = single_entry(val, "prefix")?;
-    let (mut prefix, case_insensitive, boost) = if let Some(obj) = raw_v.as_object() {
-        let p = obj
-            .get("value")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| AppError::Invalid("prefix object requires 'value'".into()))?;
-        let ci = obj
-            .get("case_insensitive")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let b = obj.get("boost").and_then(|v| v.as_f64()).map(|x| x as Score);
-        (p.to_string(), ci, b)
-    } else if let Some(p) = raw_v.as_str() {
-        (p.to_string(), false, None)
-    } else {
-        return Err(AppError::Invalid("prefix value must be string or object".into()));
-    };
-
-    let Some(handle) = schema.field_handle(field_name) else {
+    let PatternInput {
+        field,
+        value,
+        options: PatternOptions {
+            case_insensitive,
+            boost,
+        },
+    } = kind.parse(val)?;
+    let Some(handle) = schema.field_handle(field) else {
         return Ok(Box::new(EmptyQuery));
     };
-    let spec = schema.field_spec(field_name);
-    let lower_field = spec
-        .map(|s| s.kind == FieldKind::Text || s.lowercase_normalizer)
-        .unwrap_or(false);
-    if lower_field || case_insensitive {
-        prefix = prefix.to_lowercase();
-    }
-
-    if mode == ClauseMode::Scoring {
-        hl.add_prefix(field_name, prefix.to_lowercase());
-    }
-
-    let pattern = if case_insensitive && !lower_field {
-        format!("(?i){}.*", escape_regex(&prefix))
+    let lower_field = schema
+        .field_spec(field)
+        .is_some_and(|s| s.kind == FieldKind::Text || s.lowercase_normalizer);
+    let pattern = if lower_field || (kind == PatternKind::Prefix && case_insensitive) {
+        Cow::Owned(value.to_lowercase())
     } else {
-        format!("{}.*", escape_regex(&prefix))
+        Cow::Borrowed(value)
     };
-    let q: Box<dyn Query> = Box::new(
-        RegexQuery::from_pattern(&pattern, handle)
-            .map_err(|e| AppError::Invalid(format!("invalid prefix pattern: {e}")))?,
-    );
-    Ok(apply_boost(q, boost))
-}
-
-fn compile_wildcard(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
-    let (field_name, raw_v) = single_entry(val, "wildcard")?;
-    let (mut raw_pat, case_insensitive, boost) = if let Some(obj) = raw_v.as_object() {
-        let p = obj
-            .get("value")
-            .or_else(|| obj.get("wildcard"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| AppError::Invalid("wildcard requires 'value'".into()))?;
-        let ci = obj
-            .get("case_insensitive")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let b = obj.get("boost").and_then(|v| v.as_f64()).map(|x| x as Score);
-        (p.to_string(), ci, b)
-    } else if let Some(p) = raw_v.as_str() {
-        (p.to_string(), false, None)
-    } else {
-        return Err(AppError::Invalid("wildcard must be string or object".into()));
+    let regex = match kind {
+        PatternKind::Prefix => {
+            if mode == ClauseMode::Scoring {
+                hl.add_prefix(field, pattern.to_lowercase());
+            }
+            let flag = if case_insensitive && !lower_field {
+                "(?i)"
+            } else {
+                ""
+            };
+            format!("{flag}{}.*", escape_regex(&pattern))
+        }
+        PatternKind::Wildcard => wildcard_to_regex(&pattern, case_insensitive),
     };
-
-    let Some(handle) = schema.field_handle(field_name) else {
-        return Ok(Box::new(EmptyQuery));
-    };
-    let spec = schema.field_spec(field_name);
-    if spec.map(|s| s.kind == FieldKind::Text || s.lowercase_normalizer).unwrap_or(false) {
-        raw_pat = raw_pat.to_lowercase();
-    }
-    let regex_str = wildcard_to_regex(&raw_pat, case_insensitive);
-    let q: Box<dyn Query> = Box::new(
-        RegexQuery::from_pattern(&regex_str, handle)
-            .map_err(|e| AppError::Invalid(format!("invalid wildcard: {e}")))?,
-    );
-    Ok(apply_boost(q, boost))
-}
-
-#[derive(Clone, Copy)]
-struct MatchOptions<'a> {
-    query_val: &'a Value,
-    operator_and: bool,
-    boost: Option<Score>,
-    fuzziness: Option<&'a Value>,
-    min_should_raw: Option<&'a Value>,
-    analyzer_override: Option<&'a str>,
-}
-
-impl<'a> MatchOptions<'a> {
-    fn parse(raw: &'a Value) -> Result<Self> {
-        let query_val = if raw.is_object() {
-            raw.get("query")
-                .ok_or_else(|| AppError::Invalid("match object requires 'query'".into()))?
-        } else {
-            raw
-        };
-        Ok(Self {
-            query_val,
-            operator_and: raw
-                .get("operator")
-                .and_then(Value::as_str)
-                .is_some_and(|op| op.eq_ignore_ascii_case("and")),
-            boost: raw.get("boost").and_then(Value::as_f64).map(|x| x as Score),
-            fuzziness: raw.get("fuzziness"),
-            min_should_raw: raw.get("minimum_should_match"),
-            analyzer_override: raw.get("analyzer").and_then(Value::as_str),
-        })
-    }
+    let query = RegexQuery::from_pattern(&regex, handle).map_err(|err| match kind {
+        PatternKind::Prefix => AppError::Invalid(format!("invalid prefix pattern: {err}")),
+        PatternKind::Wildcard => AppError::Invalid(format!("invalid wildcard: {err}")),
+    })?;
+    Ok(apply_boost(Box::new(query), boost))
 }
 
 fn compile_match(
@@ -680,7 +558,7 @@ fn compile_match(
     let (field_name, raw_v) = single_entry(val, "match")?;
     compile_match_field(
         field_name,
-        MatchOptions::parse(raw_v)?,
+        MatchInput::try_from(raw_v)?,
         schema,
         index,
         clause,
@@ -690,20 +568,20 @@ fn compile_match(
 
 fn compile_match_field(
     field_name: &str,
-    options: MatchOptions<'_>,
+    input: MatchInput<'_>,
     schema: &CompiledSchema,
     index: &Index,
     clause: ClauseContext,
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
-    let MatchOptions {
-        query_val,
-        operator_and,
-        boost,
+    let MatchInput {
+        query: query_val,
+        options,
         fuzziness,
-        min_should_raw,
-        analyzer_override,
-    } = options;
+        minimum_should_match,
+    } = input;
+    let boost = options.boost;
+    let operator = options.operator;
     let Some(spec) = schema.field_spec(field_name) else {
         return Ok(Box::new(EmptyQuery));
     };
@@ -726,7 +604,9 @@ fn compile_match_field(
         converted = value_as_string(query_val).unwrap_or_default();
         &converted
     };
-    let analyzer = analyzer_override.unwrap_or_else(|| spec.analyzer.unwrap_or_default().as_str());
+    let analyzer = options
+        .analyzer
+        .unwrap_or_else(|| spec.analyzer.unwrap_or_default().as_str());
     let tokens = analyze_terms(index, analyzer, text);
     if tokens.is_empty() {
         return Ok(Box::new(EmptyQuery));
@@ -744,14 +624,14 @@ fn compile_match_field(
             dist => Box::new(FuzzyTermQuery::new(term, dist, true)),
         }
     };
-    let min_should = if operator_and || tokens.len() == 1 {
+    let min_should = if operator == Operator::And || tokens.len() == 1 {
         0
     } else {
-        parse_min_should_match(min_should_raw, tokens.len(), false)?
+        parse_min_should_match(minimum_should_match, tokens.len(), false)?
     };
     // AUTO can still produce an exact union when every token is short.
     let use_seekable_union = clause.in_conjunction
-        && !operator_and
+        && operator == Operator::Or
         && min_should <= 1
         && (2..=32).contains(&tokens.len())
         && (fuzziness == Fuzziness::Exact
@@ -768,10 +648,9 @@ fn compile_match_field(
             .collect();
         apply_boost(Box::new(SeekableTermUnionQuery::new(terms)), boost)
     } else {
-        let occur = if operator_and {
-            Occur::Must
-        } else {
-            Occur::Should
+        let occur = match operator {
+            Operator::And => Occur::Must,
+            Operator::Or => Occur::Should,
         };
         let clauses = tokens
             .iter()
@@ -788,43 +667,6 @@ fn compile_match_field(
         hl.add_terms(field_name, tokens.into_iter().map(|(_, word)| word));
     }
     Ok(query)
-}
-
-#[derive(Clone, Copy, Deserialize)]
-struct PhraseOptions<'a> {
-    #[serde(rename = "query")]
-    text: &'a str,
-    #[serde(default)]
-    slop: u32,
-    boost: Option<Score>,
-    #[serde(rename = "analyzer")]
-    analyzer_override: Option<&'a str>,
-    max_expansions: Option<u32>,
-}
-
-impl<'a> PhraseOptions<'a> {
-    fn parse(raw: &'a Value, clause: &str) -> Result<Self> {
-        let mut options = match raw {
-            Value::String(text) => Self {
-                text,
-                slop: 0,
-                boost: None,
-                analyzer_override: None,
-                max_expansions: None,
-            },
-            Value::Object(_) => {
-                Self::deserialize(raw).map_err(|e| AppError::Invalid(format!("{clause}: {e}")))?
-            }
-            _ => {
-                return Err(AppError::Invalid(format!(
-                    "{clause} must be a string or object"
-                )))
-            }
-        };
-        options.max_expansions =
-            (clause == "match_phrase_prefix").then_some(options.max_expansions.unwrap_or(50));
-        Ok(options)
-    }
 }
 
 fn compile_phrase_field(
@@ -890,14 +732,6 @@ fn phrase_query(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MultiMatchType {
-    BestFields,
-    MostFields,
-    Phrase,
-    PhrasePrefix,
-}
-
 fn compile_multi_match(
     val: &Value,
     schema: &CompiledSchema,
@@ -905,87 +739,31 @@ fn compile_multi_match(
     clause_mode: ClauseMode,
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| AppError::Invalid("multi_match must be an object".into()))?;
-    let query_text = obj
-        .get("query")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AppError::Invalid("multi_match requires 'query'".into()))?;
-    let fields = obj
-        .get("fields")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| AppError::Invalid("multi_match requires 'fields' array".into()))?;
-    let mode = match obj
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("best_fields")
-    {
-        "best_fields" => MultiMatchType::BestFields,
-        "most_fields" => MultiMatchType::MostFields,
-        "phrase" => MultiMatchType::Phrase,
-        "phrase_prefix" => MultiMatchType::PhrasePrefix,
-        mode => {
-            return Err(AppError::Invalid(format!(
-                "unsupported multi_match type '{mode}'"
-            )))
-        }
-    };
-    let tie_breaker = match obj.get("tie_breaker") {
-        Some(v) if !v.is_null() => {
-            let tb = v
-                .as_f64()
-                .ok_or_else(|| AppError::Invalid("multi_match tie_breaker must be numeric".into()))?;
-            if !(0.0..=1.0).contains(&tb) {
-                return Err(AppError::Invalid(
-                    "multi_match tie_breaker must be in [0.0, 1.0]".into(),
-                ));
-            }
-            tb as Score
-        }
-        _ => 0.0,
-    };
-    let boost = obj
-        .get("boost")
-        .and_then(|v| v.as_f64())
-        .map(|b| b as Score);
-
-    // Each field uses its mapped analyzer. Apply the overall boost only after
-    // combining the clauses, and the ^boost suffix only to its own clause.
-    let mut options = MatchOptions::parse(val)?;
-    options.analyzer_override = None;
-    let phrase = PhraseOptions {
-        text: query_text,
-        slop: obj.get("slop").and_then(Value::as_u64).unwrap_or(0) as u32,
-        max_expansions: (mode == MultiMatchType::PhrasePrefix).then(|| {
-            obj.get("max_expansions")
-                .and_then(Value::as_u64)
-                .unwrap_or(50) as u32
-        }),
-        analyzer_override: None,
-        boost: None,
-    };
+    let MultiMatchOptions {
+        fields,
+        mode,
+        boost,
+        tie_breaker,
+    } = MultiMatchOptions::try_from(val)?;
     let mut sub_queries = Vec::with_capacity(fields.len());
-    for f_str in fields.iter().filter_map(Value::as_str) {
-        let (fname, fboost) = parse_field_boost(f_str);
-        let boost = fboost.filter(|v| v.is_finite()).map(|v| v as Score);
+    for field in fields.iter().filter_map(Value::as_str) {
+        let (name, field_boost) = options::parse_field_boost(field);
         let sub = match mode {
-            MultiMatchType::Phrase | MultiMatchType::PhrasePrefix => compile_phrase_field(
-                fname,
-                PhraseOptions { boost, ..phrase },
+            MultiMatchType::Phrase(phrase) => compile_phrase_field(
+                name,
+                PhraseOptions {
+                    boost: field_boost,
+                    ..phrase
+                },
                 schema,
                 index,
                 clause_mode,
                 hl,
             )?,
-            MultiMatchType::BestFields | MultiMatchType::MostFields => compile_match_field(
-                fname,
-                MatchOptions { boost, ..options },
-                schema,
-                index,
-                clause_mode.standalone(),
-                hl,
-            )?,
+            MultiMatchType::BestFields(mut input) | MultiMatchType::MostFields(mut input) => {
+                input.options.boost = field_boost;
+                compile_match_field(name, input, schema, index, clause_mode.standalone(), hl)?
+            }
         };
         sub_queries.push(sub);
     }
@@ -997,7 +775,7 @@ fn compile_multi_match(
         return Ok(apply_boost(sub_queries.pop().unwrap(), boost));
     }
 
-    let combined: Box<dyn Query> = if mode == MultiMatchType::MostFields {
+    let combined: Box<dyn Query> = if matches!(mode, MultiMatchType::MostFields(_)) {
         let clauses = sub_queries
             .into_iter()
             .map(|q| (Occur::Should, q))
@@ -1069,11 +847,7 @@ fn compile_intervals(
         return Ok(Box::new(EmptyQuery));
     };
     let analyzer = spec.analyzer.unwrap_or_default().as_str();
-    let rule_boost = rule
-        .get("boost")
-        .and_then(|v| v.as_f64())
-        .map(|b| b as Score)
-        .unwrap_or(1.0);
+    let rule_boost = options::boost(rule_val).unwrap_or(1.0);
     let boost = top_boost.unwrap_or(1.0) * rule_boost;
     let exact_leaf =
         |(_, word): &(usize, String)| IntervalLeafTerm::Exact(Term::from_field_text(handle, word));
@@ -1413,15 +1187,6 @@ impl Fuzziness {
     }
 }
 
-fn parse_field_boost(s: &str) -> (&str, Option<f64>) {
-    if let Some((field, boost_str)) = s.rsplit_once('^') {
-        if let Ok(b) = boost_str.parse::<f64>() {
-            return (field, Some(b));
-        }
-    }
-    (s, None)
-}
-
 pub(crate) fn escape_regex(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
@@ -1470,7 +1235,7 @@ mod tests {
         let compile = |raw: Value, clause| {
             compile_match_field(
                 "body",
-                MatchOptions::parse(&raw)?,
+                MatchInput::try_from(&raw)?,
                 &schema,
                 &index,
                 clause,

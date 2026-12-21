@@ -656,3 +656,38 @@ async fn optimized_query_matches_native_tantivy_parity() {
 
     engine.shutdown().await;
 }
+
+// cargo test --release --test concurrency_perf benchmark_aggregations -- --ignored --nocapture
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "release benchmark for the aggregation collectors"]
+async fn benchmark_aggregations() {
+    let (_dir, engine) = build_multi_segment_filings_engine(6, 4_000).await;
+    let names = ["filings".to_owned()];
+    for (name, aggs, repeats) in [
+        ("terms", json!({"companies":{"terms":{"field":"cik","size":10,"order":{"_count":"desc"}}}}), 250),
+        ("dates", json!({
+            "months":{"date_histogram":{"field":"filing_date","calendar_interval":"month",
+                "extended_bounds":{"min":"2017-01-01","max":"2025-12-31"},"format":"yyyy-MM"}},
+            "periods":{"date_range":{"field":"filing_date","ranges":[{"to":"2022-01-01"},{"from":"2022-01-01"}]}}
+        }), 75),
+        ("stored", json!({"company":{
+            "filter":{"term":{"cik":2488}},
+            "aggs":{"chunks":{"stats":{"field":"seq"}},"documents":{"terms":{"field":"fid","size":10}}}
+        }}), 50),
+        ("top_hits", json!({
+            "positions":{"stats":{"field":"start_idx"}},
+            "recent":{"top_hits":{"from":1,"size":3,"sort":[{"filing_date":"desc"}],"_source":["cik"]}}
+        }), 150),
+    ] {
+        let body = json!({"size":0,"aggs":aggs});
+        let expected = engine.search_es(&names, &body).await.unwrap();
+        assert_eq!(expected["hits"]["total"]["value"], 24_000);
+        let start = Instant::now();
+        for _ in 0..repeats {
+            let response = engine.search_es(&names, &body).await.unwrap();
+            assert_eq!(response["aggregations"], expected["aggregations"]);
+        }
+        eprintln!("{name} search_ns={}", start.elapsed().as_nanos() / repeats);
+    }
+    engine.shutdown().await;
+}
