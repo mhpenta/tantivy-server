@@ -9,7 +9,7 @@ use tantivy::query::{EmptyQuery, Query, TermQuery};
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocAddress, DocId, Score, SegmentOrdinal, SegmentReader, TantivyDocument};
 
-use super::{fast_field, terms::TermsOptions, AggContext};
+use super::{fast_field, terms::TermsOptions, AggContext, CountedAggregations};
 use crate::engine::query::build_exact_term;
 use crate::engine::schema::{value_as_f64, CompiledSchema};
 use crate::error::{AppError, Result};
@@ -210,7 +210,7 @@ enum StoredAggAcc<'a> {
 pub(super) fn execute(
     aggs: &[(&str, StoredTarget<'_>)],
     shards: &[AggContext<'_>],
-) -> Result<(Map<String, Value>, u64)> {
+) -> Result<CountedAggregations> {
     let mut total_matches = 0u64;
     let mut accs: Vec<(&str, StoredAggAcc<'_>)> = Vec::with_capacity(aggs.len());
     for (name, target) in aggs {
@@ -370,7 +370,10 @@ pub(super) fn execute(
         out.insert(name.to_owned(), val);
     }
 
-    Ok((out, total_matches))
+    Ok(CountedAggregations {
+        values: out,
+        total: total_matches,
+    })
 }
 
 fn visit_json_leaves(val: &Value, parts: &[&str], visit: &mut impl FnMut(&Value)) {

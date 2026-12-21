@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -14,13 +14,16 @@ use tantivy::{Executor, Index, IndexReader, ReloadPolicy, Searcher, TantivyDocum
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock, RwLockReadGuard};
 
 use crate::config::WriterConfig;
-use crate::engine::agg::{execute_aggregations, execute_aggregations_with_count, AggContext};
+use crate::engine::agg::{
+    execute_aggregations, execute_aggregations_with_count, AggContext, CountedAggregations,
+};
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::query::function_score::MinScoreQuery;
 use crate::engine::query::{compile_es_query_with_cache, CompiledQuery};
 use crate::engine::schema::{register_analyzers, CompiledSchema, IndexSchemaSpec};
+use crate::engine::scroll::PinnedScrollShard;
 use crate::engine::search::{
-    execute_single_index_hits_timed, run_search_with_executor, CollapseSpec, HitContext,
+    execute_single_index_hits, run_search_with_executor, CollapseSpec, HitContext, HitResult,
     ScoringCollector, SearchAfter, SearchContext, SortSpec,
 };
 use crate::engine::writer::{GroupCommitWriter, MutationResult, RefreshPolicy, WriterHandle};
@@ -106,6 +109,16 @@ pub enum IndexStatus {
     Closed,
 }
 
+/// Metadata for index lookups that don't need document or storage statistics.
+#[derive(Debug)]
+pub(crate) struct IndexDefinition {
+    pub name: String,
+    pub uuid: String,
+    pub created_at: DateTime<Utc>,
+    pub aliases: Vec<String>,
+    pub mappings: Value,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct IndexInfo {
     pub name: String,
@@ -162,6 +175,14 @@ struct OpenHandle {
 }
 
 impl OpenHandle {
+    fn pin(&self) -> PinnedReader {
+        PinnedReader {
+            searcher: self.reader.searcher(),
+            index: self.index.clone(),
+            cache: Arc::clone(&self.fast_field_cache),
+        }
+    }
+
     fn shutdown(self) -> Result<()> {
         drop(self.scroll_lifetime);
         let result = self.writer.shutdown_blocking();
@@ -189,6 +210,11 @@ enum Lifecycle {
     Paused,
     Stopped,
     Retired,
+}
+
+enum StopReason {
+    Close,
+    Shutdown,
 }
 
 impl Lifecycle {
@@ -280,6 +306,10 @@ pub struct ManagedIndex {
 /// when a commit occurs between searches on different indexes.
 pub(super) struct SearchShard {
     managed: Arc<ManagedIndex>,
+    reader: PinnedReader,
+}
+
+struct PinnedReader {
     searcher: Searcher,
     index: Index,
     cache: Arc<FastFieldCache>,
@@ -324,6 +354,18 @@ impl ManagedIndex {
             })),
             in_flight_searches: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    pub(super) async fn definition(&self) -> IndexDefinition {
+        let state = self.state.read().await;
+        let meta = &state.meta;
+        IndexDefinition {
+            name: meta.name.clone(),
+            uuid: meta.uuid.clone(),
+            created_at: meta.created_at,
+            aliases: meta.aliases.clone(),
+            mappings: meta.mappings.clone(),
+        }
     }
 
     pub async fn info(&self) -> IndexInfo {
@@ -372,34 +414,41 @@ impl ManagedIndex {
     }
 
     pub async fn open(&self) -> Result<IndexInfo> {
-        let mut state = self.writable_state().await?;
-        if state.lifecycle.handle().is_none() {
-            let dir = self.dir.clone();
-            let schema = self.schema.clone();
-            let cfg = self.writer_cfg.clone();
-            crate::blocking(move || {
-                let opened = open_handle(&dir, &schema, &cfg)?;
-                let mut meta = state.meta.clone();
-                meta.closed = false;
-                save_metadata(&dir, &meta)?;
-                state.meta = meta;
-                state.lifecycle = Lifecycle::Open(Box::new(opened));
-                Ok(())
-            })
-            .await?;
-        } else {
-            drop(state);
-        }
+        self.ensure_open().await?;
         Ok(self.info().await)
+    }
+
+    pub(super) async fn ensure_open(&self) -> Result<()> {
+        let mut state = self.writable_state().await?;
+        if state.lifecycle.handle().is_some() {
+            return Ok(());
+        }
+        let dir = self.dir.clone();
+        let schema = self.schema.clone();
+        let cfg = self.writer_cfg.clone();
+        crate::blocking(move || {
+            let opened = open_handle(&dir, &schema, &cfg)?;
+            let mut meta = state.meta.clone();
+            meta.closed = false;
+            save_metadata(&dir, &meta)?;
+            state.meta = meta;
+            state.lifecycle = Lifecycle::Open(Box::new(opened));
+            Ok(())
+        })
+        .await
     }
 
     pub async fn close(&self) -> Result<IndexInfo> {
-        self.stop_writer(true).await?;
+        self.ensure_closed().await?;
         Ok(self.info().await)
     }
 
+    pub(super) async fn ensure_closed(&self) -> Result<()> {
+        self.stop_writer(StopReason::Close).await
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
-        self.stop_writer(false).await
+        self.stop_writer(StopReason::Shutdown).await
     }
 
     pub(super) async fn pause(self: &Arc<Self>) -> Result<PausedIndex> {
@@ -417,7 +466,7 @@ impl ManagedIndex {
         .await?
     }
 
-    async fn stop_writer(&self, persist_close: bool) -> Result<()> {
+    async fn stop_writer(&self, reason: StopReason) -> Result<()> {
         let mut state = self.writable_state().await?;
         if state.lifecycle.handle().is_none() {
             return Ok(());
@@ -426,16 +475,15 @@ impl ManagedIndex {
         // The worker owns the state through both persistence and shutdown,
         // including when the original request is cancelled.
         crate::blocking(move || {
-            if persist_close {
-                let mut meta = state.meta.clone();
-                meta.closed = true;
-                save_metadata(&dir, &meta)?;
-                state.meta = meta;
-            }
-            let next = if persist_close {
-                Lifecycle::Closed
-            } else {
-                Lifecycle::Stopped
+            let next = match reason {
+                StopReason::Close => {
+                    let mut meta = state.meta.clone();
+                    meta.closed = true;
+                    save_metadata(&dir, &meta)?;
+                    state.meta = meta;
+                    Lifecycle::Closed
+                }
+                StopReason::Shutdown => Lifecycle::Stopped,
             };
             if let Some(handle) = state.lifecycle.take_open(next) {
                 handle.shutdown()?;
@@ -492,24 +540,30 @@ impl ManagedIndex {
     }
 
     pub async fn searcher_index_and_cache(&self) -> Result<(Searcher, Index, Arc<FastFieldCache>)> {
-        let h = self.read_handle().await?;
-        Ok((
-            h.reader.searcher(),
-            h.index.clone(),
-            Arc::clone(&h.fast_field_cache),
-        ))
+        let reader = self.read_handle().await?.pin();
+        Ok((reader.searcher, reader.index, reader.cache))
     }
 
     pub(super) async fn pin_for_scroll(
         &self,
-    ) -> Result<(Searcher, Index, Arc<FastFieldCache>, Weak<()>)> {
-        let h = self.read_handle().await?;
-        Ok((
-            h.reader.searcher(),
-            h.index.clone(),
-            Arc::clone(&h.fast_field_cache),
-            Arc::downgrade(&h.scroll_lifetime),
-        ))
+        request: &SearchRequest,
+    ) -> Result<PinnedScrollShard> {
+        let handle = self.read_handle().await?;
+        let reader = handle.pin();
+        // The cursor must expire on close, even when the same UUID is reopened.
+        let lifetime = Arc::downgrade(&handle.scroll_lifetime);
+        drop(handle);
+
+        let plan = reader.plan(&self.schema, request)?;
+        Ok(PinnedScrollShard {
+            lifetime,
+            index_name: self.name.clone(),
+            searcher: reader.searcher,
+            schema: Arc::clone(&self.schema),
+            fast_field_cache: reader.cache,
+            compiled: plan.compiled,
+            sort_specs: plan.sort_specs,
+        })
     }
 
     /// Returns `(hits, misses, cached_entries)` for this index's `FastFieldCache`, if open.
@@ -651,7 +705,11 @@ impl ManagedIndex {
     }
 
     pub async fn count(&self, query_val: Option<&Value>) -> Result<u64> {
-        let (searcher, index, fast_field_cache) = self.searcher_index_and_cache().await?;
+        let PinnedReader {
+            searcher,
+            index,
+            cache,
+        } = self.read_handle().await?.pin();
         let schema = Arc::clone(&self.schema);
         let query_owned = query_val.cloned();
         let in_flight = Arc::clone(&self.in_flight_searches);
@@ -665,8 +723,7 @@ impl ManagedIndex {
                 };
             let count = match &query_owned {
                 Some(q) => {
-                    let compiled =
-                        compile_es_query_with_cache(q, &schema, &index, Some(fast_field_cache))?;
+                    let compiled = compile_es_query_with_cache(q, &schema, &index, Some(cache))?;
                     compiled.execute(|query| {
                         Ok(if query_needs_scoring_for_filter(Some(q)) {
                             run_search_with_executor(
@@ -689,26 +746,26 @@ impl ManagedIndex {
         .await?
     }
 
-    pub(super) async fn pin_search(self: &Arc<Self>) -> Result<SearchShard> {
-        let (searcher, index, cache) = self.searcher_index_and_cache().await?;
+    pub(super) async fn pin_search(self: Arc<Self>) -> Result<SearchShard> {
+        let reader = self.read_handle().await?.pin();
         Ok(SearchShard {
-            managed: Arc::clone(self),
-            searcher,
-            index,
-            cache,
+            managed: self,
+            reader,
         })
     }
 }
 
-impl SearchShard {
-    fn compile(&self, request: &SearchRequest) -> Result<CompiledQuery> {
+struct QueryPlan {
+    compiled: CompiledQuery,
+    sort_specs: Vec<SortSpec>,
+}
+
+impl PinnedReader {
+    fn plan(&self, schema: &CompiledSchema, request: &SearchRequest) -> Result<QueryPlan> {
         let mut compiled = match &request.query {
-            Some(q) => compile_es_query_with_cache(
-                q,
-                &self.managed.schema,
-                &self.index,
-                Some(Arc::clone(&self.cache)),
-            )?,
+            Some(q) => {
+                compile_es_query_with_cache(q, schema, &self.index, Some(Arc::clone(&self.cache)))?
+            }
             None => CompiledQuery {
                 query: Box::new(AllQuery),
                 highlight: Default::default(),
@@ -718,23 +775,32 @@ impl SearchShard {
         if let Some(ms) = request.min_score {
             compiled.query = Box::new(MinScoreQuery::new(compiled.query, ms));
         }
-        Ok(compiled)
+        let sort_specs = match &request.sort {
+            Some(sort) => SortSpec::parse_es_sort(sort, schema)?,
+            None => vec![SortSpec::Score { desc: true }],
+        };
+        Ok(QueryPlan {
+            compiled,
+            sort_specs,
+        })
     }
+}
 
-    pub(super) fn agg_context<'a>(
+impl SearchShard {
+    fn agg_context<'a>(
         &'a self,
         compiled: &'a CompiledQuery,
         force_scoring: bool,
     ) -> AggContext<'a> {
         AggContext {
             query: &*compiled.query,
-            searcher: &self.searcher,
+            searcher: &self.reader.searcher,
             schema: &self.managed.schema,
-            index: &self.index,
+            index: &self.reader.index,
             index_name: &self.managed.name,
             hl_spec: Some(&compiled.highlight),
             force_scoring,
-            fast_field_cache: Some(&self.cache),
+            fast_field_cache: Some(&self.reader.cache),
         }
     }
 
@@ -745,15 +811,14 @@ impl SearchShard {
         scope: SearchScope,
     ) -> Result<ShardPlan<'a>> {
         let started = Instant::now();
-        let compiled = self.compile(request)?;
         let schema = &self.managed.schema;
-        let has_explicit_sort = request.sort.is_some();
-        let mut sort_specs = match &request.sort {
-            Some(s) => SortSpec::parse_es_sort(s, schema)?,
-            None => vec![SortSpec::Score { desc: true }],
-        };
-
-        let global_cursor = scope == SearchScope::Distributed && has_explicit_sort;
+        let QueryPlan {
+            compiled,
+            mut sort_specs,
+        } = self.reader.plan(schema, request)?;
+        // Distributed search_after needs a stable ID tie-breaker. Scrolls
+        // carry the pinned segment and document address in their own cursor.
+        let global_cursor = scope == SearchScope::Distributed && request.sort.is_some();
         if global_cursor
             && !sort_specs
                 .iter()
@@ -825,7 +890,7 @@ impl ShardPlan<'_> {
         };
         SearchContext {
             hit: HitContext {
-                searcher: &self.shard.searcher,
+                searcher: &self.shard.reader.searcher,
                 schema: &self.shard.managed.schema,
                 index_name: &self.shard.managed.name,
                 source_filter: &request.source_filter,
@@ -842,7 +907,7 @@ impl ShardPlan<'_> {
             has_explicit_sort: request.sort.is_some(),
             search_after: self.search_after.as_ref(),
             collapse: self.collapse.as_ref(),
-            fast_field_cache: Some(&self.shard.cache),
+            fast_field_cache: Some(&self.shard.reader.cache),
         }
     }
 
@@ -854,8 +919,8 @@ impl ShardPlan<'_> {
         let compile_ms = self.compile_ms;
         let has_explicit_sort = request.sort.is_some();
         let ctx = self.context();
-        let searcher = &shard.searcher;
-        let fast_field_cache = &shard.cache;
+        let searcher = &shard.reader.searcher;
+        let fast_field_cache = &shard.reader.cache;
         let index_name = &shard.managed.name;
         let track_total_hits = request.track_total_hits.enabled();
         let aggs_owned = request
@@ -881,8 +946,10 @@ impl ShardPlan<'_> {
             aggs_owned.filter(|aggs| ctx.size == 0 && self.collapse.is_none() && !aggs.is_empty())
         {
             let t_aggs = Instant::now();
-            let (aggs, total) =
-                execute_aggregations_with_count(aggs_map, &[agg_ctx], track_total_hits)?;
+            let CountedAggregations {
+                values: aggs,
+                total,
+            } = execute_aggregations_with_count(aggs_map, &[agg_ctx], track_total_hits)?;
             let aggs_ms = t_aggs.elapsed().as_millis() as u64;
             compiled.check_runtime_error()?;
             let total_ms = compile_ms + t_total.elapsed().as_millis() as u64;
@@ -915,8 +982,12 @@ impl ShardPlan<'_> {
             });
         }
 
-        let (hits, total, max_score, hit_timings) =
-            execute_single_index_hits_timed(ctx, exec_opt.as_ref())?;
+        let HitResult {
+            hits,
+            total,
+            max_score,
+            timings: hit_timings,
+        } = execute_single_index_hits(ctx, exec_opt.as_ref())?;
         compiled.check_runtime_error()?;
 
         let t_aggs = Instant::now();

@@ -51,13 +51,31 @@ impl IntervalsQuery {
             boost,
         }
     }
+
+    fn grouped_leaves(&self) -> Vec<(IntervalLeafTerm, usize)> {
+        if self.ordered {
+            return self.leaves.iter().cloned().map(|leaf| (leaf, 1)).collect();
+        }
+
+        // Only identical sources require distinct positions. An exact term and
+        // an overlapping prefix remain separate even if they match the same token.
+        let mut groups: Vec<(IntervalLeafTerm, usize)> = Vec::with_capacity(self.leaves.len());
+        for leaf in &self.leaves {
+            if let Some((_, count)) = groups.iter_mut().find(|(existing, _)| existing == leaf) {
+                *count += 1;
+            } else {
+                groups.push((leaf.clone(), 1));
+            }
+        }
+        groups
+    }
 }
 
 impl Query for IntervalsQuery {
     fn weight(&self, _enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         Ok(Box::new(IntervalsWeight {
             field: self.field,
-            leaves: self.leaves.clone(),
+            groups: self.grouped_leaves(),
             ordered: self.ordered,
             max_gaps: self.max_gaps,
             boost: self.boost,
@@ -67,7 +85,7 @@ impl Query for IntervalsQuery {
 
 struct IntervalsWeight {
     field: Field,
-    leaves: Vec<IntervalLeafTerm>,
+    groups: Vec<(IntervalLeafTerm, usize)>,
     ordered: bool,
     max_gaps: Option<u32>,
     boost: Score,
@@ -75,34 +93,16 @@ struct IntervalsWeight {
 
 impl Weight for IntervalsWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        if self.leaves.is_empty() {
+        if self.groups.is_empty() {
             return Ok(Box::new(EmptyScorer));
         }
         let inv = reader.inverted_index(self.field)?;
 
-        // For unordered intervals, deduplicate identical leaf sources into a single group with
-        // multiplicity `required`, while keeping distinct sources (e.g. Exact("cash") vs
-        // Prefix("cas")) in separate groups so they can legitimately match the same position.
-        let mut grouped: Vec<(IntervalLeafTerm, usize)> = Vec::with_capacity(self.leaves.len());
-        if self.ordered {
-            for leaf in &self.leaves {
-                grouped.push((leaf.clone(), 1));
-            }
-        } else {
-            for leaf in &self.leaves {
-                if let Some((_, count)) = grouped.iter_mut().find(|(existing, _)| existing == leaf) {
-                    *count += 1;
-                } else {
-                    grouped.push((leaf.clone(), 1));
-                }
-            }
-        }
-
-        let mut leaf_postings = Vec::with_capacity(grouped.len());
-        let mut required_counts = Vec::with_capacity(grouped.len());
+        let mut leaf_postings = Vec::with_capacity(self.groups.len());
+        let mut required_counts = Vec::with_capacity(self.groups.len());
         let mut total_postings = 0usize;
 
-        for (leaf, req) in &grouped {
+        for (leaf, req) in &self.groups {
             let mut postings_list = Vec::new();
             match leaf {
                 IntervalLeafTerm::Exact(term) => {
@@ -528,6 +528,44 @@ fn score_unordered_intervals(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_terms_and_prefixes_match_across_segments() -> tantivy::Result<()> {
+        use tantivy::collector::Count;
+        use tantivy::merge_policy::NoMergePolicy;
+        use tantivy::schema::{Schema, TEXT};
+        use tantivy::{doc, Index};
+
+        let mut schema = Schema::builder();
+        let field = schema.add_text_field("body", TEXT);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_with_num_threads(1, 15_000_000)?;
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+        for text in ["risk return risk", "risk risk returns", "risk return"] {
+            writer.add_document(doc!(field => text))?;
+            writer.commit()?;
+        }
+        let searcher = index.reader()?.searcher();
+        assert_eq!(searcher.segment_readers().len(), 3);
+
+        let risk = || IntervalLeafTerm::Exact(Term::from_field_text(field, "risk"));
+        let prefix = |text: &str| IntervalLeafTerm::Prefix {
+            field,
+            prefix: text.to_owned(),
+            max_expansions: 1,
+        };
+        let count = |leaves, ordered| {
+            let query = IntervalsQuery::new(field, leaves, ordered, Some(0), 1.0);
+            searcher.search(&query, &Count)
+        };
+
+        // Each segment expands "ret" independently. Repeated terms need two positions.
+        assert_eq!(count(vec![risk(), prefix("ret"), risk()], true)?, 1);
+        assert_eq!(count(vec![risk(), prefix("ret"), risk()], false)?, 2);
+        // An exact term and a prefix can match the same position.
+        assert_eq!(count(vec![risk(), prefix("ris")], false)?, 3);
+        Ok(())
+    }
 
     #[test]
     fn unlimited_intervals_have_no_implicit_distance_cap() {

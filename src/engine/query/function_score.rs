@@ -10,8 +10,10 @@ use tantivy::query::{AllQuery, EmptyScorer, EnableScoring, Explanation, Query, S
 use tantivy::{DateTime, DocId, DocSet, Score, SegmentReader, TERMINATED};
 
 use crate::engine::fast_field_cache::FastFieldCache;
-use crate::engine::query::{compile_clause, CompileContext, HighlightSpec};
-use crate::engine::schema::{parse_date_value, parse_es_duration, CompiledSchema, FieldKind};
+use crate::engine::query::{compile_clause, ClauseMode, CompileContext, HighlightSpec};
+use crate::engine::schema::{
+    parse_date_at, parse_es_duration, CompiledSchema, DayBoundary, FieldKind,
+};
 use crate::error::{AppError, Result};
 
 /// Wraps any query and drops documents whose score is strictly less than `min_score`.
@@ -826,7 +828,7 @@ fn combine_boost_mode(mode: BoostMode, query_score: f64, func_score: f64) -> f64
 
 pub(super) fn compile_function_score(
     val: &Value,
-    filter_context: bool,
+    mode: ClauseMode,
     hl: &mut HighlightSpec,
     ctx: CompileContext<'_>,
 ) -> Result<Box<dyn Query>> {
@@ -862,7 +864,7 @@ pub(super) fn compile_function_score(
     }
 
     let inner: Box<dyn Query> = match obj.get("query") {
-        Some(q) if !q.is_null() => compile_clause(q, filter_context, hl, ctx)?,
+        Some(q) if !q.is_null() => compile_clause(q, mode.standalone(), hl, ctx)?,
         _ => Box::new(AllQuery),
     };
 
@@ -906,7 +908,7 @@ pub(super) fn compile_function_score(
             funcs.push(compile_score_func(
                 &format!("function_score.functions[{i}]"),
                 fn_obj,
-                true,
+                FunctionForm::ArrayEntry,
                 now_ns,
                 ctx,
             )?);
@@ -915,7 +917,7 @@ pub(super) fn compile_function_score(
         funcs.push(compile_score_func(
             "function_score",
             obj,
-            false,
+            FunctionForm::Shorthand,
             now_ns,
             ctx,
         )?);
@@ -934,15 +936,21 @@ pub(super) fn compile_function_score(
     }))
 }
 
+#[derive(PartialEq, Eq)]
+enum FunctionForm {
+    Shorthand,
+    ArrayEntry,
+}
+
 fn compile_score_func(
     scope: &str,
     obj: &serde_json::Map<String, Value>,
-    allow_filter: bool,
+    form: FunctionForm,
     now_ns: i64,
     ctx: CompileContext<'_>,
 ) -> Result<CompiledScoreFunc> {
     let CompileContext { schema, .. } = ctx;
-    if allow_filter {
+    if form == FunctionForm::ArrayEntry {
         let allowed = [
             "filter",
             "weight",
@@ -960,11 +968,16 @@ fn compile_score_func(
         }
     }
 
-    let filter = if allow_filter {
+    let filter = if form == FunctionForm::ArrayEntry {
         match obj.get("filter") {
             Some(f) if !f.is_null() => {
                 let mut dummy_hl = HighlightSpec::default();
-                Some(compile_clause(f, true, &mut dummy_hl, ctx)?)
+                Some(compile_clause(
+                    f,
+                    ClauseMode::Filter.standalone(),
+                    &mut dummy_hl,
+                    ctx,
+                )?)
             }
             _ => None,
         }
@@ -1149,14 +1162,14 @@ fn compile_decay(
             Some(Value::String(s)) if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("now") => {
                 now_ns
             }
-            Some(v) => parse_date_value(v, false)
+            Some(v) => parse_date_at(v, DayBoundary::Start)
                 .ok_or_else(|| AppError::Invalid(format!("{scope}.{field}.origin: invalid date")))?
                 .into_timestamp_nanos(),
         };
-        let sc = parse_decay_duration_ns(scale_val, false)
+        let sc = parse_decay_duration_ns(scale_val, DecayDuration::Scale)
             .map_err(|e| AppError::Invalid(format!("{scope}.{field}.scale: {e}")))?;
         let off = match params.get("offset") {
-            Some(v) if !v.is_null() => parse_decay_duration_ns(v, true)
+            Some(v) if !v.is_null() => parse_decay_duration_ns(v, DecayDuration::Offset)
                 .map_err(|e| AppError::Invalid(format!("{scope}.{field}.offset: {e}")))?,
             _ => 0.0,
         };
@@ -1207,16 +1220,22 @@ fn compile_decay(
     })
 }
 
-fn parse_decay_duration_ns(v: &Value, allow_zero: bool) -> Result<f64> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecayDuration {
+    Scale,
+    Offset,
+}
+
+fn parse_decay_duration_ns(v: &Value, parameter: DecayDuration) -> Result<f64> {
     match v {
         Value::String(s) => {
             let trimmed = s.trim();
-            if allow_zero && trimmed == "0" {
+            if parameter == DecayDuration::Offset && trimmed == "0" {
                 return Ok(0.0);
             }
             let d = parse_es_duration(trimmed)?;
             let ns = d.as_nanos() as f64;
-            if !allow_zero && ns <= 0.0 {
+            if parameter == DecayDuration::Scale && ns <= 0.0 {
                 return Err(AppError::Invalid("duration must be positive".into()));
             }
             Ok(ns)
@@ -1225,7 +1244,7 @@ fn parse_decay_duration_ns(v: &Value, allow_zero: bool) -> Result<f64> {
             let ms = n
                 .as_f64()
                 .ok_or_else(|| AppError::Invalid("invalid number".into()))?;
-            if !ms.is_finite() || ms < 0.0 || (!allow_zero && ms <= 0.0) {
+            if !ms.is_finite() || ms < 0.0 || (parameter == DecayDuration::Scale && ms <= 0.0) {
                 return Err(AppError::Invalid(
                     "duration ms must be positive finite number".into(),
                 ));
@@ -1268,6 +1287,15 @@ fn parse_mode<T: FromStr<Err = AppError> + Default>(raw: Option<&str>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decay_accepts_zero_offset_but_requires_positive_scale() -> Result<()> {
+        for zero in [Value::from(0), Value::from("0")] {
+            assert_eq!(parse_decay_duration_ns(&zero, DecayDuration::Offset)?, 0.0);
+            assert!(parse_decay_duration_ns(&zero, DecayDuration::Scale).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn modes_keep_their_defaults_and_distinct_names() -> Result<()> {

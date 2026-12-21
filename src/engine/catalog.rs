@@ -12,7 +12,10 @@ use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use super::{
-    index::{self, save_metadata, IndexInfo, IndexMetadata, ManagedIndex, META_FILE_NAME},
+    index::{
+        self, save_metadata, IndexDefinition, IndexInfo, IndexMetadata, ManagedIndex,
+        META_FILE_NAME,
+    },
     schema::{register_analyzers, CompiledSchema},
     Engine,
 };
@@ -159,7 +162,7 @@ impl Catalog {
         self.all().await
     }
 
-    async fn all(&self) -> Vec<Arc<ManagedIndex>> {
+    pub(super) async fn all(&self) -> Vec<Arc<ManagedIndex>> {
         self.registry
             .read()
             .await
@@ -172,17 +175,27 @@ impl Catalog {
 
 impl Engine {
     pub async fn create_index(&self, name: &str, req: CreateIndexRequest) -> Result<IndexInfo> {
+        let index = self.create_managed_index(name, req).await?;
+        Ok(index.info().await)
+    }
+
+    // Return the exact handle we changed so callers that need statistics can
+    // read them without resolving the name again after a concurrent replacement.
+    pub(crate) async fn create_managed_index(
+        &self,
+        name: &str,
+        req: CreateIndexRequest,
+    ) -> Result<Arc<ManagedIndex>> {
         validate_index_name(name)?;
 
         let permit = self.catalog.publication.clone().lock_owned().await;
         let engine = self.clone();
         let name = name.to_owned();
-        let managed = crate::blocking(move || {
+        crate::blocking(move || {
             let _permit = permit;
             engine.create_index_blocking(&name, req)
         })
-        .await?;
-        Ok(managed.info().await)
+        .await
     }
 
     fn create_index_blocking(
@@ -605,19 +618,38 @@ impl Engine {
     }
 
     pub async fn open_index(&self, name: &str) -> Result<IndexInfo> {
-        self.get_index(name).await?.open().await
+        Ok(self.open_managed_index(name).await?.info().await)
+    }
+
+    pub(crate) async fn open_managed_index(&self, name: &str) -> Result<Arc<ManagedIndex>> {
+        let index = self.get_index(name).await?;
+        index.ensure_open().await?;
+        Ok(index)
     }
 
     pub async fn close_index(&self, name: &str) -> Result<IndexInfo> {
+        Ok(self.close_managed_index(name).await?.info().await)
+    }
+
+    pub(crate) async fn close_managed_index(&self, name: &str) -> Result<Arc<ManagedIndex>> {
         let index = self.get_index(name).await?;
-        let info = index.close().await?;
+        index.ensure_closed().await?;
         // A concurrent reopen may already have published a new generation.
         self.scrolls.sweep_expired();
-        Ok(info)
+        Ok(index)
     }
 
     pub async fn index_info(&self, name: &str) -> Result<IndexInfo> {
         Ok(self.get_index(name).await?.info().await)
+    }
+
+    pub(crate) async fn index_definitions(&self, names: &[String]) -> Result<Vec<IndexDefinition>> {
+        let handles = self.search_targets(names).await?;
+        let mut definitions = Vec::with_capacity(handles.len());
+        for index in handles {
+            definitions.push(index.definition().await);
+        }
+        Ok(definitions)
     }
 
     pub async fn index_infos(&self, names: &[String]) -> Result<Vec<IndexInfo>> {

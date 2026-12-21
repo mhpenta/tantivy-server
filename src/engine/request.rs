@@ -123,6 +123,11 @@ impl SearchRequest {
         })
     }
 
+    pub(super) fn requires_scoring_for_filter(&self) -> bool {
+        self.min_score.is_some()
+            || super::index::query_needs_scoring_for_filter(self.query.as_ref())
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         if self.from.saturating_add(self.size) > 10_000 {
             return Err(AppError::Invalid(

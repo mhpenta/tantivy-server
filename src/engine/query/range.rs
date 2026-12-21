@@ -9,7 +9,7 @@ use tantivy::{DateTime, Score, Term};
 use super::fast_range::{CachedFastFieldRangeQuery, CachedRangeBounds};
 use super::{apply_boost, single_entry, CompileContext};
 use crate::engine::schema::{
-    parse_date_value, value_as_f64, value_as_i64, value_as_string, FieldKind,
+    parse_date_at, value_as_f64, value_as_i64, value_as_string, DayBoundary, FieldKind,
 };
 use crate::error::{AppError, Result};
 
@@ -48,8 +48,8 @@ pub(super) fn compile(val: &Value, ctx: CompileContext<'_>) -> Result<Box<dyn Qu
         }
     }
 
-    let (lower, upper) = parse_bounds(obj, |v, end_of_day| {
-        build_range_bound_term(field, spec.kind, v, end_of_day)
+    let (lower, upper) = parse_bounds(obj, |v, boundary| {
+        build_range_bound_term(field, spec.kind, v, boundary)
     })?;
     Ok(apply_boost(Box::new(RangeQuery::new(lower, upper)), boost))
 }
@@ -58,27 +58,27 @@ pub(super) fn compile(val: &Value, ctx: CompileContext<'_>) -> Result<Box<dyn Qu
 // refer to the end of the UTC day, while gte and lt refer to its start.
 fn parse_bounds<T>(
     obj: &Map<String, Value>,
-    parse: impl Fn(&Value, bool) -> Result<T>,
+    parse: impl Fn(&Value, DayBoundary) -> Result<T>,
 ) -> Result<(Bound<T>, Bound<T>)> {
     let lower = if let Some(v) = obj.get("gte") {
-        Bound::Included(parse(v, false)?)
+        Bound::Included(parse(v, DayBoundary::Start)?)
     } else if let Some(v) = obj.get("gt") {
-        Bound::Excluded(parse(v, true)?)
+        Bound::Excluded(parse(v, DayBoundary::End)?)
     } else {
         Bound::Unbounded
     };
     let upper = if let Some(v) = obj.get("lte") {
-        Bound::Included(parse(v, true)?)
+        Bound::Included(parse(v, DayBoundary::End)?)
     } else if let Some(v) = obj.get("lt") {
-        Bound::Excluded(parse(v, false)?)
+        Bound::Excluded(parse(v, DayBoundary::Start)?)
     } else {
         Bound::Unbounded
     };
     Ok((lower, upper))
 }
 
-fn date_bound(v: &Value, end_of_day: bool) -> Result<DateTime> {
-    parse_date_value(v, end_of_day)
+fn date_bound(v: &Value, boundary: DayBoundary) -> Result<DateTime> {
+    parse_date_at(v, boundary)
         .ok_or_else(|| AppError::Invalid(format!("invalid date range bound: {v}")))
 }
 
@@ -98,12 +98,12 @@ pub(super) fn build_range_bound_term(
     field: Field,
     kind: FieldKind,
     val: &Value,
-    end_of_day: bool,
+    boundary: DayBoundary,
 ) -> Result<Term> {
     match kind {
         FieldKind::I64 => Ok(Term::from_field_i64(field, i64_bound(val)?)),
         FieldKind::F64 => Ok(Term::from_field_f64(field, f64_bound(val)?)),
-        FieldKind::Date => Ok(Term::from_field_date(field, date_bound(val, end_of_day)?)),
+        FieldKind::Date => Ok(Term::from_field_date(field, date_bound(val, boundary)?)),
         FieldKind::Keyword | FieldKind::Text => {
             let s = value_as_string(val)
                 .ok_or_else(|| AppError::Invalid(format!("invalid string range bound: {val}")))?;

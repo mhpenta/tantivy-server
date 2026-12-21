@@ -43,10 +43,18 @@ impl FromStr for RefreshPolicy {
 
 impl RefreshPolicy {
     pub fn from_param(param: Option<&str>, default_wait: bool) -> Result<Self> {
+        let default = if default_wait {
+            Self::WaitFor
+        } else {
+            Self::None
+        };
+        Self::parse_or(param, default)
+    }
+
+    pub(crate) fn parse_or(param: Option<&str>, default: Self) -> Result<Self> {
         match param {
             Some(value) if !value.trim().is_empty() => value.parse(),
-            _ if default_wait => Ok(Self::WaitFor),
-            _ => Ok(Self::None),
+            _ => Ok(default),
         }
     }
 }

@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use chrono::{DateTime as ChronoDateTime, FixedOffset, NaiveDate, NaiveDateTime, Offset, Utc};
 use serde_json::Value;
 
-use crate::engine::schema::parse_date_value;
+use crate::engine::schema::{parse_date_at, DayBoundary};
 use crate::error::{AppError, Result};
 
 /// A parsed timezone supporting UTC, fixed `±HH:MM` offsets, and IANA named
@@ -194,7 +194,7 @@ impl TimeZone {
                 }
             }
         }
-        parse_date_value(raw, false).map(|dt| dt.into_timestamp_millis())
+        parse_date_at(raw, DayBoundary::Start).map(|dt| dt.into_timestamp_millis())
     }
 }
 

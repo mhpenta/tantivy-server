@@ -10,7 +10,7 @@ use tantivy::query::{Query, RangeQuery};
 use tantivy::schema::Field;
 use tantivy::{DateTime, DocId, Score, SegmentOrdinal, SegmentReader, Term};
 
-use super::{sub_aggs, AggContext};
+use super::{sub_aggs, AggContext, PartialAggregation};
 use crate::engine::fast_field_cache::{FastFieldCache, LazyColumn};
 use crate::engine::schema::{datetime_from_millis_clamped, FieldKind};
 use crate::engine::tz::{format_es_date, TimeZone};
@@ -252,7 +252,7 @@ pub(super) fn histogram(
     dh: &Map<String, Value>,
     outer: &Map<String, Value>,
     shards: &[AggContext<'_>],
-) -> Result<(Value, Option<u64>)> {
+) -> Result<PartialAggregation<Value>> {
     let ctx = shards[0];
     let field = date_field(dh, "date_histogram", shards)?;
     let raw_interval = dh
@@ -404,7 +404,10 @@ pub(super) fn histogram(
         out_buckets.push(Value::Object(b));
     }
 
-    Ok((super::bucket_response(out_buckets), Some(total_matches)))
+    Ok(PartialAggregation {
+        value: super::bucket_response(out_buckets),
+        total: Some(total_matches),
+    })
 }
 
 // --- Custom date_range ---
@@ -504,7 +507,7 @@ pub(super) fn range(
     dr: &Map<String, Value>,
     outer: &Map<String, Value>,
     shards: &[AggContext<'_>],
-) -> Result<(Value, Option<u64>)> {
+) -> Result<PartialAggregation<Value>> {
     let ctx = shards[0];
     let field = date_field(dr, "date_range", shards)?;
     let tz = TimeZone::parse(dr.get("time_zone").and_then(|v| v.as_str()))?;
@@ -567,7 +570,7 @@ pub(super) fn range(
         });
     }
 
-    // Sort ranges like ES/blevecloud: by `from` (None = -inf first), then `to` (None = +inf last).
+    // Sort by lower bound, then upper bound. Unbounded starts come first and unbounded ends last.
     ranges.sort_by(|a, b| {
         let cmp_from = match (a.from_ms, b.from_ms) {
             (None, None) => std::cmp::Ordering::Equal,
@@ -629,7 +632,10 @@ pub(super) fn range(
         out_buckets.push(Value::Object(b));
     }
 
-    Ok((super::bucket_response(out_buckets), Some(total_matches)))
+    Ok(PartialAggregation {
+        value: super::bucket_response(out_buckets),
+        total: Some(total_matches),
+    })
 }
 
 fn date_children(

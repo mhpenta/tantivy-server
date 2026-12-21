@@ -34,13 +34,24 @@ pub(super) struct AggContext<'a> {
     pub(super) fast_field_cache: Option<&'a Arc<FastFieldCache>>,
 }
 
+// Some aggregation passes can supply the parent count at no extra cost.
+// A missing count is distinct from a query that matched zero documents.
+struct PartialAggregation<T> {
+    value: T,
+    total: Option<u64>,
+}
+
+pub(super) struct CountedAggregations {
+    pub(super) values: Map<String, Value>,
+    pub(super) total: u64,
+}
+
 /// Reduce all matching shards before formatting the response.
 pub(super) fn execute_aggregations(
     aggs_raw: &Map<String, Value>,
     shards: &[AggContext<'_>],
 ) -> Result<Map<String, Value>> {
-    let (out, _) = execute_aggregations_inner(aggs_raw, shards, false)?;
-    Ok(out)
+    Ok(execute_aggregations_inner(aggs_raw, shards, false)?.value)
 }
 
 /// Execute aggregations AND return the total document count for `base_query` in a single
@@ -49,21 +60,24 @@ pub(super) fn execute_aggregations_with_count(
     aggs_raw: &Map<String, Value>,
     shards: &[AggContext<'_>],
     track_total_hits: bool,
-) -> Result<(Map<String, Value>, u64)> {
-    let (out, counted) = execute_aggregations_inner(aggs_raw, shards, track_total_hits)?;
-    let total = match (track_total_hits, counted) {
+) -> Result<CountedAggregations> {
+    let partial = execute_aggregations_inner(aggs_raw, shards, track_total_hits)?;
+    let total = match (track_total_hits, partial.total) {
         (false, _) => 0,
         (true, Some(count)) => count,
         (true, None) => count_shards(shards)?,
     };
-    Ok((out, total))
+    Ok(CountedAggregations {
+        values: partial.value,
+        total,
+    })
 }
 
 fn execute_aggregations_inner(
     aggs_raw: &Map<String, Value>,
     shards: &[AggContext<'_>],
     need_count: bool,
-) -> Result<(Map<String, Value>, Option<u64>)> {
+) -> Result<PartialAggregation<Map<String, Value>>> {
     let first_schema = shards
         .first()
         .ok_or_else(|| AppError::Invalid("no aggregation targets".into()))?
@@ -103,9 +117,9 @@ fn execute_aggregations_inner(
     // 1. Run cached fast-field `terms` aggregations (avoids Tantivy's uncached column opens
     //    and counts `total_matches` in the same pass).
     for (name, terms) in fast_terms_aggs {
-        let (val, total) = terms.execute(shards)?;
-        counted_total.get_or_insert(total);
-        out.insert(name.clone(), val);
+        let result = terms.execute(shards)?;
+        counted_total = counted_total.or(result.total);
+        out.insert(name.clone(), result.value);
     }
 
     // 2. Run native Tantivy aggregations in a single fast-field pass (combined with Count if needed).
@@ -122,21 +136,22 @@ fn execute_aggregations_inner(
     // 3. Run stored-`_source` fallback aggregations for fields without fast fields (e.g. `fid`
     //    with `doc_values: false`) in a single stored-doc pass.
     if !stored_fallback_aggs.is_empty() {
-        let (fallback_out, total) = stored::execute(&stored_fallback_aggs, shards)?;
-        counted_total.get_or_insert(total);
-        out.extend(fallback_out);
+        let result = stored::execute(&stored_fallback_aggs, shards)?;
+        counted_total.get_or_insert(result.total);
+        out.extend(result.values);
     }
 
     // 4. Run custom aggregations (`filter`, `top_hits`, calendar `date_histogram`, `date_range`).
     for (name, def) in custom_aggs {
-        let (val, maybe_total) = execute_custom_agg(def, shards)?;
-        if let Some(t) = maybe_total {
-            counted_total.get_or_insert(t);
-        }
-        out.insert(name.clone(), val);
+        let result = execute_custom_agg(def, shards)?;
+        counted_total = counted_total.or(result.total);
+        out.insert(name.clone(), result.value);
     }
 
-    Ok((out, counted_total))
+    Ok(PartialAggregation {
+        value: out,
+        total: counted_total,
+    })
 }
 
 // A field may be unmapped on the first shard. Pick its mapped schema
@@ -256,7 +271,7 @@ fn children(
 fn execute_custom_agg(
     obj: &Map<String, Value>,
     shards: &[AggContext<'_>],
-) -> Result<(Value, Option<u64>)> {
+) -> Result<PartialAggregation<Value>> {
     if let Some(dh_obj) = obj.get("date_histogram").and_then(|v| v.as_object()) {
         return dates::histogram(dh_obj, obj, shards);
     }
@@ -277,9 +292,12 @@ fn execute_custom_agg(
         };
         let collect = |scoped: &[AggContext<'_>]| match sub_aggs(obj) {
             Some(subs) => execute_aggregations_with_count(subs, scoped, true),
-            None => Ok((Map::new(), count_shards(scoped)?)),
+            None => Ok(CountedAggregations {
+                values: Map::new(),
+                total: count_shards(scoped)?,
+            }),
         };
-        let (children, doc_count) = if let [ctx] = shards {
+        let children = if let [ctx] = shards {
             let filter = compile(ctx)?;
             filter.execute(|query| {
                 let query = bucket_query(ctx.query, query.box_clone());
@@ -308,9 +326,12 @@ fn execute_custom_agg(
             CompiledQuery::execute_all(&filters, || collect(&scoped))?
         };
         let mut bucket = Map::new();
-        bucket.insert("doc_count".into(), json!(doc_count));
-        bucket.extend(children);
-        return Ok((Value::Object(bucket), None));
+        bucket.insert("doc_count".into(), json!(children.total));
+        bucket.extend(children.values);
+        return Ok(PartialAggregation {
+            value: Value::Object(bucket),
+            total: None,
+        });
     }
 
     if let Some(th) = obj.get("top_hits").and_then(|v| v.as_object()) {
@@ -354,33 +375,36 @@ fn execute_custom_agg(
                 }
                 _ => &sort_specs,
             };
-            let (part, n, score) = execute_single_index_hits(SearchContext {
-                hit: HitContext {
-                    searcher,
-                    schema,
-                    index_name,
-                    source_filter: &source_filter,
-                    hl_req: th_hl_req.as_ref(),
-                    hl_spec,
+            let part = execute_single_index_hits(
+                SearchContext {
+                    hit: HitContext {
+                        searcher,
+                        schema,
+                        index_name,
+                        source_filter: &source_filter,
+                        hl_req: th_hl_req.as_ref(),
+                        hl_spec,
+                    },
+                    query,
+                    from: 0,
+                    size: window.min(searcher.num_docs() as usize),
+                    track_total_hits: true,
+                    track_scores: false,
+                    force_scoring_for_filter: force_scoring,
+                    sort_specs: specs,
+                    has_explicit_sort,
+                    search_after: None,
+                    collapse: None,
+                    fast_field_cache,
                 },
-                query,
-                from: 0,
-                size: window.min(searcher.num_docs() as usize),
-                track_total_hits: true,
-                track_scores: false,
-                force_scoring_for_filter: force_scoring,
-                sort_specs: specs,
-                has_explicit_sort,
-                search_after: None,
-                collapse: None,
-                fast_field_cache,
-            })?;
+                None,
+            )?;
 
-            total += n;
-            if let Some(s) = score {
+            total += part.total;
+            if let Some(s) = part.max_score {
                 max_score = Some(max_score.map_or(s, |m| m.max(s)));
             }
-            hits.extend(part);
+            hits.extend(part.hits);
         }
         if shards.len() > 1 {
             hits.sort_by(|a, b| match (&a.sort, &b.sort) {
@@ -398,16 +422,16 @@ fn execute_custom_agg(
             .take(size)
             .map(|h| h.to_es_json())
             .collect();
-        return Ok((
-            json!({
+        return Ok(PartialAggregation {
+            value: json!({
                 "hits": {
                     "total": { "value": total, "relation": "eq" },
                     "max_score": max_score,
                     "hits": hits_json
                 }
             }),
-            Some(total),
-        ));
+            total: Some(total),
+        });
     }
 
     Err(AppError::Invalid("unsupported custom aggregation".into()))

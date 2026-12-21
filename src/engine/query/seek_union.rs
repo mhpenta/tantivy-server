@@ -19,22 +19,25 @@ use tantivy::{
 ///   page faults on non-matching documents).
 #[derive(Debug, Clone)]
 pub struct SeekableTermUnionQuery {
-    terms: Vec<(Term, IndexRecordOption)>,
+    queries: Vec<TermQuery>,
 }
 
 impl SeekableTermUnionQuery {
     pub fn new(terms: Vec<(Term, IndexRecordOption)>) -> Self {
-        Self { terms }
+        let queries = terms
+            .into_iter()
+            .map(|(term, option)| TermQuery::new(term, option))
+            .collect();
+        Self { queries }
     }
 }
 
 impl Query for SeekableTermUnionQuery {
     fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         let scoring_enabled = enable_scoring.is_scoring_enabled();
-        let mut weights = Vec::with_capacity(self.terms.len());
-        for (term, opt) in &self.terms {
-            let tq = TermQuery::new(term.clone(), *opt);
-            weights.push(tq.weight(enable_scoring)?);
+        let mut weights = Vec::with_capacity(self.queries.len());
+        for query in &self.queries {
+            weights.push(query.weight(enable_scoring)?);
         }
         Ok(Box::new(SeekableTermUnionWeight {
             weights,
@@ -43,8 +46,8 @@ impl Query for SeekableTermUnionQuery {
     }
 
     fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
-        for (term, _) in &self.terms {
-            visitor(term, false);
+        for query in &self.queries {
+            query.query_terms(visitor);
         }
     }
 }
@@ -367,6 +370,12 @@ mod tests {
                 .collect(),
         );
 
+        let mut expected_terms = Vec::new();
+        let mut actual_terms = Vec::new();
+        native_union.query_terms(&mut |term, positions| expected_terms.push((term, positions)));
+        seek_union.query_terms(&mut |term, positions| actual_terms.push((term, positions)));
+        assert_eq!(actual_terms, expected_terms);
+
         // Standalone parity (count + top-20 doc addresses and BM25 scores).
         let (n_top, n_cnt) = searcher
             .search(&native_union, &(TopDocs::with_limit(20).order_by_score(), Count))
@@ -375,6 +384,7 @@ mod tests {
             .search(&seek_union, &(TopDocs::with_limit(20).order_by_score(), Count))
             .unwrap();
         assert_eq!(s_cnt, n_cnt);
+        assert_eq!(searcher.search(&seek_union, &Count).unwrap(), n_cnt);
         assert_eq!(s_top.len(), n_top.len());
         for ((ns, na), (ss, sa)) in n_top.iter().zip(s_top.iter()) {
             assert_eq!(sa, na);
@@ -404,6 +414,7 @@ mod tests {
             .search(&seek_bool, &(TopDocs::with_limit(20).order_by_score(), Count))
             .unwrap();
         assert_eq!(sb_cnt, nb_cnt);
+        assert_eq!(searcher.search(&seek_bool, &Count).unwrap(), nb_cnt);
         assert_eq!(sb_top.len(), nb_top.len());
         for ((ns, na), (ss, sa)) in nb_top.iter().zip(sb_top.iter()) {
             assert_eq!(sa, na);

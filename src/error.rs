@@ -84,121 +84,127 @@ impl From<serde_json::Error> for AppError {
 }
 
 #[derive(Debug, Serialize)]
-struct EsErrorDetail {
+struct EsErrorDetail<'a> {
     #[serde(rename = "type")]
     error_type: &'static str,
     reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    index: Option<String>,
+    index: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
-struct EsErrorResponse {
-    error: EsErrorDetail,
+struct EsErrorResponse<'a> {
+    error: EsErrorDetail<'a>,
     status: u16,
+}
+
+pub(crate) struct ErrorInfo<'a> {
+    pub(crate) status: StatusCode,
+    pub(crate) kind: &'static str,
+    index: Option<&'a str>,
+    pub(crate) internal: bool,
+}
+
+impl<'a> ErrorInfo<'a> {
+    fn new(status: StatusCode, kind: &'static str) -> Self {
+        Self {
+            status,
+            kind,
+            index: None,
+            internal: false,
+        }
+    }
+
+    fn with_index(self, index: &'a str) -> Self {
+        Self {
+            index: Some(index),
+            ..self
+        }
+    }
 }
 
 impl AppError {
     pub fn status_and_type(&self) -> (StatusCode, &'static str, Option<String>, bool) {
+        let info = self.info();
+        (
+            info.status,
+            info.kind,
+            info.index.map(str::to_owned),
+            info.internal,
+        )
+    }
+
+    pub(crate) fn info(&self) -> ErrorInfo<'_> {
         match self {
-            AppError::Invalid(_) => (StatusCode::BAD_REQUEST, "parsing_exception", None, false),
-            AppError::AmbiguousAlias(_) => (
-                StatusCode::BAD_REQUEST,
-                "illegal_argument_exception",
-                None,
-                false,
-            ),
-            AppError::IndexNotFound(idx) => (
-                StatusCode::NOT_FOUND,
-                "index_not_found_exception",
-                Some(idx.clone()),
-                false,
-            ),
-            AppError::IndexExists(idx) => (
-                StatusCode::BAD_REQUEST,
-                "resource_already_exists_exception",
-                Some(idx.clone()),
-                false,
-            ),
-            AppError::IndexClosed(idx) => (
-                StatusCode::BAD_REQUEST,
-                "index_closed_exception",
-                Some(idx.clone()),
-                false,
-            ),
-            AppError::DocumentNotFound(idx, _) => (
-                StatusCode::NOT_FOUND,
-                "document_missing_exception",
-                Some(idx.clone()),
-                false,
-            ),
-            AppError::DocumentExists(idx, _) => (
-                StatusCode::CONFLICT,
-                "version_conflict_engine_exception",
-                Some(idx.clone()),
-                false,
-            ),
-            AppError::NotFound(_) => (
-                StatusCode::NOT_FOUND,
-                "resource_not_found_exception",
-                None,
-                false,
-            ),
-            AppError::Conflict(_) => (StatusCode::CONFLICT, "illegal_state_exception", None, false),
-            AppError::ScrollNotFound => (
-                StatusCode::NOT_FOUND,
-                "search_context_missing_exception",
-                None,
-                false,
-            ),
-            AppError::TooManyScrolls => (
-                StatusCode::TOO_MANY_REQUESTS,
-                "too_many_requests",
-                None,
-                false,
-            ),
-            AppError::ServiceUnavailable(_) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "snapshot_exception",
-                None,
-                false,
-            ),
-            AppError::Timeout => (
-                StatusCode::GATEWAY_TIMEOUT,
-                "timeout_exception",
-                None,
-                false,
-            ),
-            AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "security_exception", None, false),
-            AppError::PayloadTooLarge(_) => (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "content_too_long_exception",
-                None,
-                false,
-            ),
+            AppError::Invalid(_) => ErrorInfo::new(StatusCode::BAD_REQUEST, "parsing_exception"),
+            AppError::AmbiguousAlias(_) => {
+                ErrorInfo::new(StatusCode::BAD_REQUEST, "illegal_argument_exception")
+            }
+            AppError::IndexNotFound(idx) => {
+                ErrorInfo::new(StatusCode::NOT_FOUND, "index_not_found_exception").with_index(idx)
+            }
+            AppError::IndexExists(idx) => {
+                ErrorInfo::new(StatusCode::BAD_REQUEST, "resource_already_exists_exception")
+                    .with_index(idx)
+            }
+            AppError::IndexClosed(idx) => {
+                ErrorInfo::new(StatusCode::BAD_REQUEST, "index_closed_exception").with_index(idx)
+            }
+            AppError::DocumentNotFound(idx, _) => {
+                ErrorInfo::new(StatusCode::NOT_FOUND, "document_missing_exception").with_index(idx)
+            }
+            AppError::DocumentExists(idx, _) => {
+                ErrorInfo::new(StatusCode::CONFLICT, "version_conflict_engine_exception")
+                    .with_index(idx)
+            }
+            AppError::NotFound(_) => {
+                ErrorInfo::new(StatusCode::NOT_FOUND, "resource_not_found_exception")
+            }
+            AppError::Conflict(_) => {
+                ErrorInfo::new(StatusCode::CONFLICT, "illegal_state_exception")
+            }
+            AppError::ScrollNotFound => {
+                ErrorInfo::new(StatusCode::NOT_FOUND, "search_context_missing_exception")
+            }
+            AppError::TooManyScrolls => {
+                ErrorInfo::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests")
+            }
+            AppError::ServiceUnavailable(_) => {
+                ErrorInfo::new(StatusCode::SERVICE_UNAVAILABLE, "snapshot_exception")
+            }
+            AppError::Timeout => ErrorInfo::new(StatusCode::GATEWAY_TIMEOUT, "timeout_exception"),
+            AppError::Unauthorized => {
+                ErrorInfo::new(StatusCode::UNAUTHORIZED, "security_exception")
+            }
+            AppError::PayloadTooLarge(_) => {
+                ErrorInfo::new(StatusCode::PAYLOAD_TOO_LARGE, "content_too_long_exception")
+            }
             AppError::StoredJson(_)
             | AppError::Io(_)
             | AppError::Tantivy(_)
             | AppError::Worker(_)
-            | AppError::Internal(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_server_error",
-                None,
-                true,
-            ),
+            | AppError::Internal(_) => ErrorInfo {
+                internal: true,
+                ..ErrorInfo::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_server_error")
+            },
         }
     }
 }
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, error_type, index, is_internal) = self.status_and_type();
-        let internal_detail = if is_internal {
+        let ErrorInfo {
+            status,
+            kind,
+            index,
+            internal,
+        } = self.info();
+        let internal_detail = if internal {
             Some(self.to_string())
         } else {
             None
         };
-        let reason = if is_internal {
+        let reason = if internal {
             #[cfg(debug_assertions)]
             {
                 self.to_string()
@@ -212,7 +218,7 @@ impl IntoResponse for AppError {
         };
         let body = EsErrorResponse {
             error: EsErrorDetail {
-                error_type,
+                error_type: kind,
                 reason,
                 index,
             },

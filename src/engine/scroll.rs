@@ -1,17 +1,17 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use super::{SearchResponse, TotalHits};
 use parking_lot::Mutex;
-use tantivy::query::Query;
+use tantivy::query::EnableScoring;
 use tantivy::{DocAddress, Score, Searcher, TERMINATED};
 use uuid::Uuid;
 
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::highlight::HighlightRequest;
-use crate::engine::query::HighlightSpec;
+use crate::engine::query::CompiledQuery;
 use crate::engine::schema::CompiledSchema;
 use crate::engine::search::{
     hydrate_hit, HitContext, SearchHit, SegmentSortReaders, SortKeys, SortSpec, SourceFilter,
@@ -28,10 +28,8 @@ pub(super) struct PinnedScrollShard {
     pub searcher: Searcher,
     pub schema: Arc<CompiledSchema>,
     pub fast_field_cache: Arc<FastFieldCache>,
-    pub query: Box<dyn Query>,
-    pub runtime_error: Arc<OnceLock<String>>,
+    pub compiled: CompiledQuery,
     pub sort_specs: Vec<SortSpec>,
-    pub hl_spec: HighlightSpec,
 }
 
 #[derive(Debug, Clone)]
@@ -60,16 +58,27 @@ pub(super) struct ScrollOptions {
     pub(super) ttl: Duration,
 }
 
+#[derive(Clone, Copy)]
+struct ScrollStats {
+    total: u64,
+    max_score: Option<f64>,
+}
+
+enum ScrollProgress {
+    Initial,
+    Active {
+        after: ScrollCursor,
+        stats: ScrollStats,
+    },
+    Exhausted(ScrollStats),
+}
+
 struct ScrollContext {
     id: String,
     shards: Vec<PinnedScrollShard>,
     options: ScrollOptions,
     expires_at: Instant,
-    cursor: Option<ScrollCursor>,
-    exhausted: bool,
-    total: u64,
-    max_score: Option<f64>,
-    has_total: bool,
+    progress: ScrollProgress,
 }
 
 impl ScrollContext {
@@ -82,46 +91,33 @@ impl ScrollContext {
         self.options.ttl = ttl;
         self.expires_at = Instant::now() + ttl;
 
-        if self.exhausted || (self.has_total && self.options.page_size == 0) {
-            return Ok(self.format_response(started.elapsed().as_millis() as u64, Vec::new()));
-        }
+        let (after, stats) = match &self.progress {
+            ScrollProgress::Initial => (None, None),
+            ScrollProgress::Active { after, stats } => (Some(after), Some(*stats)),
+            ScrollProgress::Exhausted(stats) => {
+                return Ok(self.format_response(started, *stats, Vec::new()));
+            }
+        };
 
-        let expose_score = self.options.track_scores
-            || self
-                .shards
-                .first()
-                .map(|s| {
-                    s.sort_specs
-                        .iter()
-                        .any(|sp| matches!(sp, SortSpec::Score { .. }))
-                })
-                .unwrap_or(true);
-        let compute_score = expose_score || self.options.force_scoring;
-
-        // Use a single bounded heap with the same total order as the cursor.
         let specs = self
             .shards
             .first()
             .map_or(&[][..], |s| s.sort_specs.as_slice());
+        let expose_score = self.options.track_scores || SortSpec::includes_score(specs);
+        let compute_score = expose_score || self.options.force_scoring;
+
+        // Use a single bounded heap with the same total order as the cursor.
         let cmp = |a: &(ScrollCursor, Score), b: &(ScrollCursor, Score)| a.0.cmp_with(&b.0, specs);
         let mut heap = TopKHeap::new(self.options.page_size);
         let mut page_total = 0u64;
         let mut page_max_score: Option<f64> = None;
 
         for (shard_idx, shard) in self.shards.iter().enumerate() {
-            let weight = if compute_score {
-                shard
-                    .query
-                    .weight(tantivy::query::EnableScoring::enabled_from_searcher(
-                        &shard.searcher,
-                    ))?
+            let weight = shard.compiled.query.weight(if compute_score {
+                EnableScoring::enabled_from_searcher(&shard.searcher)
             } else {
-                shard
-                    .query
-                    .weight(tantivy::query::EnableScoring::disabled_from_searcher(
-                        &shard.searcher,
-                    ))?
-            };
+                EnableScoring::disabled_from_searcher(&shard.searcher)
+            })?;
 
             for (seg_ord, seg_reader) in shard.searcher.segment_readers().iter().enumerate() {
                 let alive = seg_reader.alive_bitset();
@@ -153,11 +149,7 @@ impl ScrollContext {
                                 shard_idx,
                                 addr: DocAddress::new(seg_ord as u32, doc),
                             };
-                            if self
-                                .cursor
-                                .as_ref()
-                                .is_none_or(|cur| pos.cmp_with(cur, specs).is_gt())
-                            {
+                            if after.is_none_or(|cur| pos.cmp_with(cur, specs).is_gt()) {
                                 heap.push_with((pos, score), cmp);
                             }
                         }
@@ -166,20 +158,21 @@ impl ScrollContext {
                 }
             }
 
-            if let Some(msg) = shard.runtime_error.get() {
-                return Err(AppError::Invalid(msg.clone()));
-            }
+            shard.compiled.check_runtime_error()?;
         }
 
-        if !self.has_total {
-            self.total = page_total;
-            self.max_score = page_max_score;
-            self.has_total = true;
-        }
-
+        let stats = stats.unwrap_or(ScrollStats {
+            total: page_total,
+            max_score: page_max_score,
+        });
         let page_candidates = heap.into_sorted_vec(cmp);
-        self.cursor = page_candidates.last().map(|(pos, _)| pos.clone());
-        self.exhausted = self.cursor.is_none();
+        let next = match page_candidates.last() {
+            Some((pos, _)) => ScrollProgress::Active {
+                after: pos.clone(),
+                stats,
+            },
+            None => ScrollProgress::Exhausted(stats),
+        };
 
         let mut hits: Vec<SearchHit> = Vec::with_capacity(page_candidates.len());
         for (
@@ -209,7 +202,7 @@ impl ScrollContext {
                     index_name: &shard.index_name,
                     source_filter: &self.options.source_filter,
                     hl_req: self.options.hl_req.as_ref(),
-                    hl_spec: Some(&shard.hl_spec),
+                    hl_spec: Some(&shard.compiled.highlight),
                 },
                 addr,
                 hit_score,
@@ -219,17 +212,24 @@ impl ScrollContext {
             )?);
         }
 
+        // A failed document read must leave the entire page available for retry.
+        self.progress = next;
         self.expires_at = Instant::now() + ttl;
-        Ok(self.format_response(started.elapsed().as_millis() as u64, hits))
+        Ok(self.format_response(started, stats, hits))
     }
 
-    fn format_response(&self, took_ms: u64, hits: Vec<SearchHit>) -> SearchResponse {
+    fn format_response(
+        &self,
+        started: Instant,
+        stats: ScrollStats,
+        hits: Vec<SearchHit>,
+    ) -> SearchResponse {
         SearchResponse {
-            took_ms,
+            took_ms: started.elapsed().as_millis() as u64,
             hits,
             targets: self.shards.len(),
-            total: Some(TotalHits::Exact(self.total)),
-            max_score: self.max_score,
+            total: Some(TotalHits::Exact(stats.total)),
+            max_score: stats.max_score,
             scroll_id: Some(self.id.clone()),
             aggregations: None,
         }
@@ -248,6 +248,11 @@ impl ScrollEntry {
             .iter()
             .all(|(_, lifetime)| lifetime.strong_count() > 0)
     }
+}
+
+pub(crate) enum ScrollSelection<'a> {
+    All,
+    Ids(&'a [String]),
 }
 
 pub(super) struct ScrollManager {
@@ -325,11 +330,7 @@ impl ScrollManager {
             shards,
             expires_at: Instant::now() + options.ttl,
             options,
-            cursor: None,
-            exhausted: false,
-            total: 0,
-            max_score: None,
-            has_total: false,
+            progress: ScrollProgress::Initial,
         }));
 
         {
@@ -391,13 +392,13 @@ impl ScrollManager {
         result
     }
 
-    pub fn clear(&self, ids: &[String], all: bool) -> Result<usize> {
+    pub fn clear(&self, selection: ScrollSelection<'_>) -> Result<usize> {
         let mut map = self.scrolls.lock();
-        if all {
+        let ScrollSelection::Ids(ids) = selection else {
             let freed = map.len();
             map.clear();
             return Ok(freed);
-        }
+        };
         let freed = ids.iter().filter(|id| map.remove(*id).is_some()).count();
         if freed == 0 {
             return Err(AppError::ScrollNotFound);
@@ -427,6 +428,131 @@ mod tests {
     use crate::config::DataConfig;
     use crate::engine::Engine;
     use serde_json::json;
+    use tantivy::doc;
+
+    #[tokio::test]
+    async fn first_page_and_search_agree_on_filtering_sort_scores_and_highlights() -> Result<()> {
+        use crate::engine::{index::BulkAction, writer::RefreshPolicy, CreateIndexRequest};
+
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::open(
+            DataConfig {
+                dir: dir.path().display().to_string(),
+                ..Default::default()
+            },
+            Default::default(),
+        )?;
+        let names = ["docs".to_owned()];
+        engine
+            .create_index(
+                "docs",
+                CreateIndexRequest {
+                    mappings: Some(
+                        json!({"properties":{"body":{"type":"text"},"rank":{"type":"long"}}}),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let actions = ["risk factors", "income", "market risk"]
+            .into_iter()
+            .enumerate()
+            .map(|(rank, body)| BulkAction::Index {
+                id: rank.to_string(),
+                source: json!({"body":body, "rank":rank}),
+            })
+            .collect();
+        engine
+            .get_index("docs")
+            .await?
+            .bulk(actions, RefreshPolicy::WaitFor)
+            .await?;
+
+        let scored = json!({"function_score":{
+            "query":{"match":{"body":"risk"}}, "weight":2.0, "boost_mode":"replace"
+        }});
+        for (body, total) in [
+            (json!({}), 3),
+            (json!({"sort":["rank"],"query":scored,"min_score":3.0}), 0),
+            (json!({"sort":["rank"],"query":scored,"min_score":1.5}), 2),
+            (
+                json!({
+                    "sort": [{"rank": "desc"}],
+                    "query": scored,
+                    "min_score": 1.5,
+                    "track_scores": true,
+                    "highlight": {"fields": {"body": {}}}
+                }),
+                2,
+            ),
+        ] {
+            let search = engine.search_es(&names, &body).await?;
+            let page = engine
+                .search_es_with_scroll(&names, &body, Some("1m"))
+                .await?;
+            assert_eq!(page["hits"]["total"]["value"], total, "{body}");
+            assert_eq!(page["hits"], search["hits"], "{body}");
+            if body["track_scores"] == true {
+                let first = &page["hits"]["hits"][0];
+                assert_eq!(first["_id"], "2");
+                assert_eq!(first["_score"], 2.0);
+                assert!(first["highlight"]["body"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("<em>risk</em>"));
+            }
+        }
+        engine.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_hydration_does_not_advance_the_cursor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::open(
+            DataConfig {
+                dir: dir.path().display().to_string(),
+                ..Default::default()
+            },
+            Default::default(),
+        )?;
+        engine.create_index("docs", Default::default()).await?;
+        let index = engine.get_index("docs").await?;
+        index.close().await?;
+
+        // Bypass normal JSON validation to simulate a damaged stored source.
+        let raw = tantivy::Index::open_in_dir(&index.dir)?;
+        crate::engine::schema::register_analyzers(&raw);
+        let mut writer = raw.writer_with_num_threads(1, 20_000_000)?;
+        for id in ["a", "b", "c", "d", "e", "f"] {
+            let source = if id == "c" { "{" } else { "{}" };
+            writer.add_document(doc!(
+                index.schema.id_field => id,
+                index.schema.source_field => source,
+            ))?;
+        }
+        writer.commit()?;
+        writer.wait_merging_threads()?;
+        index.open().await?;
+
+        let first = engine
+            .search_es_with_scroll(
+                &["docs".into()],
+                &json!({"sort": ["_id"], "size": 2}),
+                Some("1m"),
+            )
+            .await?;
+        assert_eq!(first["hits"]["hits"][1]["_id"], "b");
+        let id = first["_scroll_id"].as_str().unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                engine.scroll_page(id, None).await,
+                Err(AppError::Internal(msg)) if msg.contains("invalid stored source for docs/c")
+            ));
+        }
+        engine.shutdown().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn tied_pages_across_indexes_resume_without_skips_or_duplicates() {

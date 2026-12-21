@@ -45,30 +45,25 @@ pub async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
 }
 
 pub async fn health(State(state): State<SharedState>) -> impl IntoResponse {
-    let (ready, body) = state.engine.health().await;
-    let status = if ready {
+    let report = state.engine.health_report().await;
+    let status = if report.ready {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (status, Json(body))
+    (status, Json(report))
 }
 
 pub async fn cluster_health(State(state): State<SharedState>) -> Json<Value> {
-    let (ready, _) = state.engine.health().await;
-    let infos = state.engine.list_index_infos().await;
-    let open_count = infos
-        .iter()
-        .filter(|i| i.state == IndexStatus::Open)
-        .count();
+    let report = state.engine.health_report().await;
     Json(json!({
         "cluster_name": "tantivy-server",
-        "status": if ready { "green" } else { "red" },
+        "status": report.status,
         "timed_out": false,
         "number_of_nodes": 1,
         "number_of_data_nodes": 1,
-        "active_primary_shards": open_count,
-        "active_shards": open_count,
+        "active_primary_shards": report.open_count,
+        "active_shards": report.open_count,
         "relocating_shards": 0,
         "initializing_shards": 0,
         "unassigned_shards": 0

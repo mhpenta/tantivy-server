@@ -10,9 +10,10 @@ use tantivy::{Index, Score, Term};
 
 use crate::engine::query::range::build_range_bound_term;
 use crate::engine::query::{
-    apply_boost, build_exact_term, escape_regex, phrase_query, wildcard_to_regex, HighlightSpec,
+    apply_boost, build_exact_term, escape_regex, phrase_query, wildcard_to_regex, ClauseMode,
+    HighlightSpec,
 };
-use crate::engine::schema::{analyze_terms, CompiledSchema, FieldKind};
+use crate::engine::schema::{analyze_terms, CompiledSchema, DayBoundary, FieldKind};
 use crate::error::{AppError, Result};
 
 const MAX_NESTING_DEPTH: usize = 64;
@@ -56,11 +57,11 @@ enum QsToken {
 /// prefixes (`field:value`), range queries (`[a TO b]` / `{a TO b}`), fuzziness (`~1`/`~2`),
 /// and boosts (`^2.0`). Invalid syntax returns `AppError::Invalid` (HTTP 400 `parsing_exception`)
 /// instead of silently dropping tokens.
-pub(crate) fn compile_query_string(
+pub(super) fn compile_query_string(
     val: &Value,
     schema: &CompiledSchema,
     index: &Index,
-    filter_context: bool,
+    mode: ClauseMode,
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
     let obj = val
@@ -123,7 +124,7 @@ pub(crate) fn compile_query_string(
         schema,
         index,
         default_and,
-        filter_context,
+        mode,
         hl,
     };
     let parsed = parser.parse_group(&default_fields, 0, false)?;
@@ -441,7 +442,7 @@ struct QsParser<'a> {
     schema: &'a CompiledSchema,
     index: &'a Index,
     default_and: bool,
-    filter_context: bool,
+    mode: ClauseMode,
     hl: &'a mut HighlightSpec,
 }
 
@@ -731,7 +732,7 @@ impl<'a> QsParser<'a> {
             // Fast path for pure trailing prefix (`prefix*`)
             if let Some(prefix) = pat.strip_suffix('*') {
                 if !prefix.is_empty() && !prefix.contains('*') && !prefix.contains('?') {
-                    if !negated && !self.filter_context {
+                    if !negated && self.mode == ClauseMode::Scoring {
                         self.hl.add_prefix(field_name, prefix.to_lowercase());
                     }
                     let regex_pat = format!("{}.*", escape_regex(prefix));
@@ -741,7 +742,7 @@ impl<'a> QsParser<'a> {
                 }
             }
 
-            if !negated && !self.filter_context {
+            if !negated && self.mode == ClauseMode::Scoring {
                 self.hl.add_wildcard(field_name, pat.to_lowercase());
             }
             let regex_str = wildcard_to_regex(&pat, false);
@@ -762,7 +763,7 @@ impl<'a> QsParser<'a> {
                     // A term such as 10-K analyzes to a consecutive phrase.
                     _ => phrase_query(handle, &tokens, 0, None),
                 };
-                if !negated && !self.filter_context {
+                if !negated && self.mode == ClauseMode::Scoring {
                     self.hl.add_analyzed_phrase(field_name, tokens, 0, false);
                 }
                 Ok(query)
@@ -772,7 +773,7 @@ impl<'a> QsParser<'a> {
                 let Some(term) = build_exact_term(self.schema, field_name, &val)? else {
                     return Ok(Box::new(EmptyQuery));
                 };
-                if !negated && !self.filter_context {
+                if !negated && self.mode == ClauseMode::Scoring {
                     self.hl.add_term(field_name, text.to_lowercase());
                 }
                 Ok(Box::new(TermQuery::new(term, IndexRecordOption::Basic)))
@@ -805,7 +806,7 @@ impl<'a> QsParser<'a> {
                     let analyzer = spec.analyzer.unwrap_or_default().as_str();
                     let tokens = analyze_terms(self.index, analyzer, phrase_text);
                     let query = phrase_query(handle, &tokens, slop, None);
-                    if !negated && !self.filter_context {
+                    if !negated && self.mode == ClauseMode::Scoring {
                         self.hl.add_analyzed_phrase(field_name, tokens, slop, false);
                     }
                     query
@@ -814,7 +815,7 @@ impl<'a> QsParser<'a> {
                     let val = Value::String(phrase_text.to_string());
                     match build_exact_term(self.schema, field_name, &val)? {
                         Some(term) => {
-                            if !negated && !self.filter_context {
+                            if !negated && self.mode == ClauseMode::Scoring {
                                 self.hl.add_term(field_name, phrase_text.to_lowercase());
                             }
                             Box::new(TermQuery::new(term, IndexRecordOption::Basic))
@@ -855,7 +856,7 @@ impl<'a> QsParser<'a> {
                     handle,
                     spec.kind,
                     &Value::String(lower.to_string()),
-                    false,
+                    DayBoundary::Start,
                 )?;
                 if lower_incl {
                     Bound::Included(term)
@@ -870,7 +871,7 @@ impl<'a> QsParser<'a> {
                     handle,
                     spec.kind,
                     &Value::String(upper.to_string()),
-                    true,
+                    DayBoundary::End,
                 )?;
                 if upper_incl {
                     Bound::Included(term)

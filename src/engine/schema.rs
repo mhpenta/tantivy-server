@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime as ChronoDateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
@@ -310,7 +311,7 @@ impl CompiledSchema {
             }
         }
 
-        let mut exists_paths = HashSet::new();
+        let mut exists_paths = HashSet::with_capacity(obj.len());
         self.index_object(obj, "", &mut doc, &mut exists_paths)?;
 
         for path in exists_paths {
@@ -320,48 +321,46 @@ impl CompiledSchema {
         Ok((doc, raw_source))
     }
 
-    fn index_object(
+    fn index_object<'a>(
         &self,
-        map: &serde_json::Map<String, Value>,
+        map: &'a serde_json::Map<String, Value>,
         prefix: &str,
         doc: &mut TantivyDocument,
-        exists: &mut HashSet<String>,
+        exists: &mut HashSet<Cow<'a, str>>,
     ) -> Result<()> {
-        for (k, v) in map {
+        for (key, value) in map {
+            // A nonempty array counts as present even if all its elements are null.
+            if value.is_null() || matches!(value, Value::Array(items) if items.is_empty()) {
+                continue;
+            }
             let path = if prefix.is_empty() {
-                k.clone()
+                Cow::Borrowed(key.as_str())
             } else {
-                format!("{prefix}.{k}")
+                Cow::Owned(format!("{prefix}.{key}"))
             };
-            self.index_value(&path, v, doc, exists)?;
+            self.index_value(&path, value, doc, exists)?;
+            exists.insert(path);
         }
         Ok(())
     }
 
-    fn index_value(
+    fn index_value<'a>(
         &self,
         path: &str,
-        value: &Value,
+        value: &'a Value,
         doc: &mut TantivyDocument,
-        exists: &mut HashSet<String>,
+        exists: &mut HashSet<Cow<'a, str>>,
     ) -> Result<()> {
         match value {
             Value::Null => Ok(()),
             Value::Array(items) => {
-                if !items.is_empty() {
-                    exists.insert(path.to_string());
-                }
                 for item in items {
                     self.index_value(path, item, doc, exists)?;
                 }
                 Ok(())
             }
-            Value::Object(map) => {
-                exists.insert(path.to_string());
-                self.index_object(map, path, doc, exists)
-            }
+            Value::Object(map) => self.index_object(map, path, doc, exists),
             leaf => {
-                exists.insert(path.to_string());
                 if let Some(targets) = self.source_to_specs.get(path) {
                     for (fs, handle) in targets {
                         add_leaf_value(doc, *handle, fs, leaf)?;
@@ -381,19 +380,19 @@ fn add_leaf_value(
 ) -> Result<()> {
     match spec.kind {
         FieldKind::Text => {
-            if let Some(s) = value_as_string(val) {
-                doc.add_text(field, &s);
+            if let Some(text) = value_as_text(val) {
+                doc.add_text(field, text);
             }
         }
         FieldKind::Keyword => {
-            if let Some(mut s) = value_as_string(val) {
-                if spec.ignore_above > 0 && s.len() > spec.ignore_above {
+            if let Some(mut text) = value_as_text(val) {
+                if spec.ignore_above > 0 && text.len() > spec.ignore_above {
                     return Ok(());
                 }
                 if spec.lowercase_normalizer {
-                    s = s.to_lowercase();
+                    text = Cow::Owned(text.to_lowercase());
                 }
-                doc.add_text(field, &s);
+                doc.add_text(field, text);
             }
         }
         FieldKind::I64 => {
@@ -434,7 +433,7 @@ fn add_leaf_value(
                     return Ok(());
                 }
             }
-            let dt = parse_date_value(val, false).ok_or_else(|| {
+            let dt = parse_date_at(val, DayBoundary::Start).ok_or_else(|| {
                 AppError::Invalid(format!(
                     "field '{}' invalid date value {}",
                     spec.index_path, val
@@ -447,10 +446,14 @@ fn add_leaf_value(
 }
 
 pub fn value_as_string(val: &Value) -> Option<String> {
+    value_as_text(val).map(Cow::into_owned)
+}
+
+fn value_as_text(val: &Value) -> Option<Cow<'_, str>> {
     match val {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
+        Value::String(s) => Some(Cow::Borrowed(s)),
+        Value::Number(n) => Some(Cow::Owned(n.to_string())),
+        Value::Bool(b) => Some(Cow::Borrowed(if *b { "true" } else { "false" })),
         _ => None,
     }
 }
@@ -474,8 +477,8 @@ pub fn value_as_f64(val: &Value) -> Option<f64> {
 }
 
 /// Safely convert epoch milliseconds into a Tantivy `DateTime` without i64 nanosecond wraparound.
-/// Dates outside Tantivy's nanosecond i64 range (1677-09-21..2262-04-11), such as Go's zero
-/// `time.Time` (`0001-01-01T00:00:00Z`), saturate to `DateTime::MIN` / `DateTime::MAX`.
+/// Dates outside the representable range (1677-09-21..2262-04-11), including the zero
+/// timestamp sent by some clients (`0001-01-01T00:00:00Z`), saturate at the nearest limit.
 pub fn datetime_from_millis_clamped(ms: i64) -> DateTime {
     const MIN_MS: i64 = i64::MIN / 1_000_000;
     const MAX_MS: i64 = i64::MAX / 1_000_000;
@@ -488,10 +491,44 @@ pub fn datetime_from_millis_clamped(ms: i64) -> DateTime {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DayBoundary {
+    Start,
+    End,
+}
+
+impl DayBoundary {
+    fn from_end_of_day(end_of_day: bool) -> Self {
+        if end_of_day {
+            Self::End
+        } else {
+            Self::Start
+        }
+    }
+
+    fn at(self, date: NaiveDate) -> Option<DateTime> {
+        let dt = match self {
+            Self::Start => date.and_hms_opt(0, 0, 0)?,
+            Self::End => date.and_hms_milli_opt(23, 59, 59, 999)?,
+        };
+        Some(datetime_from_millis_clamped(
+            dt.and_utc().timestamp_millis(),
+        ))
+    }
+}
+
 /// Parse an ES date string or epoch millis into a Tantivy `DateTime`.
 /// When `end_of_day` is true and input is a bare `YYYY-MM-DD`, returns `23:59:59.999Z`
 /// so `lte: "2026-11-04"` includes the entire UTC day (matching Elasticsearch).
 pub fn parse_date_value(val: &Value, end_of_day: bool) -> Option<DateTime> {
+    parse_date_at(val, DayBoundary::from_end_of_day(end_of_day))
+}
+
+pub fn parse_date_str(raw: &str, end_of_day: bool) -> Option<DateTime> {
+    parse_date_str_at(raw, DayBoundary::from_end_of_day(end_of_day))
+}
+
+pub(super) fn parse_date_at(val: &Value, boundary: DayBoundary) -> Option<DateTime> {
     match val {
         Value::Number(n) => {
             let ms = n
@@ -499,12 +536,12 @@ pub fn parse_date_value(val: &Value, end_of_day: bool) -> Option<DateTime> {
                 .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))?;
             Some(datetime_from_millis_clamped(ms))
         }
-        Value::String(s) => parse_date_str(s, end_of_day),
+        Value::String(s) => parse_date_str_at(s, boundary),
         _ => None,
     }
 }
 
-pub fn parse_date_str(raw: &str, end_of_day: bool) -> Option<DateTime> {
+fn parse_date_str_at(raw: &str, boundary: DayBoundary) -> Option<DateTime> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
@@ -529,53 +566,30 @@ pub fn parse_date_str(raw: &str, end_of_day: bool) -> Option<DateTime> {
     }
     for fmt in ["%Y-%m-%d", "%Y/%m/%d"] {
         if let Ok(d) = NaiveDate::parse_from_str(s, fmt) {
-            let dt = if end_of_day {
-                d.and_hms_milli_opt(23, 59, 59, 999)?
-            } else {
-                d.and_hms_opt(0, 0, 0)?
-            };
-            let utc = Utc.from_utc_datetime(&dt);
-            return Some(datetime_from_millis_clamped(utc.timestamp_millis()));
+            return boundary.at(d);
         }
     }
     // YYYY-MM
     if s.len() == 7 && s.as_bytes()[4] == b'-' {
         if let (Ok(y), Ok(m)) = (s[0..4].parse::<i32>(), s[5..7].parse::<u32>()) {
-            if (1..=12).contains(&m) {
-                let d = if end_of_day {
-                    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-                    NaiveDate::from_ymd_opt(ny, nm, 1)?.pred_opt()?
-                } else {
-                    NaiveDate::from_ymd_opt(y, m, 1)?
-                };
-                let dt = if end_of_day {
-                    d.and_hms_milli_opt(23, 59, 59, 999)?
-                } else {
-                    d.and_hms_opt(0, 0, 0)?
-                };
-                return Some(datetime_from_millis_clamped(
-                    Utc.from_utc_datetime(&dt).timestamp_millis(),
-                ));
-            }
+            let first = NaiveDate::from_ymd_opt(y, m, 1)?;
+            let date = match boundary {
+                DayBoundary::Start => first,
+                DayBoundary::End => first
+                    .checked_add_months(chrono::Months::new(1))?
+                    .pred_opt()?,
+            };
+            return boundary.at(date);
         }
     }
     // YYYY (4-digit year)
     if s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) {
-        if let Ok(y) = s.parse::<i32>() {
-            let d = if end_of_day {
-                NaiveDate::from_ymd_opt(y, 12, 31)?
-            } else {
-                NaiveDate::from_ymd_opt(y, 1, 1)?
-            };
-            let dt = if end_of_day {
-                d.and_hms_milli_opt(23, 59, 59, 999)?
-            } else {
-                d.and_hms_opt(0, 0, 0)?
-            };
-            return Some(datetime_from_millis_clamped(
-                Utc.from_utc_datetime(&dt).timestamp_millis(),
-            ));
-        }
+        let year = s.parse().ok()?;
+        let date = match boundary {
+            DayBoundary::Start => NaiveDate::from_ymd_opt(year, 1, 1)?,
+            DayBoundary::End => NaiveDate::from_ymd_opt(year, 12, 31)?,
+        };
+        return boundary.at(date);
     }
     if let Ok(ms) = s.parse::<i64>() {
         return Some(datetime_from_millis_clamped(ms));
@@ -993,4 +1007,95 @@ pub fn analyze_terms(index: &Index, analyzer_name: &str, text: &str) -> Vec<(usi
         out.push((tok.position, tok.text.clone()));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tantivy::schema::Value as _;
+
+    #[test]
+    fn partial_dates_include_the_complete_utc_period() {
+        for (partial, first, last) in [
+            ("2024", "2024-01-01", "2024-12-31"),
+            ("2024-02", "2024-02-01", "2024-02-29"),
+            ("2024-12", "2024-12-01", "2024-12-31"),
+            ("2024-02-29", "2024-02-29", "2024-02-29"),
+        ] {
+            let start = parse_date_str(&format!("{first}T00:00:00Z"), false).unwrap();
+            let end = parse_date_str(&format!("{last}T23:59:59.999Z"), false).unwrap();
+            assert_eq!(
+                parse_date_at(&json!(partial), DayBoundary::Start),
+                Some(start)
+            );
+            assert_eq!(parse_date_at(&json!(partial), DayBoundary::End), Some(end));
+        }
+    }
+
+    #[test]
+    fn scalar_text_borrows_existing_strings() {
+        let value = json!("Annual Report");
+        assert!(matches!(value_as_text(&value), Some(Cow::Borrowed(_))));
+        assert_eq!(value_as_string(&value).as_deref(), Some("Annual Report"));
+        assert!(value_as_text(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn exists_paths_are_unique_without_dropping_array_values() -> Result<()> {
+        let mappings = json!({"properties": {
+            "filings": {"properties": {"form": {"type": "keyword"}}}
+        }});
+        let schema = CompiledSchema::from_es_definition(None, Some(&mappings))?;
+        let source = json!({
+            "filings": [{"form": ["10-K", null, "10-Q"]}, {"form": "10-K"}],
+            "filings.form": "8-K",
+            "missing": null,
+            "empty_array": [],
+            "empty_object": {},
+            "only_nulls": [null]
+        });
+        let doc = schema.build_document("1", &source)?;
+        let mut paths = doc
+            .get_all(schema.exists_field)
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            ["empty_object", "filings", "filings.form", "only_nulls"]
+        );
+
+        let forms = doc
+            .get_all(schema.field_handle("filings.form").unwrap())
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(forms, ["10-K", "10-Q", "10-K", "8-K"]);
+        Ok(())
+    }
+
+    #[test]
+    fn text_and_keyword_fields_preserve_scalar_values_and_normalization() -> Result<()> {
+        let mappings = json!({"properties": {"name": {
+            "type": "text",
+            "fields": {
+                "raw": {"type": "keyword"},
+                "short": {"type": "keyword", "normalizer": "lowercase", "ignore_above": 5}
+            }
+        }}});
+        let schema = CompiledSchema::from_es_definition(None, Some(&mappings))?;
+        let source = json!({"name": ["CAFÉ", "MÉTAL", 3.5, true, false, null]});
+        let doc = schema.build_document("1", &source)?;
+        let values = |path: &str| {
+            doc.get_all(schema.field_handle(path).unwrap())
+                .map(|v| v.as_str().unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let expected = ["CAFÉ", "MÉTAL", "3.5", "true", "false"];
+        assert_eq!(values("name"), expected);
+        assert_eq!(values("name.raw"), expected);
+        assert_eq!(values("name.short"), ["café", "3.5", "true", "false"]);
+        Ok(())
+    }
 }

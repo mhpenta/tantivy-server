@@ -21,12 +21,21 @@ fn test_app_with_backup(
     dir: &TempDir,
     backup_cfg: Option<BackupConfig>,
 ) -> (axum::Router, Arc<Engine>) {
-    let mut cfg = Config {
-        data: DataConfig {
+    test_app_with_data(
+        DataConfig {
             dir: dir.path().to_string_lossy().to_string(),
-            required_file: String::new(),
-            expected_indexes: Vec::new(),
+            ..Default::default()
         },
+        backup_cfg,
+    )
+}
+
+fn test_app_with_data(
+    data: DataConfig,
+    backup_cfg: Option<BackupConfig>,
+) -> (axum::Router, Arc<Engine>) {
+    let mut cfg = Config {
+        data,
         writer: WriterConfig {
             heap_mb: 32,
             num_threads: 1,
@@ -198,6 +207,44 @@ async fn typed_request_bodies_preserve_json_errors_and_scroll_boundaries() {
 }
 
 #[tokio::test]
+async fn index_acknowledgements_preserve_alias_and_scroll_behavior() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    let (status, created, _) = send_json(
+        &app,
+        Method::PUT,
+        "/docs",
+        Some(json!({"aliases": {"live": {}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        created,
+        json!({"acknowledged": true, "shards_acknowledged": true, "index": "docs"})
+    );
+
+    let (status, page, _) = send_json(&app, Method::GET, "/live/_search?scroll=1m", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = page["_scroll_id"].as_str().unwrap();
+    for path in ["/live/_close", "/docs/_close", "/live/_open", "/docs/_open"] {
+        let (status, body, _) = send_json(&app, Method::POST, path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"acknowledged": true}));
+    }
+    let (status, error, _) = send_json(
+        &app,
+        Method::POST,
+        "/_search/scroll",
+        Some(json!({"scroll_id": id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error["error"]["type"], "search_context_missing_exception");
+    assert!(engine.get_index("live").await.unwrap().is_open().await);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn resolved_analyzers_and_index_states_keep_their_wire_names() {
     let tmp = TempDir::new().unwrap();
     let (app, engine) = test_app(&tmp);
@@ -209,11 +256,14 @@ async fn resolved_analyzers_and_index_states_keep_their_wire_names() {
     assert_eq!(status, StatusCode::CREATED, "{created}");
     assert_eq!(created["state"], "open");
     assert_eq!(created["format_version"], 1);
+    assert!(created["disk_size_bytes"].as_u64().unwrap() > 0);
     assert!(created.get("aliases").is_none());
     let (status, _, _) = send_json(&app, Method::POST, "/notes/_close", None).await;
     assert_eq!(status, StatusCode::OK);
     let (_, closed, _) = send_json(&app, Method::GET, "/v1/indexes/notes", None).await;
     assert_eq!(closed["state"], "close");
+    assert_eq!(closed["uuid"], created["uuid"]);
+    assert!(closed["disk_size_bytes"].as_u64().unwrap() > 0);
     let (status, _, _) = send_json(&app, Method::POST, "/notes/_open", None).await;
     assert_eq!(status, StatusCode::OK);
     let index = engine.get_index("notes").await.unwrap();
@@ -401,7 +451,7 @@ async fn filings_e2e_intervals_aggs_highlight_and_delete_by_query() {
         1
     );
 
-    // 9. delete_by_query exhibit cleanup (exact filing_text_refresh.go pattern!)
+    // 9. Remove stale exhibits during a filing refresh.
     let dbq = json!({
         "query": {
             "bool": {
@@ -533,6 +583,110 @@ async fn company_index_nested_lowercase_normalizer_and_phrase_prefix() {
     assert_eq!(res["hits"]["total"]["value"], 1);
     assert_eq!(res["hits"]["hits"][0]["_id"], "320193");
 
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn health_checks_concrete_names_and_counts_only_open_shards() {
+    let dir = TempDir::new().unwrap();
+    let marker = dir.path().join("ready");
+    let data = DataConfig {
+        dir: dir.path().join("indexes").display().to_string(),
+        required_file: marker.display().to_string(),
+        expected_indexes: ["current", "docs", "archive", "missing", "archive"]
+            .map(String::from)
+            .into(),
+    };
+    let (app, engine) = test_app_with_data(data, None);
+    let (status, _, _) = send_json(
+        &app,
+        Method::PUT,
+        "/docs",
+        Some(json!({"aliases": {"current": {}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    engine
+        .create_index("archive", Default::default())
+        .await
+        .unwrap();
+    engine.close_index("archive").await.unwrap();
+
+    let expected = json!({
+        "status": "red",
+        "ready": false,
+        "index_count": 2,
+        "issues": [
+            format!("required_file missing: {}", marker.display()),
+            "expected index 'current' missing or closed",
+            "expected index 'archive' missing or closed",
+            "expected index 'missing' missing or closed",
+            "expected index 'archive' missing or closed"
+        ]
+    });
+    for path in ["/_health", "/_ready"] {
+        let (status, body, _) = send_json(&app, Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, expected);
+    }
+    assert_eq!(engine.health().await, (false, expected));
+    let (status, cluster, _) = send_json(&app, Method::GET, "/_cluster/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cluster["status"], "red");
+    assert_eq!(cluster["active_primary_shards"], 1);
+    assert_eq!(cluster["active_shards"], 1);
+
+    std::fs::write(marker, "ok").unwrap();
+    engine.open_index("archive").await.unwrap();
+    let (_, body, _) = send_json(&app, Method::GET, "/_ready", None).await;
+    assert_eq!(
+        body["issues"],
+        json!([
+            "expected index 'current' missing or closed",
+            "expected index 'missing' missing or closed"
+        ])
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn get_index_preserves_closed_definitions_and_resolves_aliases() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    let mappings = json!({"properties": {"cik": {"type": "long"}}});
+    let (status, _, _) = send_json(
+        &app,
+        Method::PUT,
+        "/docs",
+        Some(json!({"mappings": mappings, "aliases": {"live": {}, "current": {}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let info = engine.close_index("docs").await.unwrap();
+    let expected = json!({"docs": {
+        "aliases": {"live": {}, "current": {}},
+        "mappings": mappings,
+        "settings": {"index": {
+            "uuid": info.uuid,
+            "number_of_shards": "1",
+            "number_of_replicas": "0",
+            "creation_date": info.created_at.timestamp_millis().to_string()
+        }}
+    }});
+    for path in ["/docs", "/live", "/current,docs", "/_all"] {
+        let (status, body, _) = send_json(&app, Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, expected);
+    }
+    let (status, _, _) = send_json(&app, Method::GET, "/docs,missing", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, stats, _) = send_json(&app, Method::GET, "/docs/_stats", None).await;
+    assert!(
+        stats["indices"]["docs"]["total"]["store"]["size_in_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     engine.shutdown().await;
 }
 
@@ -674,6 +828,7 @@ async fn auth_group_commit_lifecycle_and_track_total_hits_false() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(err_body["error"]["type"], "index_closed_exception");
+    assert_eq!(err_body["error"]["index"], "docs");
 
     let (status, _) = send_auth(Method::POST, "/docs/_open", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -995,6 +1150,58 @@ async fn es_compat_function_score_min_score_and_multi_match_dismax() {
 }
 
 #[tokio::test]
+async fn search_and_scroll_preserve_null_scores_omitted_fields_and_sort_keys() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    let mapping = json!({"mappings": {"properties": {"rank": {"type": "long"}}}});
+    let (status, _, _) = send_json(&app, Method::PUT, "/docs", Some(mapping)).await;
+    assert_eq!(status, StatusCode::OK);
+    let bulk = r#"{"index":{"_id":"a"}}
+{"rank":9007199254740993}
+{"index":{"_id":"b"}}
+{}
+"#;
+    let (status, _) = send_raw(&app, Method::POST, "/docs/_bulk", bulk).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let query = json!({"sort":["_id","rank"], "_source":false, "track_total_hits":false});
+    let hits = json!([
+        {"_index":"docs", "_id":"a", "_score":null, "sort":["a", 9007199254740993_i64]},
+        {"_index":"docs", "_id":"b", "_score":null, "sort":["b", null]}
+    ]);
+    for path in ["/_search", "/docs/_search"] {
+        let (status, page, _) = send_json(&app, Method::POST, path, Some(query.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page["took"].is_u64());
+        assert_eq!(
+            page,
+            json!({
+                "took": page["took"], "timed_out": false,
+                "_shards": {"total":1, "successful":1, "skipped":0, "failed":0},
+                "hits": {"max_score":null, "hits":hits}
+            })
+        );
+    }
+
+    let start = json!({"size":1, "sort":["_id","rank"], "_source":false});
+    let (status, first, _) =
+        send_json(&app, Method::POST, "/docs/_search?scroll=1m", Some(start)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let id = first["_scroll_id"].as_str().unwrap();
+    let next = json!({"scroll_id":id});
+    let (status, second, _) = send_json(&app, Method::POST, "/_search/scroll", Some(next)).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["_scroll_id"], id);
+    for (i, page) in [&first, &second].into_iter().enumerate() {
+        assert_eq!(
+            page["hits"],
+            json!({"total":{"value":2, "relation":"eq"}, "max_score":null, "hits":[hits[i]]})
+        );
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn es_compat_collapse_inner_hits_sort_missing_and_track_scores() {
     let tmp = TempDir::new().unwrap();
     let (app, engine) = test_app(&tmp);
@@ -1103,14 +1310,14 @@ async fn es_compat_scroll_snapshot_date_aggs_multi_index_and_metrics() {
         assert_eq!(status, StatusCode::OK);
     }
 
-    // Index docs including Go zero date (0001-01-01T00:00:00Z), empty date string "", non-Z ISO timestamp, and UAX #29 tokens
+    // Index docs including the zero date (0001-01-01T00:00:00Z), empty date string "", non-Z ISO timestamp, and UAX #29 tokens
     let bulk_a = concat!(
         r#"{"index":{"_id":"1"}}"#, "\n",
         r#"{"tag":"alpha","published":"2024-01-15T10:00:00","body":"Revenue grew 3.5% to $1,234.56 and we don't stop."}"#, "\n",
         r#"{"index":{"_id":"2"}}"#, "\n",
         r#"{"tag":"alpha","published":"2024-06-20","body":"Second alpha document."}"#, "\n",
         r#"{"index":{"_id":"3"}}"#, "\n",
-        r#"{"tag":"beta","published":"0001-01-01T00:00:00Z","body":"Go zero date document."}"#, "\n",
+        r#"{"tag":"beta","published":"0001-01-01T00:00:00Z","body":"Zero date document."}"#, "\n",
         r#"{"index":{"_id":"4"}}"#, "\n",
         r#"{"tag":"beta","published":"","body":"Empty date string document."}"#, "\n"
     );
@@ -1460,6 +1667,57 @@ async fn es_compat_snapshots_incremental_dedup_restore_retention_and_metrics() {
     assert!(prom.contains("tantivy_server_search_total{index=\"docs\"}"), "prom={prom}");
     assert!(prom.contains("tantivy_server_backup_runs_total{status=\"completed\"} 3"), "prom={prom}");
 
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn document_write_responses_preserve_aliases_and_status_codes() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    engine
+        .create_index("docs", Default::default())
+        .await
+        .unwrap();
+    let (status, _, _) = send_json(&app, Method::PUT, "/docs/_alias/live", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    for (path, index_field, id_field, index) in [
+        ("/live/_doc", "_index", "_id", "docs"),
+        ("/v1/indexes/live/documents", "index", "id", "live"),
+    ] {
+        let (status, body, _) = send_json(&app, Method::POST, path, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body[index_field], index);
+        assert_eq!(body["result"], "created");
+        uuid::Uuid::parse_str(body[id_field].as_str().unwrap()).unwrap();
+    }
+
+    let create = "/live/_create/x";
+    let es = "/live/_doc/x";
+    let update = "/live/_update/x";
+    let v1 = "/v1/indexes/live/documents/x";
+    let upsert = json!({"doc": {"n": 1}, "doc_as_upsert": true});
+    let patch = json!({"doc": {"n": 2}, "upsert": true});
+    for (method, path, body, status, result) in [
+        (Method::PUT, create, Some(json!({})), 201, "created"),
+        (Method::PUT, es, Some(json!({})), 200, "updated"),
+        (Method::DELETE, es, None, 200, "deleted"),
+        (Method::DELETE, es, None, 404, "not_found"),
+        (Method::POST, update, Some(upsert), 200, "created"),
+        (Method::PUT, v1, Some(json!({})), 200, "updated"),
+        (Method::DELETE, v1, None, 200, "deleted"),
+        (Method::DELETE, v1, None, 200, "not_found"),
+        (Method::PATCH, v1, Some(patch), 200, "created"),
+    ] {
+        let (actual, response, _) = send_json(&app, method, path, body).await;
+        assert_eq!(actual.as_u16(), status, "{path}: {response}");
+        let expected = if path == v1 {
+            json!({"index": "live", "id": "x", "result": result})
+        } else {
+            json!({"_index": "docs", "_id": "x", "result": result})
+        };
+        assert_eq!(response, expected, "{path}");
+    }
     engine.shutdown().await;
 }
 
@@ -2197,11 +2455,47 @@ async fn bulk_actions_through_an_alias_share_the_concrete_index_order() {
 "#;
     let (status, body) = send_raw(&app, Method::POST, "/_bulk", payload).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["items"][0]["create"]["status"], 201);
-    assert_eq!(body["items"][1]["update"]["status"], 200);
-    assert_eq!(body["items"][2]["create"]["status"], 409);
+    assert!(body["took"].is_u64());
+    assert_eq!(body["errors"], true);
+    assert_eq!(
+        body["items"],
+        json!([
+            {"create": {"_index":"z","_id":"same","status":201,"result":"created"}},
+            {"update": {"_index":"z","_id":"same","status":200,"result":"updated"}},
+            {"create": {"_index":"z","_id":"same","status":409,"error":{
+                "type":"version_conflict_engine_exception","reason":"document already exists"
+            }}}
+        ])
+    );
     let doc = index.get_document("same").await.unwrap();
     assert_eq!(doc, Some(json!({"a":1, "b":2})));
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_bulk_delete_is_a_result_not_a_batch_error() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    engine
+        .create_index("docs", Default::default())
+        .await
+        .unwrap();
+    let payload = r#"{"index":{"_id":"x"}}
+{}
+{"delete":{"_id":"x"}}
+{"delete":{"_id":"x"}}
+"#;
+    let (status, body) = send_raw(&app, Method::PUT, "/docs/_bulk", payload).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["errors"], false);
+    assert_eq!(
+        body["items"],
+        json!([
+            {"index": {"_index":"docs","_id":"x","status":201,"result":"created"}},
+            {"delete": {"_index":"docs","_id":"x","status":200,"result":"deleted"}},
+            {"delete": {"_index":"docs","_id":"x","status":404,"result":"not_found"}}
+        ])
+    );
     engine.shutdown().await;
 }
 
@@ -2313,7 +2607,17 @@ async fn es_and_v1_bulk_metrics_count_only_items_without_errors() {
     let (status, v1, _) = send_json(&app, Method::POST, "/v1/bulk", Some(body)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v1["errors"], true);
-    assert_eq!(v1["items"][2]["result"], "not_found");
+    assert!(v1["took_ms"].is_u64());
+    assert_eq!(
+        v1["items"],
+        json!([
+            {"action":"index","index":"docs","id":"y","status":201,"result":"created"},
+            {"action":"create","index":"docs","id":"y","status":409,"error":{
+                "type":"version_conflict_engine_exception","reason":"document already exists"
+            }},
+            {"action":"delete","index":"docs","id":"missing","status":404,"result":"not_found"}
+        ])
+    );
 
     let request = Request::get("/_metrics").body(Body::empty()).unwrap();
     let response = app.oneshot(request).await.unwrap();

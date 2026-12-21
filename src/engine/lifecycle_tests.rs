@@ -66,6 +66,7 @@ async fn filtered_alias_lookup_can_complete_ahead_of_a_queued_writer() {
 async fn lifecycle_is_consistent_when_info_queues_or_close_is_cancelled() {
     let (_dir, engine, _) = setup().await;
     let idx = engine.get_index("idx").await.unwrap();
+    let names = ["idx".to_owned()];
     for opening in [false, true] {
         let gate = idx.state.read().await;
         let mut change = Box::pin(async {
@@ -76,13 +77,23 @@ async fn lifecycle_is_consistent_when_info_queues_or_close_is_cancelled() {
             }
         });
         let mut info = Box::pin(idx.info());
+        let mut health = Box::pin(engine.health_report());
+        let mut definitions = Box::pin(engine.index_definitions(&names));
         assert!(poll!(&mut change).is_pending());
         assert!(poll!(&mut info).is_pending());
+        assert!(poll!(&mut health).is_pending());
+        assert!(poll!(&mut definitions).is_pending());
+        // Neither reader may hold the registry while waiting on index state.
+        assert!(engine.catalog.registry.try_write().is_ok());
         drop(gate);
-        let (changed, observed) = timeout(LIMIT, async { tokio::join!(change, info) })
-            .await
-            .unwrap();
+        let (changed, observed, report, definitions) = timeout(LIMIT, async {
+            tokio::join!(change, info, health, definitions)
+        })
+        .await
+        .unwrap();
         assert_eq!(changed.unwrap().state, observed.state);
+        assert_eq!(report.open_count, usize::from(opening));
+        assert_eq!(definitions.unwrap()[0].uuid, observed.uuid);
         assert_eq!(load_metadata(&idx.dir).unwrap().closed, !opening);
     }
     let mut close = Box::pin(idx.close());
@@ -93,6 +104,38 @@ async fn lifecycle_is_consistent_when_info_queues_or_close_is_cancelled() {
     assert!(load_metadata(&idx.dir).unwrap().closed);
     idx.open().await.unwrap();
     engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_close_survives_restart_but_shutdown_leaves_open_indexes_open() {
+    let (_dir, engine, _) = setup().await;
+    let created = engine
+        .create_index("archive", Default::default())
+        .await
+        .unwrap();
+    assert!(created.disk_size_bytes > 0);
+    let closed = engine.close_index("archive").await.unwrap();
+    assert_eq!(closed.state, super::IndexStatus::Closed);
+    assert_eq!(closed.uuid, created.uuid);
+    assert!(closed.disk_size_bytes > 0);
+    engine.shutdown().await;
+
+    let restarted =
+        Engine::open(engine.data_cfg.clone(), engine.catalog.writer_cfg.clone()).unwrap();
+    assert!(restarted.get_index("idx").await.unwrap().is_open().await);
+    assert!(
+        !restarted
+            .get_index("archive")
+            .await
+            .unwrap()
+            .is_open()
+            .await
+    );
+    let opened = restarted.open_index("archive").await.unwrap();
+    assert_eq!(opened.state, super::IndexStatus::Open);
+    assert_eq!(opened.uuid, created.uuid);
+    assert!(opened.disk_size_bytes > 0);
+    restarted.shutdown().await;
 }
 
 #[tokio::test]

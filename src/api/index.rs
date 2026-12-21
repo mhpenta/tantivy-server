@@ -13,11 +13,11 @@ pub async fn create_index(
     Path(index): Path<String>,
     DefaultJson(req): DefaultJson<CreateIndexRequest>,
 ) -> Result<Json<Value>> {
-    let info = state.engine.create_index(&index, req).await?;
+    let created = state.engine.create_managed_index(&index, req).await?;
     Ok(Json(json!({
         "acknowledged": true,
         "shards_acknowledged": true,
-        "index": info.name
+        "index": created.name
     })))
 }
 
@@ -43,27 +43,26 @@ pub async fn get_index(
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
     let names = split_index_names(&index);
-    let mut out = Map::new();
-    for info in state.engine.index_infos(&names).await? {
-        let mut alias_map = Map::new();
-        for a in info.aliases {
-            alias_map.insert(a, json!({}));
+    let definitions = state.engine.index_definitions(&names).await?;
+    let mut out = Map::with_capacity(definitions.len());
+    for definition in definitions {
+        let mut aliases = Map::with_capacity(definition.aliases.len());
+        for alias in definition.aliases {
+            aliases.insert(alias, json!({}));
         }
-        out.insert(
-            info.name,
-            json!({
-                "aliases": alias_map,
-                "mappings": info.mappings,
-                "settings": {
-                    "index": {
-                        "uuid": info.uuid,
-                        "number_of_shards": "1",
-                        "number_of_replicas": "0",
-                        "creation_date": info.created_at.timestamp_millis().to_string()
-                    }
-                }
-            }),
-        );
+        let settings = json!({
+            "index": {
+                "uuid": definition.uuid,
+                "number_of_shards": "1",
+                "number_of_replicas": "0",
+                "creation_date": definition.created_at.timestamp_millis().to_string()
+            }
+        });
+        let mut row = Map::with_capacity(3);
+        row.insert("aliases".into(), Value::Object(aliases));
+        row.insert("mappings".into(), definition.mappings);
+        row.insert("settings".into(), settings);
+        out.insert(definition.name, Value::Object(row));
     }
     Ok(Json(Value::Object(out)))
 }
@@ -72,7 +71,7 @@ pub async fn open_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
-    state.engine.open_index(&index).await?;
+    state.engine.open_managed_index(&index).await?;
     Ok(Json(json!({ "acknowledged": true })))
 }
 
@@ -80,7 +79,7 @@ pub async fn close_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
-    state.engine.close_index(&index).await?;
+    state.engine.close_managed_index(&index).await?;
     Ok(Json(json!({ "acknowledged": true })))
 }
 

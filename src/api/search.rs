@@ -3,10 +3,14 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+mod response;
+use response::EsSearchResponse;
+
 use super::json::DefaultJson;
 use crate::api::{split_index_names, SharedState};
 use crate::engine::{
     schema::parse_es_duration,
+    scroll::ScrollSelection,
     search::{InnerHits, SearchHit},
     Engine, SearchRequest, SearchResponse, TotalHits,
 };
@@ -35,11 +39,11 @@ pub async fn search_all(
     State(state): State<SharedState>,
     Query(params): Query<SearchQueryParams>,
     DefaultJson(body): DefaultJson<Map<String, Value>>,
-) -> Result<Json<Value>> {
+) -> Result<Json<EsSearchResponse>> {
     let req = merge_search_body(params, body)?;
     let resp = state.engine.search(&[], req).await?;
     state.metrics.record_search(&[]);
-    Ok(Json(render_es(resp)))
+    Ok(Json(resp.into()))
 }
 
 pub async fn search_index(
@@ -47,12 +51,12 @@ pub async fn search_index(
     Path(index): Path<String>,
     Query(params): Query<SearchQueryParams>,
     DefaultJson(body): DefaultJson<Map<String, Value>>,
-) -> Result<Json<Value>> {
+) -> Result<Json<EsSearchResponse>> {
     let names = split_index_names(&index);
     let req = merge_search_body(params, body)?;
     let resp = state.engine.search(&names, req).await?;
     state.metrics.record_search(&names);
-    Ok(Json(render_es(resp)))
+    Ok(Json(resp.into()))
 }
 
 #[derive(Deserialize)]
@@ -65,7 +69,7 @@ pub async fn continue_scroll(
     State(state): State<SharedState>,
     Query(params): Query<ScrollQueryParams>,
     DefaultJson(body): DefaultJson<ScrollBody>,
-) -> Result<Json<Value>> {
+) -> Result<Json<EsSearchResponse>> {
     let id = params.scroll_id.or(body.scroll_id);
     let id = id
         .as_deref()
@@ -81,7 +85,7 @@ pub async fn continue_scroll(
         .or(ttl);
     let resp = state.engine.scroll_page(id, ttl).await?;
     state.metrics.record_search(&[]);
-    Ok(Json(render_es(resp)))
+    Ok(Json(resp.into()))
 }
 
 #[derive(Deserialize)]
@@ -142,9 +146,12 @@ fn clear_scroll_inner(
             *id = trimmed.to_owned();
         }
     }
-    let freed = state
-        .engine
-        .clear_scroll(&ids, ids.iter().any(|id| id == "_all"))?;
+    let selection = if ids.iter().any(|id| id == "_all") {
+        ScrollSelection::All
+    } else {
+        ScrollSelection::Ids(&ids)
+    };
+    let freed = state.engine.clear_scroll_selection(selection)?;
     Ok(Json(json!({"succeeded": true, "num_freed": freed})))
 }
 
@@ -248,6 +255,8 @@ fn merge_search_body(
     Ok(request)
 }
 
+// Library callers and top_hits aggregations need owned JSON. Move the source
+// into the output here to avoid copying it through serde_json::to_value.
 impl SearchHit {
     pub fn to_es_json(self) -> Value {
         let mut obj = Map::new();

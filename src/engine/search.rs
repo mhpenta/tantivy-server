@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime as ChronoDateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tantivy::collector::{Collector, Count, SegmentCollector, TopDocs};
 use tantivy::columnar::{Cardinality, StrColumn, TermOrdHit};
@@ -75,7 +75,8 @@ pub enum SortSpec {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
 pub enum SortValue {
     F64(f64),
     I64(i64),
@@ -181,6 +182,10 @@ fn compare_integer_float(integer: i64, float: f64) -> Ordering {
 }
 
 impl SortSpec {
+    pub(super) fn includes_score(specs: &[Self]) -> bool {
+        specs.iter().any(|spec| matches!(spec, Self::Score { .. }))
+    }
+
     pub(super) fn check_compatible(left: &[Self], right: &[Self]) -> Result<()> {
         for (a, b) in left.iter().zip(right) {
             if let (Self::Field { kind: x, name, .. }, Self::Field { kind: y, .. }) = (a, b) {
@@ -808,17 +813,18 @@ pub(super) struct SearchContext<'a> {
     pub(super) fast_field_cache: Option<&'a Arc<FastFieldCache>>,
 }
 
-pub(super) fn execute_single_index_hits(
-    ctx: SearchContext<'_>,
-) -> Result<(Vec<SearchHit>, u64, Option<f64>)> {
-    let (hits, total, max_score, _) = execute_single_index_hits_timed(ctx, None)?;
-    Ok((hits, total, max_score))
+#[derive(Default)]
+pub(super) struct HitResult {
+    pub(super) hits: Vec<SearchHit>,
+    pub(super) total: u64,
+    pub(super) max_score: Option<f64>,
+    pub(super) timings: HitPhaseTimings,
 }
 
-pub(super) fn execute_single_index_hits_timed(
+pub(super) fn execute_single_index_hits(
     ctx: SearchContext<'_>,
     executor: Option<&Executor>,
-) -> Result<(Vec<SearchHit>, u64, Option<f64>, HitPhaseTimings)> {
+) -> Result<HitResult> {
     let HitContext { searcher, .. } = ctx.hit;
     let SearchContext {
         query,
@@ -835,13 +841,7 @@ pub(super) fn execute_single_index_hits_timed(
         ..
     } = ctx;
     if let Some(col_spec) = collapse {
-        let t0 = Instant::now();
-        let (hits, total, max_score) = execute_collapsed(&[ctx], col_spec)?;
-        let timings = HitPhaseTimings {
-            search_ms: t0.elapsed().as_millis() as u64,
-            hydrate_ms: 0,
-        };
-        return Ok((hits, total, max_score, timings));
+        return execute_collapsed(&[ctx], col_spec);
     }
 
     if size == 0 {
@@ -860,7 +860,11 @@ pub(super) fn execute_single_index_hits_timed(
             search_ms: t_search.elapsed().as_millis() as u64,
             hydrate_ms: 0,
         };
-        return Ok((Vec::new(), total, None, timings));
+        return Ok(HitResult {
+            total,
+            timings,
+            ..Default::default()
+        });
     }
 
     let is_pure_score_desc = sort_specs.len() == 1
@@ -911,24 +915,21 @@ pub(super) fn execute_single_index_hits_timed(
             )?);
         }
         let hydrate_ms = t_hydrate.elapsed().as_millis() as u64;
-        return Ok((
+        return Ok(HitResult {
             hits,
             total,
             max_score,
-            HitPhaseTimings {
+            timings: HitPhaseTimings {
                 search_ms,
                 hydrate_ms,
             },
-        ));
+        });
     }
 
     // General path: explicit sort, multi-field sort, `track_scores`, and/or `search_after`.
     // Uses a Tantivy `Collector` with lazy cached fast-field opening, SIMD block-at-a-time
     // `for_each_no_score` when scoring is disabled, and a bounded per-segment top-K heap.
-    let expose_score = track_scores
-        || sort_specs
-            .iter()
-            .any(|s| matches!(s, SortSpec::Score { .. }));
+    let expose_score = track_scores || SortSpec::includes_score(sort_specs);
     let compute_score = expose_score || force_scoring_for_filter;
     let limit = from + size;
 
@@ -964,15 +965,15 @@ pub(super) fn execute_single_index_hits_timed(
     }
     let hydrate_ms = t_hydrate.elapsed().as_millis() as u64;
 
-    Ok((
+    Ok(HitResult {
         hits,
-        total_matches,
+        total: total_matches,
         max_score,
-        HitPhaseTimings {
+        timings: HitPhaseTimings {
             search_ms,
             hydrate_ms,
         },
-    ))
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -999,7 +1000,8 @@ struct GroupState {
 pub(super) fn execute_collapsed(
     contexts: &[SearchContext<'_>],
     collapse: &CollapseSpec,
-) -> Result<(Vec<SearchHit>, u64, Option<f64>)> {
+) -> Result<HitResult> {
+    let started = Instant::now();
     let SearchContext {
         from,
         size,
@@ -1012,11 +1014,8 @@ pub(super) fn execute_collapsed(
     let any_inner_needs_score = collapse
         .inner_hits
         .iter()
-        .any(|ih| ih.sort.iter().any(|s| matches!(s, SortSpec::Score { .. })));
-    let expose_score = track_scores
-        || sort_specs
-            .iter()
-            .any(|s| matches!(s, SortSpec::Score { .. }));
+        .any(|ih| SortSpec::includes_score(&ih.sort));
+    let expose_score = track_scores || SortSpec::includes_score(sort_specs);
     let compute_score = expose_score || force_scoring_for_filter || any_inner_needs_score;
 
     let collect_members = !collapse.inner_hits.is_empty();
@@ -1120,8 +1119,17 @@ pub(super) fn execute_collapsed(
             }
         }
     }
+    let finish = |hits| HitResult {
+        hits,
+        total: total_matches,
+        max_score,
+        timings: HitPhaseTimings {
+            search_ms: started.elapsed().as_millis() as u64,
+            hydrate_ms: 0,
+        },
+    };
     if size == 0 {
-        return Ok((Vec::new(), total_matches, max_score));
+        return Ok(finish(Vec::new()));
     }
 
     let mut ordered: Vec<_> = groups
@@ -1175,7 +1183,7 @@ pub(super) fn execute_collapsed(
         )?);
     }
 
-    Ok((hits, total_matches, max_score))
+    Ok(finish(hits))
 }
 
 fn build_inner_hits_for_group(
@@ -1184,7 +1192,7 @@ fn build_inner_hits_for_group(
     inner_index: usize,
     ih: &InnerHitsSpec,
 ) -> Result<InnerHits> {
-    let expose_score = ih.sort.iter().any(|s| matches!(s, SortSpec::Score { .. }));
+    let expose_score = SortSpec::includes_score(&ih.sort);
     let total = members.len() as u64;
     let mut max_score: Option<f64> = None;
 
@@ -2065,9 +2073,9 @@ mod tests {
             fast_field_cache: Some(&cache),
         };
         // 1. EmptyQuery (0 matching docs across all 3 segments) must NOT open any fast-field column.
-        let (hits, total, _) = execute_single_index_hits(defaults).unwrap();
-        assert!(hits.is_empty());
-        assert_eq!(total, 0);
+        let empty = execute_single_index_hits(defaults, None).unwrap();
+        assert!(empty.hits.is_empty());
+        assert_eq!(empty.total, 0);
         assert_eq!(cache.miss_count(), 0);
         assert_eq!(cache.hit_count(), 0);
         assert_eq!(cache.len(), 0);
@@ -2078,20 +2086,24 @@ mod tests {
             Term::from_field_i64(fid_field, 1001),
             IndexRecordOption::Basic,
         );
-        let (hits, total, max_score) = execute_single_index_hits(SearchContext {
-            query: &seg1_query,
-            from: 2,
-            size: 5,
-            ..defaults
-        })
+        let single = execute_single_index_hits(
+            SearchContext {
+                query: &seg1_query,
+                from: 2,
+                size: 5,
+                ..defaults
+            },
+            None,
+        )
         .unwrap();
-        assert_eq!(total, 20);
-        assert!(max_score.is_none());
-        assert_eq!(hits.len(), 5);
+        assert_eq!(single.total, 20);
+        assert!(single.max_score.is_none());
+        assert_eq!(single.hits.len(), 5);
         assert_eq!(cache.miss_count(), 1);
         assert_eq!(cache.hit_count(), 0);
         assert_eq!(cache.len(), 1);
-        let start_vals: Vec<i64> = hits
+        let start_vals: Vec<i64> = single
+            .hits
             .iter()
             .map(|h| match h.sort.as_ref().unwrap()[0] {
                 SortValue::I64(v) => v,
@@ -2102,30 +2114,37 @@ mod tests {
         assert_eq!(start_vals, vec![301, 401, 501, 601, 701]);
 
         // 3. Repeat same query -> 100% cache hit, 0 new misses.
-        let (hits2, total2, _) = execute_single_index_hits(SearchContext {
-            query: &seg1_query,
-            from: 2,
-            size: 5,
-            ..defaults
-        })
+        let repeated = execute_single_index_hits(
+            SearchContext {
+                query: &seg1_query,
+                from: 2,
+                size: 5,
+                ..defaults
+            },
+            None,
+        )
         .unwrap();
-        assert_eq!(total2, 20);
-        assert_eq!(hits2.len(), 5);
+        assert_eq!(repeated.total, 20);
+        assert_eq!(repeated.hits.len(), 5);
         assert_eq!(cache.miss_count(), 1);
         assert_eq!(cache.hit_count(), 1);
 
         // 4. AllQuery matches all 3 segments -> 2 new misses (segs 0 & 2) + 1 hit (seg 1).
-        let (all_hits, all_total, _) = execute_single_index_hits(SearchContext {
-            query: &AllQuery,
-            size: 6,
-            ..defaults
-        })
+        let all = execute_single_index_hits(
+            SearchContext {
+                query: &AllQuery,
+                size: 6,
+                ..defaults
+            },
+            None,
+        )
         .unwrap();
-        assert_eq!(all_total, 60);
+        assert_eq!(all.total, 60);
         assert_eq!(cache.miss_count(), 3);
         assert_eq!(cache.hit_count(), 2);
         assert_eq!(cache.len(), 3);
-        let top6: Vec<i64> = all_hits
+        let top6: Vec<i64> = all
+            .hits
             .iter()
             .map(|h| match h.sort.as_ref().unwrap()[0] {
                 SortValue::I64(v) => v,
@@ -2139,15 +2158,19 @@ mod tests {
             keys: vec![SortValue::I64(200)].into(),
             include_equal: false,
         };
-        let (after_hits, after_total, _) = execute_single_index_hits(SearchContext {
-            query: &AllQuery,
-            size: 4,
-            search_after: Some(&after),
-            ..defaults
-        })
+        let page = execute_single_index_hits(
+            SearchContext {
+                query: &AllQuery,
+                size: 4,
+                search_after: Some(&after),
+                ..defaults
+            },
+            None,
+        )
         .unwrap();
-        assert_eq!(after_total, 60);
-        let after_vals: Vec<i64> = after_hits
+        assert_eq!(page.total, 60);
+        let after_vals: Vec<i64> = page
+            .hits
             .iter()
             .map(|h| match h.sort.as_ref().unwrap()[0] {
                 SortValue::I64(v) => v,
@@ -2161,14 +2184,17 @@ mod tests {
 
         // 6. Collapse + sort also lazily skips non-matching segments and uses cache.
         let col_spec = CollapseSpec::from_es(&json!({"field": "cik"}), 10, &schema).unwrap();
-        let (col_hits, col_total, _) = execute_single_index_hits(SearchContext {
-            query: &seg1_query,
-            collapse: Some(&col_spec),
-            ..defaults
-        })
+        let collapsed = execute_single_index_hits(
+            SearchContext {
+                query: &seg1_query,
+                collapse: Some(&col_spec),
+                ..defaults
+            },
+            None,
+        )
         .unwrap();
-        assert_eq!(col_total, 20);
-        assert_eq!(col_hits.len(), 1);
+        assert_eq!(collapsed.total, 20);
+        assert_eq!(collapsed.hits.len(), 1);
         // Only seg1's `cik` column was opened (1 new miss); `start_idx` hit cache!
         assert_eq!(cache.miss_count(), 4);
         assert_eq!(cache.hit_count(), 6);

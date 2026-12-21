@@ -25,13 +25,24 @@ pub use result::{SearchResponse, TotalHits};
 pub use routing::BulkRequest;
 
 use catalog::Catalog;
-use std::path::Path;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::config::{DataConfig, WriterConfig};
 use crate::error::Result;
 use scroll::ScrollManager;
+use serde::Serialize;
 use serde_json::{json, Value};
+
+#[derive(Serialize)]
+pub(crate) struct HealthReport {
+    pub(crate) status: &'static str,
+    pub(crate) ready: bool,
+    index_count: usize,
+    issues: Vec<String>,
+    #[serde(skip)]
+    pub(crate) open_count: usize,
+}
 
 #[derive(Clone)]
 pub struct Engine {
@@ -59,37 +70,39 @@ impl Engine {
     }
 
     pub async fn health(&self) -> (bool, Value) {
-        let mut ready = true;
-        let mut issues = Vec::new();
+        let report = self.health_report().await;
+        (report.ready, json!(report))
+    }
 
-        if !self.data_cfg.required_file.is_empty()
-            && !Path::new(&self.data_cfg.required_file).exists()
-        {
-            ready = false;
-            issues.push(format!(
-                "required_file missing: {}",
-                self.data_cfg.required_file
-            ));
+    pub(crate) async fn health_report(&self) -> HealthReport {
+        let mut issues = Vec::new();
+        let required = &self.data_cfg.required_file;
+        if !required.is_empty() && !tokio::fs::try_exists(required).await.unwrap_or(false) {
+            issues.push(format!("required_file missing: {required}"));
         }
 
-        let infos = self.list_index_infos().await;
+        // Read each index once. Readiness checks concrete names, including
+        // repeated entries in configuration order, without resolving aliases.
+        let indexes = self.catalog.all().await;
+        let mut open = HashSet::with_capacity(indexes.len());
+        for index in &indexes {
+            if index.is_open().await {
+                open.insert(index.name.as_str());
+            }
+        }
         for expected in &self.data_cfg.expected_indexes {
-            let ok = infos
-                .iter()
-                .any(|i| &i.name == expected && i.state == index::IndexStatus::Open);
-            if !ok {
-                ready = false;
+            if !open.contains(expected.as_str()) {
                 issues.push(format!("expected index '{expected}' missing or closed"));
             }
         }
 
-        let status = if ready { "green" } else { "red" };
-        let body = json!({
-            "status": status,
-            "ready": ready,
-            "index_count": infos.len(),
-            "issues": issues,
-        });
-        (ready, body)
+        let ready = issues.is_empty();
+        HealthReport {
+            status: if ready { "green" } else { "red" },
+            ready,
+            index_count: indexes.len(),
+            issues,
+            open_count: open.len(),
+        }
     }
 }

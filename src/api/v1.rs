@@ -10,12 +10,12 @@ use uuid::Uuid;
 
 use super::bulk::record_bulk_operation;
 use super::json::{AppJson, DefaultJson};
-use crate::api::{decode_path_segment, SharedState};
+use crate::api::{decode_path_segment, write_result_label, SharedState};
 use crate::engine::index::{BulkAction, BulkItemResult, IndexInfo, IndexStatus};
 use crate::engine::writer::RefreshPolicy;
 use crate::engine::{
     search::SearchHit, BulkRequest, CreateIndexRequest, SearchRequest, SearchResponse, TotalHits,
-    WriteOutcome,
+    WriteOutcome, WriteResult,
 };
 use crate::error::{AppError, Result};
 
@@ -78,11 +78,29 @@ pub async fn delete_index(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Serialize)]
+pub(super) struct V1WriteResponse {
+    index: String,
+    id: String,
+    result: &'static str,
+}
+
+impl V1WriteResponse {
+    // Single-document V1 writes echo the requested index, including aliases.
+    fn new(index: String, write: WriteResult) -> Self {
+        Self {
+            index,
+            id: write.id,
+            result: write_result_label(write.outcome),
+        }
+    }
+}
+
 pub async fn create_document(
     State(state): State<SharedState>,
     Path(index): Path<String>,
     AppJson(source): AppJson<Value>,
-) -> Result<(StatusCode, Json<Value>)> {
+) -> Result<(StatusCode, Json<V1WriteResponse>)> {
     let id = Uuid::new_v4().to_string();
     write_document(state, index, id, source).await
 }
@@ -91,7 +109,7 @@ pub async fn put_document(
     State(state): State<SharedState>,
     Path((index, raw_id)): Path<(String, String)>,
     AppJson(source): AppJson<Value>,
-) -> Result<(StatusCode, Json<Value>)> {
+) -> Result<(StatusCode, Json<V1WriteResponse>)> {
     let id = decode_path_segment(&raw_id);
     write_document(state, index, id, source).await
 }
@@ -101,7 +119,7 @@ async fn write_document(
     index: String,
     id: String,
     source: Value,
-) -> Result<(StatusCode, Json<Value>)> {
+) -> Result<(StatusCode, Json<V1WriteResponse>)> {
     if !source.is_object() {
         return Err(AppError::Invalid(
             "document body must be a JSON object".into(),
@@ -115,21 +133,13 @@ async fn write_document(
             RefreshPolicy::WaitFor,
         )
         .await?;
-    let created = write.outcome == WriteOutcome::Created;
     state.metrics.record_index_operation(&index, "index");
-    let (status, result) = if created {
-        (StatusCode::CREATED, "created")
+    let status = if write.outcome == WriteOutcome::Created {
+        StatusCode::CREATED
     } else {
-        (StatusCode::OK, "updated")
+        StatusCode::OK
     };
-    Ok((
-        status,
-        Json(json!({
-            "index": index,
-            "id": write.id,
-            "result": result
-        })),
-    ))
+    Ok((status, Json(V1WriteResponse::new(index, write))))
 }
 
 pub async fn get_document(
@@ -161,7 +171,7 @@ pub async fn update_document(
     State(state): State<SharedState>,
     Path((index, raw_id)): Path<(String, String)>,
     AppJson(req): AppJson<V1UpdateRequest>,
-) -> Result<Json<Value>> {
+) -> Result<Json<V1WriteResponse>> {
     let id = decode_path_segment(&raw_id);
     if !req.doc.is_object() {
         return Err(AppError::Invalid("doc must be a JSON object".into()));
@@ -178,33 +188,23 @@ pub async fn update_document(
             RefreshPolicy::WaitFor,
         )
         .await?;
-    let created = write.outcome == WriteOutcome::Created;
     state.metrics.record_index_operation(&index, "update");
-    Ok(Json(json!({
-        "index": index,
-        "id": write.id,
-        "result": if created { "created" } else { "updated" }
-    })))
+    Ok(Json(V1WriteResponse::new(index, write)))
 }
 
 pub async fn delete_document(
     State(state): State<SharedState>,
     Path((index, raw_id)): Path<(String, String)>,
-) -> Result<Json<Value>> {
+) -> Result<Json<V1WriteResponse>> {
     let id = decode_path_segment(&raw_id);
     let write = state
         .engine
         .write_document(&index, BulkAction::Delete { id }, RefreshPolicy::WaitFor)
         .await?;
-    let existed = write.outcome == WriteOutcome::Deleted;
-    if existed {
+    if write.outcome == WriteOutcome::Deleted {
         state.metrics.record_index_operation(&index, "delete");
     }
-    Ok(Json(json!({
-        "index": index,
-        "id": write.id,
-        "result": if existed { "deleted" } else { "not_found" }
-    })))
+    Ok(Json(V1WriteResponse::new(index, write)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,35 +261,32 @@ enum V1BulkAction {
     Delete,
 }
 
-pub async fn bulk(State(state): State<SharedState>, body: Bytes) -> Result<Json<Value>> {
+#[derive(Serialize)]
+pub(super) struct V1BulkResponse {
+    took_ms: u64,
+    errors: bool,
+    items: Vec<BulkItemResult>,
+}
+
+pub async fn bulk(State(state): State<SharedState>, body: Bytes) -> Result<Json<V1BulkResponse>> {
     let started = Instant::now();
     let grouped = crate::blocking(move || parse_bulk(body)).await?;
     let results = state.engine.bulk(grouped, RefreshPolicy::WaitFor).await?;
     crate::blocking(move || {
-        let mut has_errors = false;
+        let mut errors = false;
         let mut items = Vec::with_capacity(results.len());
         for item in results {
             record_bulk_operation(&state.metrics, &item);
-            let r = BulkItemResult::from(item);
-            let mut obj = serde_json::Map::new();
-            obj.insert("action".into(), Value::String(r.action));
-            obj.insert("index".into(), Value::String(r.index));
-            obj.insert("id".into(), Value::String(r.id));
-            obj.insert("status".into(), json!(r.status));
-            if let Some(res) = r.result {
-                obj.insert("result".into(), Value::String(res));
-            }
-            if let Some(err) = r.error {
-                has_errors = true;
-                obj.insert("error".into(), err);
-            }
-            items.push(Value::Object(obj));
+            let result = BulkItemResult::from(item);
+            errors |= result.error.is_some();
+            items.push(result);
         }
 
-        let mut response =
-            json!({"took_ms": started.elapsed().as_millis() as u64, "errors": has_errors});
-        response["items"] = Value::Array(items);
-        Ok(Json(response))
+        Ok(Json(V1BulkResponse {
+            took_ms: started.elapsed().as_millis() as u64,
+            errors,
+            items,
+        }))
     })
     .await
 }

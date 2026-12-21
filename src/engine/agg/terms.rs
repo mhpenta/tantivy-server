@@ -11,7 +11,7 @@ use tantivy::query::{EmptyQuery, Query, TermQuery};
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocId, Score, SegmentOrdinal, SegmentReader, Term};
 
-use super::{fast_field, needs_custom_execution, sub_aggs, AggContext};
+use super::{fast_field, needs_custom_execution, sub_aggs, AggContext, PartialAggregation};
 use crate::engine::fast_field_cache::{decode_ordinal, FastFieldCache, LazyColumn};
 use crate::engine::schema::{CompiledSchema, FieldKind};
 use crate::error::Result;
@@ -132,7 +132,7 @@ pub(super) fn fast_terms<'a>(
 }
 
 impl FastTerms<'_> {
-    pub(super) fn execute(self, shards: &[AggContext<'_>]) -> Result<(Value, u64)> {
+    pub(super) fn execute(self, shards: &[AggContext<'_>]) -> Result<PartialAggregation<Value>> {
         let name = self.name;
         let query =
             |term| Ok(Box::new(TermQuery::new(term, IndexRecordOption::Basic)) as Box<dyn Query>);
@@ -151,7 +151,10 @@ impl FastTerms<'_> {
                             };
                             query(Term::from_field_i64(handle, *key))
                         })?;
-                Ok((result, total))
+                Ok(PartialAggregation {
+                    value: result,
+                    total: Some(total),
+                })
             }
             FastField::Keyword => {
                 let (counts, total) = collect_counts(shards, |ctx| FastTermsStrCollector {
@@ -167,7 +170,10 @@ impl FastTerms<'_> {
                             };
                             query(Term::from_field_text(handle, key))
                         })?;
-                Ok((result, total))
+                Ok(PartialAggregation {
+                    value: result,
+                    total: Some(total),
+                })
             }
         }
     }

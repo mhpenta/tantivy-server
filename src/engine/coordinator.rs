@@ -1,14 +1,11 @@
 //! Execute searches against pinned readers and merge hits before paging.
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tantivy::query::AllQuery;
 
 use super::{
     agg::execute_aggregations,
-    index::{self, query_needs_scoring_for_filter},
-    query::{compile_es_query_with_cache, function_score::MinScoreQuery, CompiledQuery},
+    index,
     result::SearchResult,
-    scroll::{PinnedScrollShard, ScrollOptions},
+    scroll::{PinnedScrollShard, ScrollOptions, ScrollSelection},
     search::{self, cmp_sort_keys, SortSpec},
     Engine, SearchRequest, SearchResponse,
 };
@@ -32,7 +29,15 @@ impl Engine {
     }
 
     pub fn clear_scroll(&self, ids: &[String], all: bool) -> Result<usize> {
-        self.scrolls.clear(ids, all)
+        self.clear_scroll_selection(if all {
+            ScrollSelection::All
+        } else {
+            ScrollSelection::Ids(ids)
+        })
+    }
+
+    pub(crate) fn clear_scroll_selection(&self, selection: ScrollSelection<'_>) -> Result<usize> {
+        self.scrolls.clear(selection)
     }
 
     pub async fn search(&self, names: &[String], request: SearchRequest) -> Result<SearchResponse> {
@@ -64,49 +69,13 @@ impl Engine {
             ));
         }
         if let Some(ttl) = request.scroll_ttl {
-            let query_val = request.query.as_ref();
-            let sort_raw = request.sort.as_ref();
-            let min_score = request.min_score;
-            let has_explicit_sort = sort_raw.is_some();
-            let force_scoring = min_score.is_some() || query_needs_scoring_for_filter(query_val);
             let mut pinned_shards: Vec<PinnedScrollShard> = Vec::with_capacity(handles.len());
-            for h in &handles {
-                let (searcher, index, fast_field_cache, lifetime) = h.pin_for_scroll().await?;
-                let compiled = match query_val {
-                    Some(q) => compile_es_query_with_cache(
-                        q,
-                        &h.schema,
-                        &index,
-                        Some(Arc::clone(&fast_field_cache)),
-                    )?,
-                    None => CompiledQuery {
-                        query: Box::new(AllQuery),
-                        highlight: Default::default(),
-                        runtime_error: Default::default(),
-                    },
-                };
-                let effective_query: Box<dyn tantivy::query::Query> = match min_score {
-                    Some(ms) => Box::new(MinScoreQuery::new(compiled.query, ms)),
-                    None => compiled.query,
-                };
-                let sort_specs = match sort_raw {
-                    Some(s) => SortSpec::parse_es_sort(s, &h.schema)?,
-                    None => vec![SortSpec::Score { desc: true }],
-                };
+            for handle in handles {
+                let shard = handle.pin_for_scroll(&request).await?;
                 if let Some(first) = pinned_shards.first() {
-                    SortSpec::check_compatible(&first.sort_specs, &sort_specs)?;
+                    SortSpec::check_compatible(&first.sort_specs, &shard.sort_specs)?;
                 }
-                pinned_shards.push(PinnedScrollShard {
-                    lifetime,
-                    index_name: h.name.clone(),
-                    searcher,
-                    schema: Arc::clone(&h.schema),
-                    fast_field_cache,
-                    query: effective_query,
-                    runtime_error: compiled.runtime_error,
-                    sort_specs,
-                    hl_spec: compiled.highlight,
-                });
+                pinned_shards.push(shard);
             }
 
             return self
@@ -116,8 +85,8 @@ impl Engine {
                     ScrollOptions {
                         page_size: request.size,
                         track_scores: request.track_scores,
-                        force_scoring,
-                        has_explicit_sort,
+                        force_scoring: request.requires_scoring_for_filter(),
+                        has_explicit_sort: request.sort.is_some(),
                         source_filter: request.source_filter,
                         hl_req: request.highlight,
                         ttl,
@@ -139,8 +108,7 @@ impl Engine {
         shards: &[index::SearchShard],
         request: &SearchRequest,
     ) -> Result<SearchResult> {
-        let scoring =
-            request.min_score.is_some() || query_needs_scoring_for_filter(request.query.as_ref());
+        let scoring = request.requires_scoring_for_filter();
         if let [shard] = shards {
             return shard
                 .plan(request, scoring, index::SearchScope::Single)?
@@ -170,11 +138,11 @@ impl Engine {
                 .iter()
                 .map(index::ShardPlan::context)
                 .collect::<Vec<_>>();
-            let (hits, total, max_score) = search::execute_collapsed(&contexts, collapse)?;
+            let collapsed = search::execute_collapsed(&contexts, collapse)?;
             SearchResult {
-                hits,
-                total,
-                max_score,
+                hits: collapsed.hits,
+                total: collapsed.total,
+                max_score: collapsed.max_score,
                 aggs: None,
             }
         } else {

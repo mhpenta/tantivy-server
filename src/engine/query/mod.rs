@@ -24,8 +24,8 @@ use crate::engine::query::intervals::{IntervalLeafTerm, IntervalsQuery};
 use crate::engine::query::phrase_prefix::ScoredPhrasePrefixQuery;
 use crate::engine::query::seek_union::SeekableTermUnionQuery;
 use crate::engine::schema::{
-    analyze_terms, parse_date_value, value_as_f64, value_as_i64, value_as_string, CompiledSchema,
-    FieldKind, FIELD_ID,
+    analyze_terms, parse_date_at, value_as_f64, value_as_i64, value_as_string, CompiledSchema,
+    DayBoundary, FieldKind, FIELD_ID,
 };
 use crate::error::{AppError, Result};
 
@@ -131,6 +131,36 @@ pub(crate) struct CompileContext<'a> {
     pub(crate) fast_field_cache: Option<&'a Arc<FastFieldCache>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClauseMode {
+    Scoring,
+    Filter,
+}
+
+impl ClauseMode {
+    fn standalone(self) -> ClauseContext {
+        ClauseContext {
+            mode: self,
+            in_conjunction: false,
+        }
+    }
+
+    fn record_option(self) -> IndexRecordOption {
+        match self {
+            Self::Scoring => IndexRecordOption::WithFreqs,
+            Self::Filter => IndexRecordOption::Basic,
+        }
+    }
+}
+
+// Only direct members of a conjunction can use a seekable term union.
+// A nested field preserves that position, while a new boolean group resets it.
+#[derive(Clone, Copy)]
+struct ClauseContext {
+    mode: ClauseMode,
+    in_conjunction: bool,
+}
+
 pub struct CompiledQuery {
     pub query: Box<dyn Query>,
     pub highlight: HighlightSpec,
@@ -179,7 +209,7 @@ pub fn compile_es_query_with_cache(
     let runtime_error = Arc::new(OnceLock::new());
     let query = compile_clause(
         raw,
-        false,
+        ClauseMode::Scoring.standalone(),
         &mut highlight,
         CompileContext {
             schema,
@@ -195,23 +225,14 @@ pub fn compile_es_query_with_cache(
     })
 }
 
-pub(crate) fn compile_clause(
+fn compile_clause(
     raw: &Value,
-    filter_context: bool,
-    hl: &mut HighlightSpec,
-    ctx: CompileContext<'_>,
-) -> Result<Box<dyn Query>> {
-    compile_clause_inner(raw, filter_context, false, hl, ctx)
-}
-
-fn compile_clause_inner(
-    raw: &Value,
-    filter_context: bool,
-    in_conjunction: bool,
+    clause: ClauseContext,
     hl: &mut HighlightSpec,
     ctx: CompileContext<'_>,
 ) -> Result<Box<dyn Query>> {
     let CompileContext { schema, index, .. } = ctx;
+    let mode = clause.mode;
     let obj = raw
         .as_object()
         .ok_or_else(|| AppError::Invalid("query clause must be a JSON object".into()))?;
@@ -228,27 +249,25 @@ fn compile_clause_inner(
     let q = match key.as_str() {
         "match_all" => compile_match_all(val)?,
         "match_none" => Box::new(EmptyQuery),
-        "bool" => compile_bool(val, filter_context, hl, ctx)?,
-        "term" => compile_term(val, schema, filter_context, hl)?,
-        "terms" => compile_terms(val, schema, filter_context)?,
+        "bool" => compile_bool(val, mode, hl, ctx)?,
+        "term" => compile_term(val, schema, mode, hl)?,
+        "terms" => compile_terms(val, schema)?,
         "ids" => compile_ids(val, schema)?,
         "range" => range::compile(val, ctx)?,
         "exists" => compile_exists(val, schema)?,
-        "prefix" => compile_prefix(val, schema, filter_context, hl)?,
-        "wildcard" => compile_wildcard(val, schema, filter_context)?,
-        "match" => compile_match(val, schema, index, filter_context, in_conjunction, hl)?,
+        "prefix" => compile_prefix(val, schema, mode, hl)?,
+        "wildcard" => compile_wildcard(val, schema)?,
+        "match" => compile_match(val, schema, index, clause, hl)?,
         "match_phrase" | "match_phrase_prefix" => {
             let (field, raw) = single_entry(val, key)?;
             let options = PhraseOptions::parse(raw, key)?;
-            compile_phrase_field(field, options, schema, index, filter_context, hl)?
+            compile_phrase_field(field, options, schema, index, mode, hl)?
         }
-        "multi_match" => compile_multi_match(val, schema, index, filter_context, hl)?,
-        "intervals" => compile_intervals(val, schema, index, filter_context, hl)?,
-        "function_score" => compile_function_score(val, filter_context, hl, ctx)?,
-        "nested" => compile_nested(val, filter_context, in_conjunction, hl, ctx)?,
-        "query_string" => {
-            query_string::compile_query_string(val, schema, index, filter_context, hl)?
-        }
+        "multi_match" => compile_multi_match(val, schema, index, mode, hl)?,
+        "intervals" => compile_intervals(val, schema, index, mode, hl)?,
+        "function_score" => compile_function_score(val, mode, hl, ctx)?,
+        "nested" => compile_nested(val, clause, hl, ctx)?,
+        "query_string" => query_string::compile_query_string(val, schema, index, mode, hl)?,
         other => {
             return Err(AppError::Invalid(format!(
                 "unsupported query clause '{other}'"
@@ -301,7 +320,7 @@ fn must_clause_priority(raw: &Value) -> u8 {
 
 fn compile_bool(
     val: &Value,
-    filter_context: bool,
+    mode: ClauseMode,
     hl: &mut HighlightSpec,
     ctx: CompileContext<'_>,
 ) -> Result<Box<dyn Query>> {
@@ -317,37 +336,44 @@ fn compile_bool(
             .get("filter")
             .map(|v| clause_list(v).len())
             .unwrap_or(0);
-    let has_conjunction = must_filter_count >= 2;
+    let required = ClauseContext {
+        mode,
+        in_conjunction: must_filter_count >= 2,
+    };
 
     let mut must_clauses: Vec<(u8, Box<dyn Query>)> = Vec::new();
     let mut must_not_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     let mut should_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-    let mut has_must_or_filter = false;
+    let has_must_or_filter = must_filter_count > 0;
 
     for (k, v) in obj {
         match k.as_str() {
             "must" => {
                 for item in clause_list(v) {
-                    has_must_or_filter = true;
                     let prio = must_clause_priority(item);
-                    must_clauses.push((
-                        prio,
-                        compile_clause_inner(item, filter_context, has_conjunction, hl, ctx)?,
-                    ));
+                    must_clauses.push((prio, compile_clause(item, required, hl, ctx)?));
                 }
             }
             "filter" => {
                 for item in clause_list(v) {
-                    has_must_or_filter = true;
                     let prio = must_clause_priority(item);
-                    let sub = compile_clause_inner(item, true, has_conjunction, hl, ctx)?;
+                    let sub = compile_clause(
+                        item,
+                        ClauseContext {
+                            mode: ClauseMode::Filter,
+                            ..required
+                        },
+                        hl,
+                        ctx,
+                    )?;
                     must_clauses.push((prio, Box::new(ConstScoreQuery::new(sub, 0.0))));
                 }
             }
             "must_not" => {
                 for item in clause_list(v) {
                     let mut dummy_hl = HighlightSpec::default();
-                    let sub = compile_clause_inner(item, true, false, &mut dummy_hl, ctx)?;
+                    let sub =
+                        compile_clause(item, ClauseMode::Filter.standalone(), &mut dummy_hl, ctx)?;
                     must_not_clauses.push((Occur::MustNot, sub));
                 }
             }
@@ -355,7 +381,7 @@ fn compile_bool(
                 for item in clause_list(v) {
                     should_clauses.push((
                         Occur::Should,
-                        compile_clause_inner(item, filter_context, false, hl, ctx)?,
+                        compile_clause(item, mode.standalone(), hl, ctx)?,
                     ));
                 }
             }
@@ -428,7 +454,7 @@ fn compile_bool(
 fn compile_term(
     val: &Value,
     schema: &CompiledSchema,
-    filter_context: bool,
+    mode: ClauseMode,
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
     let (field_name, raw_v) = single_entry(val, "term")?;
@@ -446,26 +472,18 @@ fn compile_term(
         return Ok(Box::new(EmptyQuery));
     };
 
-    if !filter_context {
+    if mode == ClauseMode::Scoring {
         if let Some(s) = value_as_string(term_val) {
             hl.add_term(field_name, s.to_lowercase());
         }
     }
 
-    let opt = if filter_context {
-        IndexRecordOption::Basic
-    } else {
-        IndexRecordOption::WithFreqs
-    };
+    let opt = mode.record_option();
     let q: Box<dyn Query> = Box::new(TermQuery::new(term, opt));
     Ok(apply_boost(q, boost))
 }
 
-fn compile_terms(
-    val: &Value,
-    schema: &CompiledSchema,
-    _filter_context: bool,
-) -> Result<Box<dyn Query>> {
+fn compile_terms(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
     let obj = val
         .as_object()
         .ok_or_else(|| AppError::Invalid("terms query must be an object".into()))?;
@@ -537,7 +555,7 @@ fn compile_exists(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>
 fn compile_prefix(
     val: &Value,
     schema: &CompiledSchema,
-    filter_context: bool,
+    mode: ClauseMode,
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
     let (field_name, raw_v) = single_entry(val, "prefix")?;
@@ -569,7 +587,7 @@ fn compile_prefix(
         prefix = prefix.to_lowercase();
     }
 
-    if !filter_context {
+    if mode == ClauseMode::Scoring {
         hl.add_prefix(field_name, prefix.to_lowercase());
     }
 
@@ -585,11 +603,7 @@ fn compile_prefix(
     Ok(apply_boost(q, boost))
 }
 
-fn compile_wildcard(
-    val: &Value,
-    schema: &CompiledSchema,
-    _filter_context: bool,
-) -> Result<Box<dyn Query>> {
+fn compile_wildcard(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
     let (field_name, raw_v) = single_entry(val, "wildcard")?;
     let (mut raw_pat, case_insensitive, boost) = if let Some(obj) = raw_v.as_object() {
         let p = obj
@@ -660,8 +674,7 @@ fn compile_match(
     val: &Value,
     schema: &CompiledSchema,
     index: &Index,
-    filter_context: bool,
-    in_conjunction: bool,
+    clause: ClauseContext,
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
     let (field_name, raw_v) = single_entry(val, "match")?;
@@ -670,8 +683,7 @@ fn compile_match(
         MatchOptions::parse(raw_v)?,
         schema,
         index,
-        filter_context,
-        in_conjunction,
+        clause,
         hl,
     )
 }
@@ -681,8 +693,7 @@ fn compile_match_field(
     options: MatchOptions<'_>,
     schema: &CompiledSchema,
     index: &Index,
-    filter_context: bool,
-    in_conjunction: bool,
+    clause: ClauseContext,
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
     let MatchOptions {
@@ -725,11 +736,7 @@ fn compile_match_field(
         Some(value) => Fuzziness::try_from(value)?,
         None => Fuzziness::Exact,
     };
-    let rec_opt = if filter_context {
-        IndexRecordOption::Basic
-    } else {
-        IndexRecordOption::WithFreqs
-    };
+    let rec_opt = clause.mode.record_option();
     let token_query = |word: &str| -> Box<dyn Query> {
         let term = Term::from_field_text(handle, word);
         match fuzziness.distance(word) {
@@ -743,7 +750,7 @@ fn compile_match_field(
         parse_min_should_match(min_should_raw, tokens.len(), false)?
     };
     // AUTO can still produce an exact union when every token is short.
-    let use_seekable_union = in_conjunction
+    let use_seekable_union = clause.in_conjunction
         && !operator_and
         && min_should <= 1
         && (2..=32).contains(&tokens.len())
@@ -777,7 +784,7 @@ fn compile_match_field(
         apply_boost(Box::new(boolean), boost)
     };
 
-    if !filter_context {
+    if clause.mode == ClauseMode::Scoring {
         hl.add_terms(field_name, tokens.into_iter().map(|(_, word)| word));
     }
     Ok(query)
@@ -825,7 +832,7 @@ fn compile_phrase_field(
     options: PhraseOptions<'_>,
     schema: &CompiledSchema,
     index: &Index,
-    filter_context: bool,
+    mode: ClauseMode,
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
     let PhraseOptions {
@@ -848,7 +855,7 @@ fn compile_phrase_field(
     }
 
     let query = phrase_query(handle, &tokens, slop, max_expansions);
-    if !filter_context {
+    if mode == ClauseMode::Scoring {
         hl.add_analyzed_phrase(field_name, tokens, slop, max_expansions.is_some());
     }
     Ok(apply_boost(query, boost))
@@ -895,7 +902,7 @@ fn compile_multi_match(
     val: &Value,
     schema: &CompiledSchema,
     index: &Index,
-    filter_context: bool,
+    clause_mode: ClauseMode,
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
     let obj = val
@@ -968,7 +975,7 @@ fn compile_multi_match(
                 PhraseOptions { boost, ..phrase },
                 schema,
                 index,
-                filter_context,
+                clause_mode,
                 hl,
             )?,
             MultiMatchType::BestFields | MultiMatchType::MostFields => compile_match_field(
@@ -976,8 +983,7 @@ fn compile_multi_match(
                 MatchOptions { boost, ..options },
                 schema,
                 index,
-                filter_context,
-                false,
+                clause_mode.standalone(),
                 hl,
             )?,
         };
@@ -1023,7 +1029,7 @@ fn compile_intervals(
     val: &Value,
     schema: &CompiledSchema,
     index: &Index,
-    filter_context: bool,
+    mode: ClauseMode,
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
     let obj = val
@@ -1089,14 +1095,14 @@ fn compile_intervals(
 
         if tokens.len() == 1 || (ordered && max_gaps == Some(0)) {
             let query = phrase_query(handle, &tokens, 0, None);
-            if !filter_context {
+            if mode == ClauseMode::Scoring {
                 hl.add_analyzed_phrase(field_name, tokens, 0, false);
             }
             return Ok(apply_boost(query, Some(boost)));
         }
 
         let leaves = tokens.iter().map(exact_leaf).collect();
-        if !filter_context {
+        if mode == ClauseMode::Scoring {
             hl.add_terms(field_name, tokens.into_iter().map(|(_, word)| word));
         }
         return Ok(Box::new(IntervalsQuery::new(
@@ -1111,7 +1117,7 @@ fn compile_intervals(
             .ok_or_else(|| AppError::Invalid("intervals.prefix requires 'prefix'".into()))?
             .to_lowercase();
         let pattern = format!("{}.*", escape_regex(&p));
-        if !filter_context {
+        if mode == ClauseMode::Scoring {
             hl.add_prefix(field_name, p);
         }
         let q: Box<dyn Query> = Box::new(
@@ -1155,7 +1161,7 @@ fn compile_intervals(
                     return Ok(Box::new(EmptyQuery));
                 }
                 leaves.extend(tokens.iter().map(exact_leaf));
-                if !filter_context {
+                if mode == ClauseMode::Scoring {
                     hl.add_terms(field_name, tokens.into_iter().map(|(_, word)| word));
                 }
             } else if let Some(p) = item_obj.get("prefix").and_then(|v| v.as_object()) {
@@ -1168,7 +1174,7 @@ fn compile_intervals(
                     .get("max_expansions")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(128) as usize;
-                if !filter_context {
+                if mode == ClauseMode::Scoring {
                     hl.add_prefix(field_name, pref.clone());
                 }
                 leaves.push(IntervalLeafTerm::Prefix {
@@ -1198,19 +1204,18 @@ fn compile_intervals(
 
 fn compile_nested(
     val: &Value,
-    filter_context: bool,
-    in_conjunction: bool,
+    clause: ClauseContext,
     hl: &mut HighlightSpec,
     ctx: CompileContext<'_>,
 ) -> Result<Box<dyn Query>> {
-    // Nested objects are flattened into parent dotted fields (matching blevecloud & modeledge-go).
+    // Nested objects are indexed as dotted fields on the parent document.
     let obj = val
         .as_object()
         .ok_or_else(|| AppError::Invalid("nested query must be an object".into()))?;
     let inner = obj
         .get("query")
         .ok_or_else(|| AppError::Invalid("nested query requires 'query'".into()))?;
-    compile_clause_inner(inner, filter_context, in_conjunction, hl, ctx)
+    compile_clause(inner, clause, hl, ctx)
 }
 
 pub(crate) fn build_exact_term(
@@ -1271,8 +1276,9 @@ pub(crate) fn build_exact_term(
             Ok(Some(Term::from_field_bool(handle, b)))
         }
         FieldKind::Date => {
-            let dt: DateTime = parse_date_value(val, false)
-                .ok_or_else(|| AppError::Invalid(format!("invalid date term for '{field_name}': {val}")))?;
+            let dt: DateTime = parse_date_at(val, DayBoundary::Start).ok_or_else(|| {
+                AppError::Invalid(format!("invalid date term for '{field_name}': {val}"))
+            })?;
             Ok(Some(Term::from_field_date(handle, dt)))
         }
     }
@@ -1461,26 +1467,30 @@ mod tests {
         let schema = CompiledSchema::from_es_definition(None, Some(&mappings))?;
         let index = Index::create_in_ram(schema.tantivy_schema.clone());
         crate::engine::schema::register_analyzers(&index);
-        let compile = |raw: Value, in_conjunction| {
+        let compile = |raw: Value, clause| {
             compile_match_field(
                 "body",
                 MatchOptions::parse(&raw)?,
                 &schema,
                 &index,
-                false,
-                in_conjunction,
+                clause,
                 &mut HighlightSpec::default(),
             )
         };
 
-        assert!(compile(json!("net income"), false)?.is::<BooleanQuery>());
+        let standalone = ClauseMode::Scoring.standalone();
+        let required = ClauseContext {
+            in_conjunction: true,
+            ..standalone
+        };
+        assert!(compile(json!("net income"), standalone)?.is::<BooleanQuery>());
         for raw in [
             json!("net income"),
             json!("tax ".repeat(32)),
             json!({"query": "US EU", "fuzziness": "AUTO"}),
             json!({"query": "net income", "minimum_should_match": "50%"}),
         ] {
-            assert!(compile(raw, true)?.is::<SeekableTermUnionQuery>());
+            assert!(compile(raw, required)?.is::<SeekableTermUnionQuery>());
         }
         for raw in [
             json!("tax ".repeat(33)),
@@ -1489,14 +1499,14 @@ mod tests {
             json!({"query": "net income", "minimum_should_match": 2}),
             json!({"query": "net income", "operator": "and", "minimum_should_match": -1}),
         ] {
-            assert!(compile(raw, true)?.is::<BooleanQuery>());
+            assert!(compile(raw, required)?.is::<BooleanQuery>());
         }
         let single = json!({"query": "risk", "minimum_should_match": -1});
-        assert!(compile(single, true)?.is::<TermQuery>());
+        assert!(compile(single, required)?.is::<TermQuery>());
         let impossible = json!({"query": "net income", "minimum_should_match": 3});
-        assert!(compile(impossible, true)?.is::<EmptyQuery>());
+        assert!(compile(impossible, required)?.is::<EmptyQuery>());
         let invalid = json!({"query": "net income", "minimum_should_match": -1});
-        assert!(compile(invalid, true).is_err());
+        assert!(compile(invalid, required).is_err());
         Ok(())
     }
 
