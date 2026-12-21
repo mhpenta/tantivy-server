@@ -41,6 +41,17 @@ use crate::error::{AppError, Result};
 
 const STAGING_PREFIX: &str = ".creating-";
 const DELETING_PREFIX: &str = ".deleting-";
+const ROLLBACK_PREFIX: &str = ".rollback-";
+
+// Index::open_in_dir only parses meta.json. Load the segment files as well,
+// even if this snapshot will stay closed after installation.
+fn validate_snapshot_files(dir: &Path) -> Result<()> {
+    Index::open_in_dir(dir)?
+        .reader_builder()
+        .reload_policy(tantivy::ReloadPolicy::Manual)
+        .try_into()?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct CreateIndexRequest {
@@ -75,6 +86,8 @@ impl Engine {
         let mut indexes = BTreeMap::new();
         let mut aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
+        let mut dirs = Vec::new();
+        let mut rollbacks = BTreeMap::new();
         for entry in fs::read_dir(&root_dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -82,19 +95,67 @@ impl Engine {
                 continue;
             }
             let fname = entry.file_name().to_string_lossy().to_string();
+            // Older restores shared a prefix with deleted indexes named
+            // "rollback-*". Check the persisted name before recovering one.
+            if let Some(suffix) = fname
+                .strip_prefix(ROLLBACK_PREFIX)
+                .or_else(|| fname.strip_prefix(".deleting-rollback-"))
+            {
+                if !path.join(META_FILE_NAME).try_exists()? {
+                    continue;
+                }
+                let name = index::load_metadata(&path)?.name;
+                validate_index_name(&name)?;
+                if suffix.starts_with(&format!("{name}-")) {
+                    rollbacks.entry(name).or_insert_with(Vec::new).push(path);
+                    continue;
+                }
+                if fname.starts_with(ROLLBACK_PREFIX) {
+                    continue;
+                }
+            }
             if fname.starts_with(STAGING_PREFIX) || fname.starts_with(DELETING_PREFIX) {
                 let _ = fs::remove_dir_all(&path);
                 continue;
             }
-            if !path.join(META_FILE_NAME).exists() {
+            if path.join(META_FILE_NAME).try_exists()? {
+                dirs.push(path);
+            }
+        }
+
+        // Finish enumeration before renaming so each recovered index opens once.
+        for (name, backups) in &mut rollbacks {
+            let live = root_dir.join(name);
+            if live.try_exists()? {
                 continue;
             }
+            let [backup] = backups.as_slice() else {
+                return Err(AppError::Internal(format!(
+                    "multiple rollback copies for '{name}'"
+                )));
+            };
+            fs::rename(backup, &live)?;
+            backups.clear();
+            dirs.push(live);
+        }
+
+        for path in dirs {
             let managed = ManagedIndex::load_from_dir(path, writer_cfg.clone())?;
             let name = managed.name.clone();
             // Collect aliases directly from persisted metadata on disk before async context.
             let meta = crate::engine::index::load_metadata(&managed.dir)?;
             for alias in meta.aliases {
                 aliases.entry(alias).or_default().insert(name.clone());
+            }
+            if let Some(backups) = rollbacks.remove(&name) {
+                // A previous server may have installed an unchecked closed
+                // snapshot before it crashed. Preserve its fallback on error.
+                if meta.closed && !backups.is_empty() {
+                    validate_snapshot_files(&managed.dir)?;
+                }
+                for backup in backups {
+                    let _ = fs::remove_dir_all(backup);
+                }
             }
             indexes.insert(name, Arc::new(managed));
         }
@@ -233,30 +294,32 @@ impl Engine {
     }
 
     pub async fn delete_index(&self, name: &str) -> Result<()> {
+        let managed = self.lookup_index(name).await?;
+        let paused = managed.pause().await?;
         let mut indexes = self.indexes.write().await;
-        let mut aliases_map = self.aliases.write().await;
-
-        let Some(managed) = indexes.remove(name) else {
+        if !indexes
+            .get(name)
+            .is_some_and(|idx| Arc::ptr_eq(idx, &managed))
+        {
             return Err(AppError::IndexNotFound(name.to_string()));
-        };
-
+        }
+        let mut aliases_map = self.aliases.write().await;
+        let tombstone = self
+            .root_dir
+            .join(format!("{DELETING_PREFIX}{}-{}", name, Uuid::new_v4()));
+        if managed.dir.try_exists()? {
+            fs::rename(&managed.dir, &tombstone)?;
+        }
+        paused.retire();
+        indexes.remove(name);
         for targets in aliases_map.values_mut() {
             targets.remove(name);
         }
         aliases_map.retain(|_, v| !v.is_empty());
-
+        self.scrolls.close_for_index(name);
         drop(aliases_map);
         drop(indexes);
-
-        self.scrolls.close_for_index(name);
-        managed.shutdown().await?;
-        let tombstone = self
-            .root_dir
-            .join(format!("{DELETING_PREFIX}{}-{}", name, Uuid::new_v4()));
-        if managed.dir.exists() {
-            fs::rename(&managed.dir, &tombstone)?;
-            let _ = fs::remove_dir_all(&tombstone);
-        }
+        let _ = fs::remove_dir_all(&tombstone);
         tracing::info!(index = %name, "index deleted");
         Ok(())
     }
@@ -267,9 +330,14 @@ impl Engine {
             .into_iter()
             .next()
             .ok_or_else(|| AppError::IndexNotFound(name.to_string()))?;
-        let indexes = self.indexes.read().await;
-        indexes
-            .get(&target)
+        self.lookup_index(&target).await
+    }
+
+    async fn lookup_index(&self, name: &str) -> Result<Arc<ManagedIndex>> {
+        self.indexes
+            .read()
+            .await
+            .get(name)
             .cloned()
             .ok_or_else(|| AppError::IndexNotFound(name.to_string()))
     }
@@ -281,7 +349,16 @@ impl Engine {
     pub async fn resolve_index_names(&self, names: &[String]) -> Result<Vec<String>> {
         let indexes = self.indexes.read().await;
         let aliases = self.aliases.read().await;
+        Self::resolve_names(&indexes, &aliases, names)
+    }
 
+    // Resolve against one view of the registry. Reacquiring a read lock here
+    // would queue behind a writer waiting for our first read guard.
+    fn resolve_names(
+        indexes: &BTreeMap<String, Arc<ManagedIndex>>,
+        aliases: &BTreeMap<String, BTreeSet<String>>,
+        names: &[String],
+    ) -> Result<Vec<String>> {
         if names.is_empty() || (names.len() == 1 && (names[0] == "_all" || names[0] == "*")) {
             return Ok(indexes.keys().cloned().collect());
         }
@@ -323,14 +400,7 @@ impl Engine {
     }
 
     pub async fn snapshot_copy(&self, name: &str, dest_dir: &Path) -> Result<IndexInfo> {
-        let managed = {
-            let guard = self.indexes.read().await;
-            guard
-                .get(name)
-                .cloned()
-                .ok_or_else(|| AppError::IndexNotFound(name.to_string()))?
-        };
-        managed.snapshot_copy(dest_dir).await
+        self.lookup_index(name).await?.snapshot_copy(dest_dir).await
     }
 
     pub async fn restore_index(&self, name: &str, source_dir: &Path) -> Result<()> {
@@ -341,68 +411,70 @@ impl Engine {
             )));
         }
 
-        // Stage onto the same filesystem as root_dir so final swap is an atomic rename.
-        let staged_dir = self
-            .root_dir
-            .join(format!("{STAGING_PREFIX}restore-{name}-{}", Uuid::new_v4()));
-        let src_owned = source_dir.to_path_buf();
-        let staged_clone = staged_dir.clone();
-        tokio::task::spawn_blocking(move || crate::engine::index::copy_index_dir(&src_owned, &staged_clone))
-            .await
-            .map_err(|e| AppError::Internal(format!("restore copy panicked: {e}")))??;
+        // Keep staging and the final rename on the same filesystem. The guard
+        // travels with the copy, so even an abandoned copy cleans up its files.
+        let root = self.root_dir.clone();
+        let source = source_dir.to_owned();
+        let stage = tokio::task::spawn_blocking(move || -> Result<_> {
+            let stage = tempfile::Builder::new()
+                .prefix(&format!("{STAGING_PREFIX}restore-"))
+                .tempdir_in(root)?;
+            crate::engine::index::copy_index_dir(&source, stage.path())?;
+            validate_snapshot_files(stage.path())?;
+            Ok(stage)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("restore copy panicked: {e}")))??;
 
-        let mut meta = match crate::engine::index::load_metadata(&staged_dir) {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&staged_dir);
-                return Err(e);
-            }
-        };
+        let mut meta = crate::engine::index::load_metadata(stage.path())?;
         meta.name = name.to_string();
-        if let Err(e) = save_metadata(&staged_dir, &meta) {
-            let _ = fs::remove_dir_all(&staged_dir);
-            return Err(e);
-        }
+        save_metadata(stage.path(), &meta)?;
 
+        let existing = self.indexes.read().await.get(name).cloned();
+        let previous = match &existing {
+            Some(prev) => Some(prev.pause().await?),
+            None => None,
+        };
         let mut indexes = self.indexes.write().await;
+        match (&existing, indexes.get(name)) {
+            (None, None) => {}
+            (Some(old), Some(current)) if Arc::ptr_eq(old, current) => {}
+            _ => {
+                return Err(AppError::Conflict(format!(
+                    "index '{name}' changed during restore"
+                )))
+            }
+        }
         let mut aliases_map = self.aliases.write().await;
-        self.scrolls.close_for_index(name);
-
         let target_dir = self.root_dir.join(name);
         let rollback_dir = self
             .root_dir
-            .join(format!("{DELETING_PREFIX}rollback-{name}-{}", Uuid::new_v4()));
+            .join(format!("{ROLLBACK_PREFIX}{name}-{}", Uuid::new_v4()));
 
-        let prev_managed = indexes.remove(name);
-        if let Some(prev) = &prev_managed {
-            let _ = prev.shutdown().await;
-        }
-        let had_existing_dir = target_dir.exists();
+        // Leave the original registry entry intact until the new reader and
+        // writer are usable. There are no awaits during the directory swap.
+        self.scrolls.close_for_index(name);
+        let had_existing_dir = target_dir.try_exists()?;
         if had_existing_dir {
-            if let Err(e) = fs::rename(&target_dir, &rollback_dir) {
-                let _ = fs::remove_dir_all(&staged_dir);
-                if let Some(prev) = prev_managed {
-                    let _ = prev.open().await;
-                    indexes.insert(name.to_string(), prev);
-                }
-                return Err(AppError::from(e));
+            fs::rename(&target_dir, &rollback_dir)?;
+        }
+        if let Err(error) = fs::rename(stage.path(), &target_dir) {
+            if had_existing_dir {
+                fs::rename(&rollback_dir, &target_dir)?;
             }
+            return Err(error.into());
         }
 
-        if let Err(e) = fs::rename(&staged_dir, &target_dir) {
-            let _ = fs::remove_dir_all(&staged_dir);
-            if had_existing_dir && rollback_dir.exists() {
-                let _ = fs::rename(&rollback_dir, &target_dir);
-            }
-            if let Some(prev) = prev_managed {
-                let _ = prev.open().await;
-                indexes.insert(name.to_string(), prev);
-            }
-            return Err(AppError::from(e));
-        }
-
-        match ManagedIndex::load_from_dir(target_dir.clone(), self.writer_cfg.clone()) {
+        let writer_cfg = self.writer_cfg.clone();
+        let loaded = std::panic::catch_unwind(|| {
+            ManagedIndex::load_from_dir(target_dir.clone(), writer_cfg)
+        })
+        .unwrap_or_else(|_| Err(AppError::Internal("restored index failed to open".into())));
+        match loaded {
             Ok(loaded) => {
+                if let Some(prev) = previous {
+                    prev.retire();
+                }
                 // Rebuild alias entries for this index.
                 for targets in aliases_map.values_mut() {
                     targets.remove(name);
@@ -417,21 +489,20 @@ impl Engine {
                 }
                 aliases_map.retain(|_, v| !v.is_empty());
                 indexes.insert(name.to_string(), Arc::new(loaded));
-                if rollback_dir.exists() {
-                    let _ = fs::remove_dir_all(&rollback_dir);
+                drop(aliases_map);
+                drop(indexes);
+                if had_existing_dir {
+                    if let Err(error) = fs::remove_dir_all(&rollback_dir) {
+                        tracing::warn!(%error, dir = %rollback_dir.display(), "rollback directory cleanup failed");
+                    }
                 }
                 tracing::info!(index = %name, "index restored from snapshot");
                 Ok(())
             }
             Err(e) => {
-                let _ = fs::remove_dir_all(&target_dir);
-                if had_existing_dir && rollback_dir.exists() {
-                    let _ = fs::rename(&rollback_dir, &target_dir);
-                    if let Ok(restored_old) =
-                        ManagedIndex::load_from_dir(target_dir, self.writer_cfg.clone())
-                    {
-                        indexes.insert(name.to_string(), Arc::new(restored_old));
-                    }
+                fs::rename(&target_dir, stage.path())?;
+                if had_existing_dir {
+                    fs::rename(&rollback_dir, &target_dir)?;
                 }
                 Err(e)
             }
@@ -439,37 +510,37 @@ impl Engine {
     }
 
     pub async fn update_aliases(&self, ops: Vec<AliasOp>) -> Result<()> {
+        // Delete and restore hold the index state before updating the registry.
+        // Use that order here too, locking multiple indexes in name order.
+        let names: BTreeSet<_> = ops
+            .iter()
+            .map(|op| match op {
+                AliasOp::Add { index, .. } | AliasOp::Remove { index, .. } => index,
+            })
+            .collect();
+        let mut locked = Vec::with_capacity(names.len());
+        for name in names {
+            let idx = self.lookup_index(name).await?;
+            let state = idx.writable_state().await?;
+            locked.push((idx, state));
+        }
         let indexes = self.indexes.read().await;
-        let mut aliases_map = self.aliases.write().await;
-
-        // Validate all ops first.
         for op in &ops {
-            match op {
-                AliasOp::Add { index, alias } => {
-                    validate_index_name(alias)?;
-                    if !indexes.contains_key(index) {
-                        return Err(AppError::IndexNotFound(index.clone()));
-                    }
-                    if indexes.contains_key(alias) {
-                        return Err(AppError::Invalid(format!(
-                            "alias '{alias}' conflicts with existing index"
-                        )));
-                    }
-                }
-                AliasOp::Remove { index, .. } => {
-                    if !indexes.contains_key(index) {
-                        return Err(AppError::IndexNotFound(index.clone()));
-                    }
+            if let AliasOp::Add { alias, .. } = op {
+                validate_index_name(alias)?;
+                if indexes.contains_key(alias) {
+                    return Err(AppError::Invalid(format!(
+                        "alias '{alias}' conflicts with existing index"
+                    )));
                 }
             }
         }
 
-        let mut touched_indexes = BTreeSet::new();
+        let mut aliases_map = self.aliases.write().await;
         for op in ops {
             match op {
                 AliasOp::Add { index, alias } => {
-                    aliases_map.entry(alias).or_default().insert(index.clone());
-                    touched_indexes.insert(index);
+                    aliases_map.entry(alias).or_default().insert(index);
                 }
                 AliasOp::Remove { index, alias } => {
                     if let Some(set) = aliases_map.get_mut(&alias) {
@@ -478,25 +549,17 @@ impl Engine {
                             aliases_map.remove(&alias);
                         }
                     }
-                    touched_indexes.insert(index);
                 }
             }
         }
 
-        for idx_name in touched_indexes {
-            if let Some(handle) = indexes.get(&idx_name) {
-                let idx_aliases: Vec<String> = aliases_map
-                    .iter()
-                    .filter_map(|(a, set)| {
-                        if set.contains(&idx_name) {
-                            Some(a.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                handle.set_aliases(idx_aliases).await?;
-            }
+        for (idx, mut state) in locked {
+            let aliases = aliases_map
+                .iter()
+                .filter(|(_, set)| set.contains(&idx.name))
+                .map(|(a, _)| a.clone())
+                .collect();
+            state.set_aliases(&idx.dir, aliases)?;
         }
         Ok(())
     }
@@ -508,26 +571,32 @@ impl Engine {
     ) -> Result<Map<String, Value>> {
         let indexes = self.indexes.read().await;
         let target_indexes: Vec<String> = match index_filter {
-            Some(f) if !f.is_empty() => self.resolve_index_names(f).await?,
+            Some(f) if !f.is_empty() => {
+                let aliases = self.aliases.read().await;
+                Self::resolve_names(&indexes, &aliases, f)?
+            }
             _ => indexes.keys().cloned().collect(),
         };
 
+        let handles: Vec<_> = target_indexes
+            .iter()
+            .filter_map(|name| indexes.get(name).cloned())
+            .collect();
+        drop(indexes);
         let mut out = Map::new();
-        for name in target_indexes {
-            if let Some(h) = indexes.get(&name) {
-                let mut alias_obj = Map::new();
-                for a in h.aliases().await {
-                    let include = match alias_filter {
-                        Some(af) if !af.is_empty() => af.iter().any(|x| x == "*" || x == &a),
-                        _ => true,
-                    };
-                    if include {
-                        alias_obj.insert(a, json!({}));
-                    }
+        for h in handles {
+            let mut alias_obj = Map::new();
+            for a in h.aliases().await {
+                let include = match alias_filter {
+                    Some(af) if !af.is_empty() => af.iter().any(|x| x == "*" || x == &a),
+                    _ => true,
+                };
+                if include {
+                    alias_obj.insert(a, json!({}));
                 }
-                if alias_filter.is_none() || !alias_obj.is_empty() {
-                    out.insert(name, json!({ "aliases": alias_obj }));
-                }
+            }
+            if alias_filter.is_none() || !alias_obj.is_empty() {
+                out.insert(h.name.clone(), json!({ "aliases": alias_obj }));
             }
         }
 
@@ -702,7 +771,7 @@ impl Engine {
                 min_score.is_some() || query_needs_scoring_for_filter(query_val);
             let mut pinned_shards = Vec::with_capacity(handles.len());
             for h in &handles {
-                let (searcher, index, fast_field_cache) = h.searcher_index_and_cache().await?;
+                let (searcher, index, fast_field_cache, lifetime) = h.pin_for_scroll().await?;
                 let compiled = match query_val {
                     Some(q) => compile_es_query_with_cache(
                         q,
@@ -725,6 +794,7 @@ impl Engine {
                     None => vec![SortSpec::Score { desc: true }],
                 };
                 pinned_shards.push(PinnedScrollShard {
+                    lifetime,
                     index_name: h.name.clone(),
                     searcher,
                     schema: Arc::clone(&h.schema),

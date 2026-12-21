@@ -431,7 +431,7 @@ async fn auth_group_commit_lifecycle_and_track_total_hits_false() {
         group_commit_window_ms: 5,
     };
     cfg.auth.enabled = true;
-    cfg.auth.api_keys = vec!["secret-token".to_string()];
+    cfg.auth.api_keys = vec!["secondary".to_string(), "secret-token".to_string()];
 
     let engine = Arc::new(Engine::open(cfg.data.clone(), cfg.writer.clone()).unwrap());
     let app = build_router(AppState {
@@ -445,6 +445,21 @@ async fn auth_group_commit_lifecycle_and_track_total_hits_false() {
     // Unauthorized request rejected with 401
     let (status, _, _) = send_json(&app, Method::GET, "/_health", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    for (header, expected) in [
+        ("ApiKey secondary", StatusCode::OK),
+        ("Bearer secret-token", StatusCode::OK),
+        ("ApiKey secret-tokeN", StatusCode::UNAUTHORIZED),
+        ("Bearer secret", StatusCode::UNAUTHORIZED),
+        ("Bearer ", StatusCode::UNAUTHORIZED),
+        ("Basic secondary", StatusCode::UNAUTHORIZED),
+    ] {
+        let req = Request::get("/_live")
+            .header("authorization", header)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), expected);
+    }
 
     // Helper for authenticated requests
     let send_auth = |method: Method, uri: &'static str, body: Option<Value>| {

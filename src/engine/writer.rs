@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tantivy::query::Query;
@@ -58,13 +59,14 @@ struct WriteBatchRequest {
 enum ActorMessage {
     Write(WriteBatchRequest),
     Flush(oneshot::Sender<Result<()>>),
-    Shutdown(oneshot::Sender<Result<()>>),
+    Shutdown,
 }
 
 /// Async handle to an index's dedicated group-commit `IndexWriter` actor.
 #[derive(Clone)]
 pub struct GroupCommitWriter {
     tx: mpsc::Sender<ActorMessage>,
+    worker: Arc<Mutex<Option<JoinHandle<Result<()>>>>>,
 }
 
 impl GroupCommitWriter {
@@ -81,7 +83,7 @@ impl GroupCommitWriter {
 
         // Spawn a dedicated OS thread for the blocking Tantivy IndexWriter so commits
         // never starve Tokio async worker threads.
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("tantivy-writer".to_string())
             .spawn(move || {
                 run_writer_loop(
@@ -91,11 +93,14 @@ impl GroupCommitWriter {
                     rx,
                     commit_interval,
                     group_window,
-                );
+                )
             })
             .map_err(|e| AppError::Internal(format!("spawn writer thread: {e}")))?;
 
-        Ok(Self { tx })
+        Ok(Self {
+            tx,
+            worker: Arc::new(Mutex::new(Some(worker))),
+        })
     }
 
     pub async fn apply(&self, ops: Vec<WriteOp>, refresh: RefreshPolicy) -> Result<()> {
@@ -125,11 +130,27 @@ impl GroupCommitWriter {
     }
 
     pub async fn shutdown(&self) -> Result<()> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self.tx.send(ActorMessage::Shutdown(reply_tx)).await.is_err() {
+        let writer = self.clone();
+        tokio::task::spawn_blocking(move || writer.shutdown_blocking())
+            .await
+            .map_err(|e| AppError::Internal(format!("writer shutdown failed: {e}")))?
+    }
+
+    pub(super) fn shutdown_blocking(&self) -> Result<()> {
+        // Joining is the shutdown acknowledgement. A closed channel or worker
+        // panic must not be mistaken for a successful final commit.
+        let mut guard = self
+            .worker
+            .lock()
+            .map_err(|_| AppError::Internal("writer shutdown lock poisoned".into()))?;
+        let Some(worker) = guard.take() else {
             return Ok(());
-        }
-        reply_rx.await.unwrap_or(Ok(()))
+        };
+        let sent = self.tx.blocking_send(ActorMessage::Shutdown);
+        worker
+            .join()
+            .map_err(|_| AppError::Internal("index writer panicked".into()))??;
+        sent.map_err(|_| AppError::Internal("index writer exited before shutdown".into()))
     }
 }
 
@@ -140,7 +161,7 @@ fn run_writer_loop(
     mut rx: mpsc::Receiver<ActorMessage>,
     commit_interval: Duration,
     group_window: Duration,
-) {
+) -> Result<()> {
     let mut dirty = false;
     let mut last_commit = Instant::now();
     let mut waiters: Vec<oneshot::Sender<Result<()>>> = Vec::new();
@@ -150,8 +171,8 @@ fn run_writer_loop(
         let msg = if dirty {
             let remaining = commit_interval.saturating_sub(last_commit.elapsed());
             if remaining.is_zero() {
-                commit_and_notify(&mut writer, &reader, &fast_field_cache, &mut waiters);
-                dirty = false;
+                dirty = commit_and_notify(&mut writer, &reader, &fast_field_cache, &mut waiters)
+                    .is_err();
                 last_commit = Instant::now();
                 continue;
             }
@@ -168,14 +189,11 @@ fn run_writer_loop(
         };
 
         let Some(first_msg) = msg else {
-            if dirty {
-                commit_and_notify(&mut writer, &reader, &fast_field_cache, &mut waiters);
-            }
             break;
         };
 
         let mut need_commit = false;
-        let mut shutdown_reply: Option<oneshot::Sender<Result<()>>> = None;
+        let mut shutdown = false;
 
         process_message(
             first_msg,
@@ -183,12 +201,12 @@ fn run_writer_loop(
             &mut dirty,
             &mut need_commit,
             &mut waiters,
-            &mut shutdown_reply,
+            &mut shutdown,
         );
 
         // Group-commit coalescing: if we're about to commit, drain any other queued
         // requests arriving within `group_window` so concurrent writes share one fsync.
-        if need_commit && shutdown_reply.is_none() && !group_window.is_zero() {
+        if need_commit && !shutdown && !group_window.is_zero() {
             let deadline = Instant::now() + group_window;
             loop {
                 match rx.try_recv() {
@@ -199,9 +217,9 @@ fn run_writer_loop(
                             &mut dirty,
                             &mut need_commit,
                             &mut waiters,
-                            &mut shutdown_reply,
+                            &mut shutdown,
                         );
-                        if shutdown_reply.is_some() {
+                        if shutdown {
                             break;
                         }
                     }
@@ -216,7 +234,7 @@ fn run_writer_loop(
             }
         } else {
             // Drain immediately available messages without sleeping.
-            while shutdown_reply.is_none() {
+            while !shutdown {
                 match rx.try_recv() {
                     Ok(next) => {
                         process_message(
@@ -225,7 +243,7 @@ fn run_writer_loop(
                             &mut dirty,
                             &mut need_commit,
                             &mut waiters,
-                            &mut shutdown_reply,
+                            &mut shutdown,
                         );
                     }
                     Err(_) => break,
@@ -233,21 +251,24 @@ fn run_writer_loop(
             }
         }
 
-        if need_commit || shutdown_reply.is_some() {
-            if dirty || !waiters.is_empty() {
-                commit_and_notify(&mut writer, &reader, &fast_field_cache, &mut waiters);
-                dirty = false;
-                last_commit = Instant::now();
-            }
-            if let Some(reply) = shutdown_reply {
-                let res = writer
-                    .wait_merging_threads()
-                    .map_err(|e| AppError::Internal(format!("wait merging threads: {e}")));
-                let _ = reply.send(res);
-                break;
-            }
+        if shutdown {
+            break;
+        }
+        if need_commit {
+            dirty =
+                commit_and_notify(&mut writer, &reader, &fast_field_cache, &mut waiters).is_err();
+            last_commit = Instant::now();
         }
     }
+
+    // Explicit shutdown and last-sender disconnect use the same finalization.
+    let commit = if dirty || !waiters.is_empty() {
+        commit_and_notify(&mut writer, &reader, &fast_field_cache, &mut waiters)
+    } else {
+        Ok(())
+    };
+    let merges = writer.wait_merging_threads().map_err(AppError::from);
+    commit.and(merges)
 }
 
 fn process_message(
@@ -256,7 +277,7 @@ fn process_message(
     dirty: &mut bool,
     need_commit: &mut bool,
     waiters: &mut Vec<oneshot::Sender<Result<()>>>,
-    shutdown_reply: &mut Option<oneshot::Sender<Result<()>>>,
+    shutdown: &mut bool,
 ) {
     match msg {
         ActorMessage::Write(req) => {
@@ -302,9 +323,7 @@ fn process_message(
             *need_commit = true;
             waiters.push(reply);
         }
-        ActorMessage::Shutdown(reply) => {
-            *shutdown_reply = Some(reply);
-        }
+        ActorMessage::Shutdown => *shutdown = true,
     }
 }
 
@@ -313,7 +332,7 @@ fn commit_and_notify(
     reader: &IndexReader,
     fast_field_cache: &FastFieldCache,
     waiters: &mut Vec<oneshot::Sender<Result<()>>>,
-) {
+) -> Result<()> {
     let commit_res: Result<()> = writer
         .commit()
         .map_err(AppError::from)
@@ -321,6 +340,8 @@ fn commit_and_notify(
 
     if commit_res.is_ok() {
         fast_field_cache.retain_segments(&reader.searcher());
+    } else if let Err(ref error) = commit_res {
+        tracing::error!(%error, "index commit or reload failed");
     }
 
     for reply in waiters.drain(..) {
@@ -332,5 +353,63 @@ fn commit_and_notify(
                 let _ = reply.send(Err(AppError::Internal(e.to_string())));
             }
         }
+    }
+    commit_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tantivy::schema::{Schema, STRING};
+
+    #[tokio::test]
+    async fn shutdown_reports_an_exited_worker() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let worker = std::thread::spawn(|| Ok(()));
+        let writer = GroupCommitWriter {
+            tx,
+            worker: Arc::new(Mutex::new(Some(worker))),
+        };
+        assert!(writer.shutdown().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn last_sender_disconnect_commits_buffered_writes_and_releases_writer() {
+        let mut schema = Schema::builder();
+        let id = schema.add_text_field("id", STRING);
+        let index = Index::create_in_ram(schema.build());
+        let reader = index.reader().unwrap();
+        let actor = GroupCommitWriter::spawn(
+            index.clone(),
+            reader.clone(),
+            Arc::new(FastFieldCache::new()),
+            &WriterConfig {
+                commit_interval_ms: 60_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        actor
+            .apply(
+                vec![WriteOp::Upsert {
+                    id_term: Term::from_field_text(id, "one"),
+                    doc: tantivy::doc!(id => "one"),
+                }],
+                RefreshPolicy::None,
+            )
+            .await
+            .unwrap();
+        let worker = actor.worker.lock().unwrap().take().unwrap();
+        drop(actor);
+        tokio::task::spawn_blocking(move || worker.join().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reader.searcher().num_docs(), 1);
+        let writer = index
+            .writer_with_num_threads::<TantivyDocument>(1, 32_000_000)
+            .unwrap();
+        writer.wait_merging_threads().unwrap();
     }
 }

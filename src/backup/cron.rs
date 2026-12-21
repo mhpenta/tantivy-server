@@ -116,18 +116,18 @@ fn parse_field(raw: &str, min: usize, max: usize, wrap_seven_to_zero: bool) -> R
                     "cron value {v} out of bounds [{min},{max}]"
                 )));
             }
-            if part.contains('/') {
+            // A stepped 7 starts at the last day of the input range.
+            // Only fold Sunday to slot zero when filling the lookup table.
+            if part.contains('/') && v < max {
                 (v, if wrap_seven_to_zero { 6 } else { max })
             } else {
                 (v, v)
             }
         };
 
-        let mut v = start;
-        while v <= end {
+        for v in (start..=end).step_by(step) {
             let idx = if wrap_seven_to_zero && v == 7 { 0 } else { v };
             table[idx] = true;
-            v += step;
         }
     }
 
@@ -152,8 +152,8 @@ impl BackupScheduler {
             let mut last_fired_minute: Option<i64> = None;
             loop {
                 tokio::select! {
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
+                    result = stop_rx.changed() => {
+                        if result.is_err() || *stop_rx.borrow_and_update() {
                             break;
                         }
                     }
@@ -209,5 +209,41 @@ mod tests {
         let daily = CronSchedule::parse("@daily").unwrap();
         assert!(daily.matches(Utc.with_ymd_and_hms(2026, 6, 15, 0, 0, 0).unwrap()));
         assert!(CronSchedule::parse("invalid").is_err());
+    }
+
+    #[test]
+    fn stepped_sunday_and_large_steps_stay_in_range() {
+        let sunday = Utc.with_ymd_and_hms(2024, 3, 31, 0, 0, 0).unwrap();
+        let schedule = CronSchedule::parse("0 0 * * 7/2").unwrap();
+        assert!(schedule.matches(sunday));
+        assert!(!schedule.matches(sunday + chrono::Duration::days(1)));
+        let field = parse_field(&format!("1/{}", usize::MAX), 0, 59, false).unwrap();
+        assert!(field[1]);
+        assert_eq!(field.iter().filter(|&&v| v).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn scheduler_exits_when_dropped_without_stop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = BackupConfig {
+            schedule: "@yearly".into(),
+            store: tmp.path().join("backup").display().to_string(),
+            ..Default::default()
+        };
+        let data = crate::config::DataConfig {
+            dir: tmp.path().join("data").display().to_string(),
+            ..Default::default()
+        };
+        let engine = crate::engine::Engine::open(data, Default::default()).unwrap();
+        let mgr = BackupManager::new(cfg.clone(), Arc::new(engine), Default::default()).unwrap();
+        let mut scheduler = BackupScheduler::start(&cfg, Arc::new(mgr))
+            .unwrap()
+            .unwrap();
+        let worker = scheduler.handle.take().unwrap();
+        drop(scheduler);
+        tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

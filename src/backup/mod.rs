@@ -4,15 +4,17 @@ pub mod store;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::panic::AssertUnwindSafe;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::RwLock;
-use uuid::Uuid;
+use tokio_util::task::TaskTracker;
 
 use crate::backup::sha256::sha256_file;
 use crate::backup::store::{BackupStore, ObjectInfo, StoreLayout};
@@ -105,12 +107,6 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
-struct ManagerState {
-    jobs: HashMap<String, SnapshotStatus>,
-    active: bool,
-    stopping: bool,
-}
-
 /// Coordinates incremental snapshots, SHA-256 verified point-in-time restores,
 /// retention pruning with shared-blob GC, and status queries.
 pub struct BackupManager {
@@ -118,7 +114,10 @@ pub struct BackupManager {
     engine: Arc<Engine>,
     metrics: Arc<Metrics>,
     store: Option<(BackupStore, StoreLayout)>,
-    state: RwLock<ManagerState>,
+    // The jobs write lock serializes admission with stop(). The tracker owns the
+    // busy count, including when a request goes away or a worker unwinds.
+    jobs: RwLock<HashMap<String, SnapshotStatus>>,
+    operations: TaskTracker,
 }
 
 impl BackupManager {
@@ -136,11 +135,8 @@ impl BackupManager {
             engine,
             metrics,
             store,
-            state: RwLock::new(ManagerState {
-                jobs: HashMap::new(),
-                active: false,
-                stopping: false,
-            }),
+            jobs: RwLock::new(HashMap::new()),
+            operations: TaskTracker::new(),
         })
     }
 
@@ -154,6 +150,18 @@ impl BackupManager {
             .ok_or_else(|| AppError::ServiceUnavailable("snapshots are not configured".into()))
     }
 
+    async fn admit(
+        &self,
+    ) -> Result<tokio::sync::RwLockWriteGuard<'_, HashMap<String, SnapshotStatus>>> {
+        let jobs = self.jobs.write().await;
+        if self.operations.is_closed() || !self.operations.is_empty() {
+            return Err(AppError::Conflict(
+                "backup manager is stopping or another snapshot/restore is active".into(),
+            ));
+        }
+        Ok(jobs)
+    }
+
     pub async fn start_snapshot(
         self: &Arc<Self>,
         snapshot_name: &str,
@@ -162,41 +170,29 @@ impl BackupManager {
         let _ = self.require_store()?;
         validate_snapshot_name(snapshot_name)?;
 
-        {
-            let mut st = self.state.write().await;
-            if st.stopping || st.active {
-                return Err(AppError::Conflict(
-                    "backup manager is stopping or another snapshot/restore is active".into(),
-                ));
-            }
-            if st.jobs.contains_key(snapshot_name) {
-                return Err(AppError::Conflict(format!(
-                    "snapshot '{snapshot_name}' already exists"
-                )));
-            }
-            st.jobs.insert(
-                snapshot_name.to_string(),
-                SnapshotStatus {
-                    name: snapshot_name.to_string(),
-                    status: STATUS_RUNNING.to_string(),
-                    started_at: Utc::now(),
-                    completed_at: None,
-                    error: None,
-                    manifest: None,
-                },
-            );
-            st.active = true;
+        let mut jobs = self.admit().await?;
+        if jobs.contains_key(snapshot_name) {
+            return Err(AppError::Conflict(format!(
+                "snapshot '{snapshot_name}' already exists"
+            )));
         }
+        jobs.insert(
+            snapshot_name.to_string(),
+            SnapshotStatus {
+                name: snapshot_name.to_string(),
+                status: STATUS_RUNNING.to_string(),
+                started_at: Utc::now(),
+                completed_at: None,
+                error: None,
+                manifest: None,
+            },
+        );
 
         let mgr = Arc::clone(self);
-        let name_owned = snapshot_name.to_string();
-        tracing::info!(snapshot = %name_owned, indexes = ?req.indexes, "snapshot started");
-        tokio::spawn(async move {
-            mgr.run_snapshot(&name_owned, req).await;
-            let mut st = mgr.state.write().await;
-            st.active = false;
+        let name = snapshot_name.to_string();
+        self.operations.spawn(async move {
+            mgr.run_snapshot(&name, req).await;
         });
-
         Ok(())
     }
 
@@ -211,8 +207,8 @@ impl BackupManager {
         let mut seen = HashSet::new();
 
         {
-            let st = self.state.read().await;
-            for (name, job) in &st.jobs {
+            let jobs = self.jobs.read().await;
+            for (name, job) in jobs.iter() {
                 if job.status == STATUS_RUNNING {
                     out.push(SnapshotSummary {
                         name: name.clone(),
@@ -241,8 +237,8 @@ impl BackupManager {
         validate_snapshot_name(snapshot_name)?;
 
         {
-            let st = self.state.read().await;
-            if let Some(job) = st.jobs.get(snapshot_name) {
+            let jobs = self.jobs.read().await;
+            if let Some(job) = jobs.get(snapshot_name) {
                 if job.status != STATUS_COMPLETED {
                     return Ok(job.clone());
                 }
@@ -277,33 +273,30 @@ impl BackupManager {
         let (store, layout) = self.require_store()?.clone();
         validate_snapshot_name(snapshot_name)?;
 
-        {
-            let mut st = self.state.write().await;
-            if st.stopping || st.active {
-                return Err(AppError::Conflict(
-                    "backup manager is stopping or another snapshot/restore is active".into(),
-                ));
-            }
-            st.active = true;
-        }
-
-        let res = self
-            .restore_snapshot_inner(store, layout, snapshot_name, req)
-            .await;
-
-        {
-            let mut st = self.state.write().await;
-            st.active = false;
-        }
-
-        if let Err(ref e) = res {
-            tracing::error!(snapshot = %snapshot_name, error = %e, "snapshot restore failed");
-        }
-        res
+        // The HTTP request only waits for the result. Once admitted, the manager
+        // drives installation and rollback to completion even on disconnect.
+        let job = {
+            let _admission = self.admit().await?;
+            let engine = self.engine.clone();
+            let temp_dir = self.cfg.temp_dir.clone();
+            let name = snapshot_name.to_string();
+            self.operations.spawn(async move {
+                let result =
+                    Self::restore_snapshot_inner(&engine, &temp_dir, store, layout, &name, req)
+                        .await;
+                if let Err(ref e) = result {
+                    tracing::error!(snapshot = %name, error = %e, "snapshot restore failed");
+                }
+                result
+            })
+        };
+        job.await
+            .map_err(|e| AppError::Internal(format!("restore worker failed: {e}")))?
     }
 
     async fn restore_snapshot_inner(
-        &self,
+        engine: &Engine,
+        temp_dir: &str,
         store: BackupStore,
         layout: StoreLayout,
         snapshot_name: &str,
@@ -350,12 +343,12 @@ impl BackupManager {
         tracing::info!(snapshot = %snapshot_name, indexes = selected.len(), "snapshot restore started");
 
         for item in selected {
-            let temp_root = self.make_temp_dir("tantivy-restore-")?;
-            let index_dir = temp_root.join("index");
+            let temp_root = Self::make_temp_dir(temp_dir, "tantivy-restore-")?;
+            let index_dir = temp_root.path().join("index");
             let store_dl = store.clone();
             let item_clone = item.clone();
             let index_dir_clone = index_dir.clone();
-            let dl_res = tokio::task::spawn_blocking(move || -> Result<()> {
+            tokio::task::spawn_blocking(move || -> Result<()> {
                 fs::create_dir_all(&index_dir_clone)?;
                 for f in &item_clone.files {
                     validate_rel_path(&f.rel_path)?;
@@ -378,16 +371,8 @@ impl BackupManager {
                 Ok(())
             })
             .await
-            .map_err(|e| AppError::Internal(format!("restore download panicked: {e}")))?;
-
-            if let Err(e) = dl_res {
-                let _ = fs::remove_dir_all(&temp_root);
-                return Err(e);
-            }
-
-            let install_res = self.engine.restore_index(&item.name, &index_dir).await;
-            let _ = fs::remove_dir_all(&temp_root);
-            install_res?;
+            .map_err(|e| AppError::Internal(format!("restore download panicked: {e}")))??;
+            engine.restore_index(&item.name, &index_dir).await?;
         }
 
         tracing::info!(
@@ -399,31 +384,37 @@ impl BackupManager {
     }
 
     pub async fn stop(&self) {
-        let mut st = self.state.write().await;
-        st.stopping = true;
+        {
+            let _admission = self.jobs.write().await;
+            self.operations.close();
+        }
+        // Workers may need to update job status before exiting.
+        self.operations.wait().await;
     }
 
-    fn make_temp_dir(&self, prefix: &str) -> Result<PathBuf> {
-        let base = if self.cfg.temp_dir.trim().is_empty() {
-            std::env::temp_dir()
-        } else {
-            PathBuf::from(self.cfg.temp_dir.trim())
-        };
-        let p = base.join(format!("{prefix}{}", Uuid::new_v4()));
-        fs::create_dir_all(&p)?;
-        Ok(p)
+    fn make_temp_dir(base: &str, prefix: &str) -> Result<tempfile::TempDir> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(prefix);
+        Ok(match base.trim() {
+            "" => builder.tempdir()?,
+            dir => builder.tempdir_in(dir)?,
+        })
     }
 
     async fn run_snapshot(&self, snapshot_name: &str, req: SnapshotRequest) {
         let started = Instant::now();
-        let res = self.execute_snapshot(snapshot_name, req).await;
+        tracing::info!(snapshot = %snapshot_name, indexes = ?req.indexes, "snapshot started");
+        let res = AssertUnwindSafe(self.execute_snapshot(snapshot_name, req))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(AppError::Internal("snapshot worker panicked".into())));
         let duration = started.elapsed();
         match res {
             Ok(manifest) => {
                 self.metrics.record_backup(STATUS_COMPLETED, duration);
-                let mut st = self.state.write().await;
+                let mut jobs = self.jobs.write().await;
                 // Evict completed snapshot from memory; store manifest is authoritative.
-                st.jobs.remove(snapshot_name);
+                jobs.remove(snapshot_name);
                 tracing::info!(
                     snapshot = %snapshot_name,
                     indexes = manifest.indexes.len(),
@@ -433,8 +424,8 @@ impl BackupManager {
             }
             Err(e) => {
                 self.metrics.record_backup(STATUS_FAILED, duration);
-                let mut st = self.state.write().await;
-                if let Some(job) = st.jobs.get_mut(snapshot_name) {
+                let mut jobs = self.jobs.write().await;
+                if let Some(job) = jobs.get_mut(snapshot_name) {
                     job.status = STATUS_FAILED.to_string();
                     job.completed_at = Some(Utc::now());
                     job.error = Some(e.to_string());
@@ -477,7 +468,7 @@ impl BackupManager {
                 .await
                 .map_err(|e| AppError::Internal(format!("load known blobs panicked: {e}")))?;
 
-        let temp_root = self.make_temp_dir("tantivy-snapshot-")?;
+        let temp_root = Self::make_temp_dir(&self.cfg.temp_dir, "tantivy-snapshot-")?;
         let mut manifest = SnapshotManifest {
             format_version: SNAPSHOT_FORMAT_INCREMENTAL,
             snapshot: snapshot_name.to_string(),
@@ -485,80 +476,73 @@ impl BackupManager {
             indexes: Vec::with_capacity(selected.len()),
         };
 
-        let result: Result<()> = async {
-            for stat in &selected {
-                let copy_dir = temp_root.join(&stat.name);
-                let info = self.engine.snapshot_copy(&stat.name, &copy_dir).await?;
+        for stat in &selected {
+            let copy_dir = temp_root.path().join(&stat.name);
+            let info = self.engine.snapshot_copy(&stat.name, &copy_dir).await?;
 
-                let store_up = store.clone();
-                let layout_up = layout.clone();
-                let snap_name = snapshot_name.to_string();
-                let idx_name = stat.name.clone();
-                let idx_uuid = if info.uuid.is_empty() {
-                    stat.uuid.clone()
-                } else {
-                    info.uuid.clone()
-                };
-                let copy_dir_c = copy_dir.clone();
-                let kb = known_blobs.clone();
-                let pb = present_blobs.clone();
+            let store_up = store.clone();
+            let layout_up = layout.clone();
+            let snap_name = snapshot_name.to_string();
+            let idx_name = stat.name.clone();
+            let idx_uuid = if info.uuid.is_empty() {
+                stat.uuid.clone()
+            } else {
+                info.uuid.clone()
+            };
+            let copy_dir_c = copy_dir.clone();
+            let kb = known_blobs.clone();
+            let pb = present_blobs.clone();
 
-                let (files, bytes_uploaded, bytes_reused, new_blobs) =
-                    tokio::task::spawn_blocking(move || {
-                        upload_index_snapshot(
-                            &store_up,
-                            &layout_up,
-                            &snap_name,
-                            &idx_name,
-                            &idx_uuid,
-                            &copy_dir_c,
-                            &kb,
-                            &pb,
-                        )
-                    })
-                    .await
-                    .map_err(|e| AppError::Internal(format!("upload snapshot panicked: {e}")))??;
+            let (files, bytes_uploaded, bytes_reused, new_blobs) =
+                tokio::task::spawn_blocking(move || {
+                    upload_index_snapshot(
+                        &store_up,
+                        &layout_up,
+                        &snap_name,
+                        &idx_name,
+                        &idx_uuid,
+                        &copy_dir_c,
+                        &kb,
+                        &pb,
+                    )
+                })
+                .await
+                .map_err(|e| AppError::Internal(format!("upload snapshot panicked: {e}")))??;
 
-                for (k, sf) in new_blobs {
-                    present_blobs.insert(k.clone(), sf.size);
-                    known_blobs.insert(k, sf);
-                }
-
-                manifest.indexes.push(ManifestIndex {
-                    name: stat.name.clone(),
-                    uuid: info.uuid,
-                    document_count: info.doc_count,
-                    mappings: Some(info.mappings),
-                    files,
-                    bytes_uploaded,
-                    bytes_reused,
-                });
+            for (k, sf) in new_blobs {
+                present_blobs.insert(k.clone(), sf.size);
+                known_blobs.insert(k, sf);
             }
 
-            let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-            if manifest_bytes.len() > MAX_MANIFEST_BYTES {
-                return Err(AppError::Internal("manifest exceeds 8 MiB".into()));
-            }
-            let manifest_key = layout.manifest_path(snapshot_name);
-            let retention = self.cfg.retention_count;
-            let store_fin = store.clone();
-            let layout_fin = layout.clone();
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                store_fin.put_bytes_if_absent(&manifest_key, &manifest_bytes, "application/json")?;
-                if let Err(e) = enforce_retention(&store_fin, &layout_fin, retention) {
-                    tracing::warn!(error = %e, "retention cleanup failed");
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| AppError::Internal(format!("finalize snapshot panicked: {e}")))??;
-
-            Ok(())
+            manifest.indexes.push(ManifestIndex {
+                name: stat.name.clone(),
+                uuid: info.uuid,
+                document_count: info.doc_count,
+                mappings: Some(info.mappings),
+                files,
+                bytes_uploaded,
+                bytes_reused,
+            });
         }
-        .await;
 
-        let _ = fs::remove_dir_all(&temp_root);
-        result?;
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+        if manifest_bytes.len() > MAX_MANIFEST_BYTES {
+            return Err(AppError::Internal("manifest exceeds 8 MiB".into()));
+        }
+        let manifest_key = layout.manifest_path(snapshot_name);
+        let retention = self.cfg.retention_count;
+        let store_fin = store.clone();
+        let layout_fin = layout.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            store_fin.put_bytes_if_absent(&manifest_key, &manifest_bytes, "application/json")?;
+            if let Err(e) = enforce_retention(&store_fin, &layout_fin, retention) {
+                tracing::warn!(error = %e, "retention cleanup failed");
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("finalize snapshot panicked: {e}")))??;
+
         Ok(manifest)
     }
 }

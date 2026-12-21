@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -21,6 +21,7 @@ pub const MAX_SCROLL_TTL: Duration = Duration::from_secs(300);
 pub const MAX_ACTIVE_SCROLLS: usize = 64;
 
 pub struct PinnedScrollShard {
+    pub(super) lifetime: Weak<()>,
     pub index_name: String,
     pub searcher: Searcher,
     pub schema: Arc<CompiledSchema>,
@@ -57,11 +58,10 @@ pub struct ScrollContext {
 }
 
 impl ScrollContext {
-    fn references_index(&self, name: &str) -> bool {
-        self.shards.iter().any(|s| s.index_name == name)
-    }
-
     pub fn next_page(&mut self, ttl_override: Option<Duration>) -> Result<Value> {
+        if self.shards.iter().any(|s| s.lifetime.strong_count() == 0) {
+            return Err(AppError::ScrollNotFound);
+        }
         let started = Instant::now();
         let ttl = ttl_override.unwrap_or(self.ttl);
         self.ttl = ttl;
@@ -263,8 +263,22 @@ fn cmp_scroll_pos(
         .then_with(|| a_addr.cmp(&b_addr))
 }
 
+struct ScrollEntry {
+    // Independent of the page lock so invalidation never skips a busy scroll.
+    indexes: Vec<(String, Weak<()>)>,
+    context: Arc<tokio::sync::Mutex<ScrollContext>>,
+}
+
+impl ScrollEntry {
+    fn is_live(&self) -> bool {
+        self.indexes
+            .iter()
+            .all(|(_, lifetime)| lifetime.strong_count() > 0)
+    }
+}
+
 pub struct ScrollManager {
-    scrolls: Mutex<HashMap<String, Arc<tokio::sync::Mutex<ScrollContext>>>>,
+    scrolls: Mutex<HashMap<String, ScrollEntry>>,
 }
 
 impl Default for ScrollManager {
@@ -296,12 +310,12 @@ impl ScrollManager {
     pub fn sweep_expired(&self) {
         let now = Instant::now();
         let mut map = self.scrolls.lock().unwrap();
-        map.retain(|_, ctx| {
-            if let Ok(guard) = ctx.try_lock() {
-                guard.expires_at > now
-            } else {
-                true
-            }
+        map.retain(|_, entry| {
+            entry.is_live()
+                && entry
+                    .context
+                    .try_lock()
+                    .map_or(true, |guard| guard.expires_at > now)
         });
     }
 
@@ -320,6 +334,10 @@ impl ScrollManager {
         self.sweep_expired();
 
         let id = Uuid::new_v4().simple().to_string();
+        let indexes = shards
+            .iter()
+            .map(|s| (s.index_name.clone(), s.lifetime.clone()))
+            .collect();
         let ctx = Arc::new(tokio::sync::Mutex::new(ScrollContext {
             id: id.clone(),
             shards,
@@ -340,10 +358,18 @@ impl ScrollManager {
 
         {
             let mut map = self.scrolls.lock().unwrap();
+            let entry = ScrollEntry {
+                indexes,
+                context: Arc::clone(&ctx),
+            };
+            // A shard can be closed while we are pinning other shards.
+            if !entry.is_live() {
+                return Err(AppError::ScrollNotFound);
+            }
             if map.len() >= MAX_ACTIVE_SCROLLS {
                 return Err(AppError::TooManyScrolls);
             }
-            map.insert(id.clone(), Arc::clone(&ctx));
+            map.insert(id.clone(), entry);
         }
 
         let res = tokio::task::spawn_blocking(move || {
@@ -374,7 +400,7 @@ impl ScrollManager {
 
         let ctx = {
             let map = self.scrolls.lock().unwrap();
-            map.get(scroll_id).cloned()
+            map.get(scroll_id).map(|entry| Arc::clone(&entry.context))
         }
         .ok_or(AppError::ScrollNotFound)?;
 
@@ -417,13 +443,7 @@ impl ScrollManager {
 
     pub fn close_for_index(&self, index_name: &str) {
         let mut map = self.scrolls.lock().unwrap();
-        map.retain(|_, ctx| {
-            if let Ok(guard) = ctx.try_lock() {
-                !guard.references_index(index_name)
-            } else {
-                true
-            }
-        });
+        map.retain(|_, entry| !entry.indexes.iter().any(|(name, _)| name == index_name));
     }
 
     pub fn clear_all(&self) {
@@ -434,5 +454,52 @@ impl ScrollManager {
     pub fn active_count(&self) -> usize {
         self.sweep_expired();
         self.scrolls.lock().unwrap().len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DataConfig;
+    use crate::engine::Engine;
+
+    #[tokio::test]
+    async fn invalidate_even_while_a_page_holds_the_context_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(
+            DataConfig {
+                dir: dir.path().join("data").display().to_string(),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+        engine
+            .create_index("idx", Default::default())
+            .await
+            .unwrap();
+        let source = dir.path().join("copy");
+        engine.snapshot_copy("idx", &source).await.unwrap();
+        for delete in [false, true] {
+            let first = engine
+                .search_es(&["idx".into()], &json!({"_scroll_ttl":"1m"}))
+                .await
+                .unwrap();
+            let id = first["_scroll_id"].as_str().unwrap();
+            let context = engine.scrolls.scrolls.lock().unwrap()[id].context.clone();
+            let guard = context.lock().await;
+            if delete {
+                engine.delete_index("idx").await.unwrap();
+            } else {
+                engine.restore_index("idx", &source).await.unwrap();
+            }
+            assert!(!engine.scrolls.scrolls.lock().unwrap().contains_key(id));
+            drop(guard);
+            assert!(matches!(
+                engine.continue_scroll(id, None).await,
+                Err(AppError::ScrollNotFound)
+            ));
+        }
+        engine.shutdown().await;
     }
 }

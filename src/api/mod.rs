@@ -15,6 +15,8 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
+use sha2::{Digest, Sha256};
+use subtle::{Choice, ConstantTimeEq};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
@@ -40,6 +42,15 @@ pub struct AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let auth_keys: AuthKeys = state.config.auth.enabled.then(|| {
+        state
+            .config
+            .auth
+            .api_keys
+            .iter()
+            .map(|key| Sha256::digest(key.as_bytes()).into())
+            .collect()
+    });
     let cors = build_cors(&state.config.cors.allowed_origins);
     let max_body = state.config.server.max_request_body_bytes();
     let timeout = state.config.server.request_timeout();
@@ -180,7 +191,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(timed_routes)
         // Middleware stack (bottom layers run outermost / first on incoming requests)
         .layer(CatchPanicLayer::custom(handle_panic))
-        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .layer(middleware::from_fn_with_state(auth_keys, auth_middleware))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             request_observability_middleware,
@@ -355,14 +366,14 @@ async fn es_headers_and_request_id(mut req: Request, next: Next) -> Response {
     resp
 }
 
-async fn auth_middleware(
-    State(state): State<AppState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    if !state.config.auth.enabled {
+// Precompute fixed-width values so neither key length nor a match's
+// position in the configured list changes the comparison work.
+type AuthKeys = Option<Arc<[[u8; 32]]>>;
+
+async fn auth_middleware(State(keys): State<AuthKeys>, req: Request, next: Next) -> Response {
+    let Some(keys) = keys else {
         return next.run(req).await;
-    }
+    };
     let auth_header = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -374,7 +385,12 @@ async fn auth_middleware(
         .unwrap_or("")
         .trim();
 
-    if token.is_empty() || !state.config.auth.api_keys.iter().any(|k| k == token) {
+    let candidate: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let mut matched = Choice::from(0);
+    for key in keys.iter() {
+        matched |= key.ct_eq(&candidate);
+    }
+    if token.is_empty() || !bool::from(matched) {
         return AppError::Unauthorized.into_response();
     }
     next.run(req).await

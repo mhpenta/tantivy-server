@@ -395,10 +395,14 @@ impl DocSet for IntervalsScorer {
     fn size_hint(&self) -> u32 {
         self.leaves
             .iter()
-            .map(|l| l.postings.iter().map(|p| p.size_hint()).sum::<u32>())
+            .map(|l| posting_size_hint(l.postings.iter().map(DocSet::size_hint)))
             .min()
             .unwrap_or(0)
     }
+}
+
+fn posting_size_hint(sizes: impl Iterator<Item = u32>) -> u32 {
+    sizes.fold(0, u32::saturating_add)
 }
 
 impl Scorer for IntervalsScorer {
@@ -528,6 +532,13 @@ fn score_unordered_intervals(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_size_hint_saturates() {
+        assert_eq!(posting_size_hint([12, 20].into_iter()), 32);
+        let sizes = std::iter::repeat_n(1 << 22, MAX_INTERVAL_POSTING_LISTS);
+        assert_eq!(posting_size_hint(sizes), u32::MAX);
+    }
 
     #[test]
     fn ordered_intervals_width_scoring() {

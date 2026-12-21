@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
@@ -14,6 +15,7 @@ use tantivy_server::backup::cron::BackupScheduler;
 use tantivy_server::backup::BackupManager;
 use tantivy_server::config::Config;
 use tantivy_server::engine::Engine;
+use tantivy_server::error::{AppError, Result};
 use tantivy_server::metrics::Metrics;
 
 #[derive(Parser, Debug)]
@@ -25,7 +27,7 @@ struct Cli {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     let cli = Cli::parse();
     let cfg_path = cli
         .config
@@ -35,62 +37,54 @@ async fn main() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("failed to load config: {e}");
-            std::process::exit(1);
+            return ExitCode::FAILURE;
         }
     };
 
     tantivy_server::logging::init(&cfg.logging.level, &cfg.logging.format);
     tantivy_server::logging::install_panic_hook();
 
-    let metrics = Arc::new(Metrics::new());
-
-    let engine = match Engine::open(cfg.data.clone(), cfg.writer.clone()) {
-        Ok(e) => Arc::new(e),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to initialize search engine");
-            std::process::exit(1);
+    match run(cfg).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(%error, "server failed");
+            ExitCode::FAILURE
         }
-    };
+    }
+}
 
-    let snapshots = match BackupManager::new(
+async fn run(cfg: Config) -> Result<()> {
+    // Validate and bind before starting writers or scheduling any backups.
+    let addr: SocketAddr = format!("{}:{}", cfg.server.host, cfg.server.port)
+        .parse()
+        .map_err(|e| AppError::Invalid(format!("invalid listen address: {e}")))?;
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to bind TCP listener {addr}: {e}")))?;
+    let engine = Arc::new(Engine::open(cfg.data.clone(), cfg.writer.clone())?);
+    let result = serve(cfg, listener, Arc::clone(&engine)).await;
+    tracing::info!("shutting down search engine...");
+    engine.shutdown().await;
+    tracing::info!("shutdown complete");
+    result
+}
+
+async fn serve(cfg: Config, listener: TcpListener, engine: Arc<Engine>) -> Result<()> {
+    let addr = listener.local_addr()?;
+    let metrics = Arc::new(Metrics::new());
+    let manager = BackupManager::new(
         cfg.backup.clone(),
         Arc::clone(&engine),
         Arc::clone(&metrics),
-    ) {
-        Ok(mgr) => {
-            if mgr.is_configured() {
-                Some(Arc::new(mgr))
-            } else {
-                None
-            }
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "failed to initialize backup manager");
-            std::process::exit(1);
-        }
+    )?;
+    let snapshots = manager.is_configured().then(|| Arc::new(manager));
+    let mut scheduler = match &snapshots {
+        Some(mgr) => BackupScheduler::start(&cfg.backup, Arc::clone(mgr))?,
+        None => None,
     };
-
-    let mut scheduler = if let Some(ref mgr) = snapshots {
-        match BackupScheduler::start(&cfg.backup, Arc::clone(mgr)) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!(error = %e, "failed to start backup scheduler");
-                std::process::exit(1);
-            }
-        }
-    } else {
-        None
-    };
-
-    let addr: SocketAddr = format!("{}:{}", cfg.server.host, cfg.server.port)
-        .parse()
-        .unwrap_or_else(|e| {
-            tracing::error!(error = %e, "invalid listen address");
-            std::process::exit(1);
-        });
 
     let state = AppState {
-        engine: Arc::clone(&engine),
+        engine,
         config: Arc::new(cfg),
         metrics,
         snapshots: snapshots.clone(),
@@ -98,19 +92,10 @@ async fn main() {
     };
 
     let router = build_router(state);
-    let listener = TcpListener::bind(addr).await.unwrap_or_else(|e| {
-        tracing::error!(error = %e, %addr, "failed to bind TCP listener");
-        std::process::exit(1);
-    });
-
     tracing::info!(%addr, "tantivy-server listening");
-
-    axum::serve(listener, router)
+    let result = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
-        .await
-        .unwrap_or_else(|e| {
-            tracing::error!(error = %e, "server error");
-        });
+        .await;
 
     if let Some(ref mut s) = scheduler {
         s.stop().await;
@@ -118,9 +103,7 @@ async fn main() {
     if let Some(ref mgr) = snapshots {
         mgr.stop().await;
     }
-    tracing::info!("shutting down search engine...");
-    engine.shutdown().await;
-    tracing::info!("shutdown complete");
+    result.map_err(AppError::from)
 }
 
 async fn shutdown_signal() {

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -11,7 +11,7 @@ use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{AllQuery, TermQuery};
 use tantivy::schema::{IndexRecordOption, Value as TantivyValue};
 use tantivy::{Executor, Index, IndexReader, ReloadPolicy, Searcher, TantivyDocument, Term};
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock, RwLockReadGuard};
 
 use crate::config::WriterConfig;
 use crate::engine::agg::{execute_aggregations, execute_aggregations_with_count};
@@ -131,7 +131,83 @@ struct OpenHandle {
     index: Index,
     reader: IndexReader,
     writer: GroupCommitWriter,
+    // Each opening has a distinct lifetime, even when restoring the same UUID.
+    scroll_lifetime: Arc<()>,
+    warmup: Option<std::thread::JoinHandle<()>>,
     fast_field_cache: Arc<FastFieldCache>,
+}
+
+impl OpenHandle {
+    fn shutdown(self) -> Result<()> {
+        drop(self.scroll_lifetime);
+        let result = self.writer.shutdown_blocking();
+        if let Some(warmup) = self.warmup {
+            if warmup.join().is_err() {
+                tracing::warn!("fast-field warmup panicked");
+            }
+        }
+        result
+    }
+}
+
+// Metadata and the live handle form a single lifecycle state. Readers should
+// never see a handle published separately from its persisted open/closed flag.
+pub(super) struct IndexState {
+    meta: IndexMetadata,
+    handle: Option<OpenHandle>,
+    retired: bool,
+}
+
+impl IndexState {
+    fn info(&self, dir: &Path, searcher: Option<&Searcher>) -> IndexInfo {
+        let meta = &self.meta;
+        IndexInfo {
+            name: meta.name.clone(),
+            uuid: meta.uuid.clone(),
+            state: if searcher.is_some() { "open" } else { "close" }.to_string(),
+            doc_count: searcher.map_or(0, Searcher::num_docs),
+            disk_size_bytes: dir_size(dir),
+            created_at: meta.created_at,
+            aliases: meta.aliases.clone(),
+            settings: meta.settings.clone(),
+            mappings: meta.mappings.clone(),
+        }
+    }
+
+    pub(super) fn set_aliases(&mut self, dir: &Path, aliases: Vec<String>) -> Result<()> {
+        let mut meta = self.meta.clone();
+        meta.aliases = aliases;
+        save_metadata(dir, &meta)?;
+        self.meta = meta;
+        Ok(())
+    }
+}
+
+// Keep the old handle locked throughout a directory swap. On failure or
+// cancellation, return it to its previous state after the files are back.
+pub(super) struct PausedIndex {
+    index: Arc<ManagedIndex>,
+    state: OwnedRwLockWriteGuard<IndexState>,
+}
+
+impl PausedIndex {
+    pub(super) fn retire(mut self) {
+        self.state.retired = true;
+    }
+}
+
+impl Drop for PausedIndex {
+    fn drop(&mut self) {
+        if !self.state.retired && !self.state.meta.closed && self.state.handle.is_none() {
+            let idx = &self.index;
+            match open_handle(&idx.dir, &idx.schema, &idx.writer_cfg) {
+                Ok(handle) => self.state.handle = Some(handle),
+                Err(error) => {
+                    tracing::error!(index = %idx.name, %error, "failed to reopen previous index")
+                }
+            }
+        }
+    }
 }
 
 pub struct ManagedIndex {
@@ -139,8 +215,7 @@ pub struct ManagedIndex {
     pub dir: PathBuf,
     pub schema: Arc<CompiledSchema>,
     writer_cfg: WriterConfig,
-    meta: RwLock<IndexMetadata>,
-    handle: RwLock<Option<OpenHandle>>,
+    state: Arc<RwLock<IndexState>>,
     in_flight_searches: Arc<AtomicUsize>,
 }
 
@@ -159,8 +234,11 @@ impl ManagedIndex {
             dir,
             schema,
             writer_cfg,
-            meta: RwLock::new(meta),
-            handle: RwLock::new(handle),
+            state: Arc::new(RwLock::new(IndexState {
+                meta,
+                handle,
+                retired: false,
+            })),
             in_flight_searches: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -178,77 +256,104 @@ impl ManagedIndex {
             dir,
             schema,
             writer_cfg,
-            meta: RwLock::new(meta),
-            handle: RwLock::new(Some(handle)),
+            state: Arc::new(RwLock::new(IndexState {
+                meta,
+                handle: Some(handle),
+                retired: false,
+            })),
             in_flight_searches: Arc::new(AtomicUsize::new(0)),
         })
     }
 
     pub async fn info(&self) -> IndexInfo {
-        let meta = self.meta.read().await;
-        let handle_guard = self.handle.read().await;
-        let (state, doc_count) = match handle_guard.as_ref() {
-            Some(h) => ("open".to_string(), h.reader.searcher().num_docs()),
-            None => ("close".to_string(), 0),
-        };
-        IndexInfo {
-            name: meta.name.clone(),
-            uuid: meta.uuid.clone(),
-            state,
-            doc_count,
-            disk_size_bytes: dir_size(&self.dir),
-            created_at: meta.created_at,
-            aliases: meta.aliases.clone(),
-            settings: meta.settings.clone(),
-            mappings: meta.mappings.clone(),
-        }
+        let guard = self.state.read().await;
+        let searcher = guard.handle.as_ref().map(|h| h.reader.searcher());
+        guard.info(&self.dir, searcher.as_ref())
     }
 
     pub async fn is_open(&self) -> bool {
-        self.handle.read().await.is_some()
+        self.state.read().await.handle.is_some()
     }
 
     pub async fn aliases(&self) -> Vec<String> {
-        self.meta.read().await.aliases.clone()
+        self.state.read().await.meta.aliases.clone()
+    }
+
+    pub(super) async fn writable_state(&self) -> Result<OwnedRwLockWriteGuard<IndexState>> {
+        let state = Arc::clone(&self.state).write_owned().await;
+        // An in-flight request may still hold an Arc after replacement. It must
+        // never reopen or modify the directory now belonging to a new index.
+        if state.retired {
+            return Err(AppError::IndexNotFound(self.name.clone()));
+        }
+        Ok(state)
     }
 
     pub async fn set_aliases(&self, aliases: Vec<String>) -> Result<()> {
-        let mut meta = self.meta.write().await;
-        meta.aliases = aliases;
-        save_metadata(&self.dir, &meta)
+        self.writable_state().await?.set_aliases(&self.dir, aliases)
     }
 
     pub async fn open(&self) -> Result<IndexInfo> {
-        let mut handle_guard = self.handle.write().await;
-        if handle_guard.is_none() {
-            let opened = open_handle(&self.dir, &self.schema, &self.writer_cfg)?;
-            *handle_guard = Some(opened);
-            let mut meta = self.meta.write().await;
-            meta.closed = false;
-            save_metadata(&self.dir, &meta)?;
+        {
+            let mut state = self.writable_state().await?;
+            if state.handle.is_none() {
+                let opened = open_handle(&self.dir, &self.schema, &self.writer_cfg)?;
+                let mut meta = state.meta.clone();
+                meta.closed = false;
+                save_metadata(&self.dir, &meta)?;
+                state.meta = meta;
+                state.handle = Some(opened);
+            }
         }
-        drop(handle_guard);
         Ok(self.info().await)
     }
 
     pub async fn close(&self) -> Result<IndexInfo> {
-        let mut handle_guard = self.handle.write().await;
-        if let Some(h) = handle_guard.take() {
-            h.writer.shutdown().await?;
-            let mut meta = self.meta.write().await;
-            meta.closed = true;
-            save_metadata(&self.dir, &meta)?;
-        }
-        drop(handle_guard);
+        self.stop_writer(true).await?;
         Ok(self.info().await)
     }
 
     pub async fn shutdown(&self) -> Result<()> {
-        let mut handle_guard = self.handle.write().await;
-        if let Some(h) = handle_guard.take() {
-            h.writer.shutdown().await?;
+        self.stop_writer(false).await
+    }
+
+    pub(super) async fn pause(self: &Arc<Self>) -> Result<PausedIndex> {
+        let mut paused = PausedIndex {
+            index: Arc::clone(self),
+            state: self.writable_state().await?,
+        };
+        let Some(handle) = paused.state.handle.take() else {
+            return Ok(paused);
+        };
+        tokio::task::spawn_blocking(move || {
+            handle.shutdown()?;
+            Ok(paused)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("writer shutdown failed: {e}")))?
+    }
+
+    async fn stop_writer(&self, persist_close: bool) -> Result<()> {
+        let mut state = self.writable_state().await?;
+        if state.handle.is_none() {
+            return Ok(());
         }
-        Ok(())
+        if persist_close {
+            let mut meta = state.meta.clone();
+            meta.closed = true;
+            save_metadata(&self.dir, &meta)?;
+            state.meta = meta;
+        }
+        // No cancellation point between saving the flag and taking the handle.
+        // Keep the lock until the old writer has released its directory lock,
+        // even if the caller goes away before shutdown completes.
+        let handle = state.handle.take().expect("checked open handle");
+        tokio::task::spawn_blocking(move || {
+            let _guard = state;
+            handle.shutdown()
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("writer shutdown failed: {e}")))?
     }
 
     pub async fn flush(&self) -> Result<()> {
@@ -259,54 +364,47 @@ impl ManagedIndex {
     /// Flush pending commits, pin a live `Searcher` snapshot, and copy all
     /// consistent Tantivy segment and metadata files into `dest_dir`.
     pub async fn snapshot_copy(&self, dest_dir: &Path) -> Result<IndexInfo> {
-        // Flush only if open; closed indexes are already quiescent on disk.
-        let pinned_searcher = {
-            let guard = self.handle.read().await;
-            match guard.as_ref() {
-                Some(h) => {
-                    let w = h.writer.clone();
-                    let r = h.reader.clone();
-                    drop(guard);
-                    w.flush().await?;
-                    Some(r.searcher())
-                }
-                None => None,
+        let state = Arc::clone(&self.state).read_owned().await;
+        if state.retired {
+            return Err(AppError::IndexNotFound(self.name.clone()));
+        }
+        let pinned_searcher = match &state.handle {
+            Some(h) => {
+                h.writer.flush().await?;
+                Some(h.reader.searcher())
             }
+            None => None,
         };
 
+        // The blocking copy can outlive its caller. Keep the directory and
+        // pinned searcher together until the last file has been copied.
         let src_dir = self.dir.clone();
         let dst_dir = dest_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let _keep_alive = pinned_searcher;
-            copy_index_dir(&src_dir, &dst_dir)
+        tokio::task::spawn_blocking(move || {
+            let info = state.info(&src_dir, pinned_searcher.as_ref());
+            copy_index_dir(&src_dir, &dst_dir)?;
+            Ok(info)
         })
         .await
-        .map_err(|e| AppError::Internal(format!("snapshot copy task panicked: {e}")))??;
+        .map_err(|e| AppError::Internal(format!("snapshot copy task panicked: {e}")))?
+    }
 
-        Ok(self.info().await)
+    async fn read_handle(&self) -> Result<RwLockReadGuard<'_, OpenHandle>> {
+        RwLockReadGuard::try_map(self.state.read().await, |state| state.handle.as_ref())
+            .map_err(|_| AppError::IndexClosed(self.name.clone()))
     }
 
     async fn clone_writer(&self) -> Result<GroupCommitWriter> {
-        let guard = self.handle.read().await;
-        let h = guard
-            .as_ref()
-            .ok_or_else(|| AppError::IndexClosed(self.name.clone()))?;
-        Ok(h.writer.clone())
+        Ok(self.read_handle().await?.writer.clone())
     }
 
     pub async fn searcher_and_index(&self) -> Result<(Searcher, Index)> {
-        let guard = self.handle.read().await;
-        let h = guard
-            .as_ref()
-            .ok_or_else(|| AppError::IndexClosed(self.name.clone()))?;
+        let h = self.read_handle().await?;
         Ok((h.reader.searcher(), h.index.clone()))
     }
 
     pub async fn searcher_index_and_cache(&self) -> Result<(Searcher, Index, Arc<FastFieldCache>)> {
-        let guard = self.handle.read().await;
-        let h = guard
-            .as_ref()
-            .ok_or_else(|| AppError::IndexClosed(self.name.clone()))?;
+        let h = self.read_handle().await?;
         Ok((
             h.reader.searcher(),
             h.index.clone(),
@@ -314,10 +412,22 @@ impl ManagedIndex {
         ))
     }
 
+    pub(super) async fn pin_for_scroll(
+        &self,
+    ) -> Result<(Searcher, Index, Arc<FastFieldCache>, Weak<()>)> {
+        let h = self.read_handle().await?;
+        Ok((
+            h.reader.searcher(),
+            h.index.clone(),
+            Arc::clone(&h.fast_field_cache),
+            Arc::downgrade(&h.scroll_lifetime),
+        ))
+    }
+
     /// Returns `(hits, misses, cached_entries)` for this index's `FastFieldCache`, if open.
     pub async fn fast_field_cache_stats(&self) -> Option<(u64, u64, usize)> {
-        let guard = self.handle.read().await;
-        guard.as_ref().map(|h| {
+        let guard = self.state.read().await;
+        guard.handle.as_ref().map(|h| {
             (
                 h.fast_field_cache.hit_count(),
                 h.fast_field_cache.miss_count(),
@@ -905,30 +1015,33 @@ fn open_handle(
         .reload_policy(ReloadPolicy::Manual)
         .try_into()?;
     let fast_field_cache = Arc::new(FastFieldCache::new());
-    // Pre-warm numeric and date fast-field columns in a background thread so startup
-    // remains instant while avoiding cold `BlockwiseLinear` footer opens on first queries.
-    {
-        let warm_searcher = reader.searcher();
-        let warm_cache = Arc::clone(&fast_field_cache);
-        let warm_schema = Arc::clone(schema);
-        if !warm_searcher.segment_readers().is_empty() {
-            let _ = std::thread::Builder::new()
-                .name("tantivy-ff-warm".to_string())
-                .spawn(move || {
-                    warm_cache.warm_numeric_and_date_fields(&warm_searcher, &warm_schema);
-                });
-        }
-    }
     let writer = GroupCommitWriter::spawn(
         index.clone(),
         reader.clone(),
         Arc::clone(&fast_field_cache),
         writer_cfg,
     )?;
+    // Pre-warm without delaying startup. A failed warmup only affects latency.
+    let warm_searcher = reader.searcher();
+    let warmup = if warm_searcher.segment_readers().is_empty() {
+        None
+    } else {
+        let warm_cache = Arc::clone(&fast_field_cache);
+        let warm_schema = Arc::clone(schema);
+        std::thread::Builder::new()
+            .name("tantivy-ff-warm".to_string())
+            .spawn(move || {
+                warm_cache.warm_numeric_and_date_fields(&warm_searcher, &warm_schema);
+            })
+            .inspect_err(|error| tracing::warn!(%error, "could not start fast-field warmup"))
+            .ok()
+    };
     Ok(OpenHandle {
         index,
         reader,
         writer,
+        scroll_lifetime: Arc::new(()),
+        warmup,
         fast_field_cache,
     })
 }
@@ -1000,3 +1113,7 @@ fn merge_json_patch(base: &mut Value, patch: Value) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "lifecycle_tests.rs"]
+mod lifecycle_tests;
