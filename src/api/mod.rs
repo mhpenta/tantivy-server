@@ -41,7 +41,10 @@ pub struct AppState {
     pub version: String,
 }
 
+pub type SharedState = Arc<AppState>;
+
 pub fn build_router(state: AppState) -> Router {
+    let state = Arc::new(state);
     let auth_keys: AuthKeys = state.config.auth.enabled.then(|| {
         state
             .config
@@ -196,7 +199,6 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             request_observability_middleware,
         ))
-        .layer(middleware::from_fn(es_headers_and_request_id))
         .layer(CompressionLayer::new())
         .layer(RequestDecompressionLayer::new())
         .layer(DefaultBodyLimit::max(max_body))
@@ -240,23 +242,27 @@ fn handle_panic(err: Box<dyn std::any::Any + Send + 'static>) -> Response {
 }
 
 async fn request_observability_middleware(
-    State(state): State<AppState>,
-    req: Request,
+    State(state): State<SharedState>,
+    mut req: Request,
     next: Next,
 ) -> Response {
-    let started = Instant::now();
-    let method = req.method().as_str().to_string();
-    let path = req.uri().path().to_string();
-    let route = req
-        .extensions()
-        .get::<MatchedPath>()
-        .map(|p| p.as_str().to_string())
-        .unwrap_or_else(|| "unmatched".to_string());
+    let request_id_header = HeaderName::from_static("x-request-id");
     let request_id = req
-        .extensions()
-        .get::<RequestId>()
-        .map(|r| r.0.clone())
-        .unwrap_or_default();
+        .headers()
+        .get(&request_id_header)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    req.extensions_mut().insert(RequestId(request_id.clone()));
+
+    let started = Instant::now();
+    let method = req.method().clone();
+    let uri = req.uri().clone();
+    let path = uri.path();
+    let matched = req.extensions().get::<MatchedPath>().cloned();
+    let route = matched.as_ref().map_or("unmatched", MatchedPath::as_str);
     let request_bytes = req
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -264,7 +270,7 @@ async fn request_observability_middleware(
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
 
-    let resp = next.run(req).await;
+    let mut resp = next.run(req).await;
     let duration = started.elapsed();
     let status = resp.status().as_u16();
     let response_bytes = resp
@@ -279,11 +285,11 @@ async fn request_observability_middleware(
         })
         .unwrap_or(0);
     let duration_ms = duration.as_millis() as u64;
-    let index = extract_index_name(&path);
+    let index = extract_index_name(path);
 
     state
         .metrics
-        .observe_request(&method, &route, status, duration);
+        .observe_request(method.as_str(), route, status, duration);
 
     let err_detail: Option<&str> = resp
         .extensions()
@@ -312,7 +318,7 @@ async fn request_observability_middleware(
             error = %error,
             "http request"
         );
-    } else if is_quiet_path(&path) && status < 400 {
+    } else if is_quiet_path(path) && status < 400 {
         tracing::debug!(
             request_id = %request_id,
             method = %method,
@@ -340,28 +346,12 @@ async fn request_observability_middleware(
         );
     }
 
-    resp
-}
-
-async fn es_headers_and_request_id(mut req: Request, next: Next) -> Response {
-    let req_id_header = HeaderName::from_static("x-request-id");
-    let req_id = req
-        .headers()
-        .get(&req_id_header)
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-    req.extensions_mut().insert(RequestId(req_id.clone()));
-
-    let mut resp = next.run(req).await;
     resp.headers_mut().insert(
         HeaderName::from_static("x-elastic-product"),
         HeaderValue::from_static("Elasticsearch"),
     );
-    if let Ok(val) = HeaderValue::from_str(&req_id) {
-        resp.headers_mut().insert(req_id_header, val);
+    if let Ok(val) = HeaderValue::from_str(&request_id) {
+        resp.headers_mut().insert(request_id_header, val);
     }
     resp
 }

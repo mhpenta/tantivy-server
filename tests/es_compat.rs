@@ -781,7 +781,34 @@ async fn es_compat_function_score_min_score_and_multi_match_dismax() {
     let (_, r_tie, _) = send_json(&app, Method::POST, "/articles/_search", Some(dismax_tie)).await;
     let score0 = r0["hits"]["hits"][0]["_score"].as_f64().unwrap();
     let score_tie = r_tie["hits"]["hits"][0]["_score"].as_f64().unwrap();
-    assert!(score_tie > score0, "tie_breaker=0.5 ({score_tie}) should exceed tie_breaker=0 ({score0})");
+    assert!(
+        score_tie > score0,
+        "tie_breaker=0.5 ({score_tie}) should exceed tie_breaker=0 ({score0})"
+    );
+
+    // A one-field multi_match must produce the same scores as the underlying
+    // clause with both the field boost and the overall boost applied.
+    for (mode, clause, text) in [
+        ("best_fields", "match", "search engine"),
+        ("most_fields", "match", "search engine"),
+        ("phrase", "match_phrase", "search engine"),
+        ("phrase_prefix", "match_phrase_prefix", "search eng"),
+    ] {
+        let multi = json!({"query":{"multi_match":{
+            "type":mode,"query":text,"fields":["body^2"],"boost":3,
+            "operator":"and","slop":1,"max_expansions":5
+        }}});
+        let single = json!({"query":{(clause):{"body":{
+            "query":text,"boost":6,"operator":"and","slop":1,"max_expansions":5
+        }}}});
+        let (status, actual, _) =
+            send_json(&app, Method::POST, "/articles/_search", Some(multi)).await;
+        assert_eq!(status, StatusCode::OK, "{mode}: {actual}");
+        let (_, expected, _) =
+            send_json(&app, Method::POST, "/articles/_search", Some(single)).await;
+        assert_eq!(actual["hits"]["total"]["value"], 2, "{mode}");
+        assert_eq!(actual["hits"], expected["hits"], "{mode}");
+    }
 
     // 6. intervals top-level boost & max_gaps > 50 rejection
     let iv_boost = json!({

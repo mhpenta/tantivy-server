@@ -336,21 +336,18 @@ impl SourceFilter {
             SourceFilter::All => Some(source),
             SourceFilter::None => None,
             SourceFilter::Filter { includes, excludes } => {
-                let Some(obj) = source.as_object() else {
+                let Value::Object(mut obj) = source else {
                     return Some(source);
                 };
-                let mut out = Map::new();
-                for (k, v) in obj {
+                obj.retain(|key, _| {
                     let included = includes.is_empty()
-                        || includes
-                            .iter()
-                            .any(|p| p == k || p.starts_with(&format!("{k}.")));
-                    let excluded = excludes.iter().any(|p| p == k);
-                    if included && !excluded {
-                        out.insert(k.clone(), v.clone());
-                    }
-                }
-                Some(Value::Object(out))
+                        || includes.iter().any(|p| {
+                            p.strip_prefix(key)
+                                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.'))
+                        });
+                    included && !excludes.iter().any(|p| p == key)
+                });
+                Some(Value::Object(obj))
             }
         }
     }
@@ -1150,14 +1147,14 @@ fn build_inner_hits_for_group(
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum SortKeys {
+pub(super) enum SortKeys {
     Single(SortValue),
     Multi(Vec<SortValue>),
 }
 
 impl SortKeys {
     #[inline]
-    fn cmp_with(&self, other: &Self, specs: &[SortSpec]) -> Ordering {
+    pub(super) fn cmp_with(&self, other: &Self, specs: &[SortSpec]) -> Ordering {
         match (self, other) {
             (SortKeys::Single(a), SortKeys::Single(b)) => {
                 let spec = &specs[0];
@@ -1179,7 +1176,7 @@ impl SortKeys {
         }
     }
 
-    fn into_vec(self) -> Vec<SortValue> {
+    pub(super) fn into_vec(self) -> Vec<SortValue> {
         match self {
             SortKeys::Single(v) => vec![v],
             SortKeys::Multi(v) => v,
@@ -1202,13 +1199,13 @@ fn cmp_sort_candidate(a: &SortCandidate, b: &SortCandidate, specs: &[SortSpec]) 
 
 /// Bounded max-heap keeping the `limit` smallest elements according to `cmp`
 /// (`items[0]` is the worst element currently retained).
-struct TopKHeap<T> {
+pub(super) struct TopKHeap<T> {
     items: Vec<T>,
     limit: usize,
 }
 
 impl<T> TopKHeap<T> {
-    fn new(limit: usize) -> Self {
+    pub(super) fn new(limit: usize) -> Self {
         Self {
             items: Vec::with_capacity(limit.min(64)),
             limit,
@@ -1216,7 +1213,7 @@ impl<T> TopKHeap<T> {
     }
 
     #[inline]
-    fn push_with<F>(&mut self, item: T, mut cmp: F)
+    pub(super) fn push_with<F>(&mut self, item: T, mut cmp: F)
     where
         F: FnMut(&T, &T) -> Ordering,
     {
@@ -1279,7 +1276,7 @@ impl<T> TopKHeap<T> {
         self.items
     }
 
-    fn into_sorted_vec<F>(mut self, cmp: F) -> Vec<T>
+    pub(super) fn into_sorted_vec<F>(mut self, cmp: F) -> Vec<T>
     where
         F: FnMut(&T, &T) -> Ordering,
     {
@@ -1652,7 +1649,7 @@ impl SegmentSortReaders {
     }
 
     #[inline]
-    fn extract_sort_keys(&self, doc: DocId, score: Score) -> SortKeys {
+    pub(super) fn extract_sort_keys(&self, doc: DocId, score: Score) -> SortKeys {
         if self.cols.len() == 1 {
             SortKeys::Single(Self::extract_col_value(&self.cols[0], doc, score))
         } else {
@@ -1724,6 +1721,19 @@ mod tests {
     use tantivy::query::{AllQuery, EmptyQuery, TermQuery};
     use tantivy::schema::IndexRecordOption;
     use tantivy::{Index, ReloadPolicy, Term};
+
+    #[test]
+    fn source_filter_keeps_dotted_parents_and_reuses_their_storage() {
+        let filter = SourceFilter::Filter {
+            includes: vec!["foo.bar".into(), "baz".into()],
+            excludes: vec!["baz".into()],
+        };
+        let source = json!({"f":1,"foo":{"bar":"value"},"baz":2,"foobar":3});
+        let ptr = source["foo"]["bar"].as_str().unwrap().as_ptr();
+        let out = filter.apply(source).unwrap();
+        assert_eq!(out, json!({"foo":{"bar":"value"}}));
+        assert_eq!(out["foo"]["bar"].as_str().unwrap().as_ptr(), ptr);
+    }
 
     #[test]
     fn top_k_heap_keeps_smallest_elements_in_order() {

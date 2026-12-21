@@ -4,11 +4,11 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde_json::{json, Value};
 
-use crate::api::{decode_path_segment, AppState};
+use crate::api::{decode_path_segment, SharedState};
 use crate::backup::{RestoreRequest, SnapshotRequest};
 use crate::error::{AppError, Result};
 
-fn require_snapshots(state: &AppState) -> Result<&std::sync::Arc<crate::backup::BackupManager>> {
+fn require_snapshots(state: &SharedState) -> Result<&std::sync::Arc<crate::backup::BackupManager>> {
     match state.snapshots.as_ref() {
         Some(mgr) if mgr.is_configured() => Ok(mgr),
         _ => Err(AppError::ServiceUnavailable(
@@ -17,14 +17,14 @@ fn require_snapshots(state: &AppState) -> Result<&std::sync::Arc<crate::backup::
     }
 }
 
-pub async fn list_snapshots(State(state): State<AppState>) -> Result<Json<Value>> {
+pub async fn list_snapshots(State(state): State<SharedState>) -> Result<Json<Value>> {
     let mgr = require_snapshots(&state)?;
     let snapshots = mgr.list_snapshots().await?;
     Ok(Json(json!({ "snapshots": snapshots })))
 }
 
 pub async fn create_snapshot(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(snapshot): Path<String>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
@@ -52,7 +52,7 @@ pub async fn create_snapshot(
 }
 
 pub async fn snapshot_status(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(snapshot): Path<String>,
 ) -> Result<Json<Value>> {
     let name = decode_path_segment(&snapshot);
@@ -62,7 +62,7 @@ pub async fn snapshot_status(
 }
 
 pub async fn restore_snapshot(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(snapshot): Path<String>,
     body: Bytes,
 ) -> Result<Json<Value>> {

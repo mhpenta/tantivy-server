@@ -4,7 +4,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::api::{split_index_names, AppState};
+use crate::api::{split_index_names, SharedState};
 use crate::engine::schema::parse_es_duration;
 use crate::error::{AppError, Result};
 
@@ -27,7 +27,7 @@ pub struct ScrollQueryParams {
 }
 
 pub async fn search_all(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Query(params): Query<SearchQueryParams>,
     body: Bytes,
 ) -> Result<Json<Value>> {
@@ -38,7 +38,7 @@ pub async fn search_all(
 }
 
 pub async fn search_index(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(index): Path<String>,
     Query(params): Query<SearchQueryParams>,
     body: Bytes,
@@ -51,7 +51,7 @@ pub async fn search_index(
 }
 
 pub async fn continue_scroll(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Query(params): Query<ScrollQueryParams>,
     body: Bytes,
 ) -> Result<Json<Value>> {
@@ -101,15 +101,12 @@ pub async fn continue_scroll(
     Ok(Json(resp))
 }
 
-pub async fn clear_scroll(
-    State(state): State<AppState>,
-    body: Bytes,
-) -> Result<Json<Value>> {
+pub async fn clear_scroll(State(state): State<SharedState>, body: Bytes) -> Result<Json<Value>> {
     clear_scroll_inner(state, None, body).await
 }
 
 pub async fn clear_scroll_by_id(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(scroll_id): Path<String>,
     body: Bytes,
 ) -> Result<Json<Value>> {
@@ -117,7 +114,7 @@ pub async fn clear_scroll_by_id(
 }
 
 async fn clear_scroll_inner(
-    state: AppState,
+    state: SharedState,
     path_id: Option<String>,
     body: Bytes,
 ) -> Result<Json<Value>> {
@@ -214,15 +211,12 @@ async fn clear_scroll_inner(
     })))
 }
 
-pub async fn count_all(
-    State(state): State<AppState>,
-    body: Bytes,
-) -> Result<Json<Value>> {
+pub async fn count_all(State(state): State<SharedState>, body: Bytes) -> Result<Json<Value>> {
     execute_count(state, &[], &body).await
 }
 
 pub async fn count_index(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(index): Path<String>,
     body: Bytes,
 ) -> Result<Json<Value>> {
@@ -230,7 +224,7 @@ pub async fn count_index(
     execute_count(state, &names, &body).await
 }
 
-async fn execute_count(state: AppState, names: &[String], body: &Bytes) -> Result<Json<Value>> {
+async fn execute_count(state: SharedState, names: &[String], body: &Bytes) -> Result<Json<Value>> {
     let parsed: Option<Value> = if body.is_empty() {
         None
     } else {

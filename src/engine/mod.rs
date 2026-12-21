@@ -69,13 +69,17 @@ pub enum AliasOp {
     Remove { index: String, alias: String },
 }
 
+#[derive(Clone)]
 pub struct Engine {
     root_dir: PathBuf,
     data_cfg: DataConfig,
     writer_cfg: WriterConfig,
-    indexes: RwLock<BTreeMap<String, Arc<ManagedIndex>>>,
-    aliases: RwLock<BTreeMap<String, BTreeSet<String>>>,
-    scrolls: ScrollManager,
+    // Serialize registry mutations separately so filesystem work never needs
+    // the read path's write lock. Acquire only after any per-index locks.
+    publication: Arc<tokio::sync::Mutex<()>>,
+    indexes: Arc<RwLock<BTreeMap<String, Arc<ManagedIndex>>>>,
+    aliases: Arc<RwLock<BTreeMap<String, BTreeSet<String>>>>,
+    scrolls: Arc<ScrollManager>,
 }
 
 impl Engine {
@@ -164,15 +168,17 @@ impl Engine {
             root_dir,
             data_cfg,
             writer_cfg,
-            indexes: RwLock::new(indexes),
-            aliases: RwLock::new(aliases),
-            scrolls: ScrollManager::new(),
+            publication: Default::default(),
+            indexes: Arc::new(RwLock::new(indexes)),
+            aliases: Arc::new(RwLock::new(aliases)),
+            scrolls: Arc::new(ScrollManager::new()),
         })
     }
 
     pub async fn shutdown(&self) {
         self.scrolls.clear_all();
         let handles: Vec<Arc<ManagedIndex>> = {
+            let _publication = self.publication.lock().await;
             let guard = self.indexes.read().await;
             guard.values().cloned().collect()
         };
@@ -206,79 +212,83 @@ impl Engine {
     pub async fn create_index(&self, name: &str, req: CreateIndexRequest) -> Result<IndexInfo> {
         validate_index_name(name)?;
 
-        let mut indexes = self.indexes.write().await;
-        let mut aliases_map = self.aliases.write().await;
+        let permit = self.publication.clone().lock_owned().await;
+        let engine = self.clone();
+        let name = name.to_owned();
+        let managed = crate::blocking(move || {
+            let _permit = permit;
+            engine.create_index_blocking(&name, req)
+        })
+        .await?;
+        Ok(managed.info().await)
+    }
 
-        if indexes.contains_key(name) || aliases_map.contains_key(name) {
-            return Err(AppError::IndexExists(name.to_string()));
+    fn create_index_blocking(
+        &self,
+        name: &str,
+        req: CreateIndexRequest,
+    ) -> Result<Arc<ManagedIndex>> {
+        let initial_aliases: Vec<String> = req
+            .aliases
+            .as_ref()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        {
+            let indexes = self.indexes.blocking_read();
+            if indexes.contains_key(name) || self.aliases.blocking_read().contains_key(name) {
+                return Err(AppError::IndexExists(name.to_owned()));
+            }
+            for alias in &initial_aliases {
+                validate_index_name(alias)?;
+                if indexes.contains_key(alias) {
+                    return Err(AppError::Invalid(format!(
+                        "alias '{alias}' conflicts with existing index"
+                    )));
+                }
+            }
         }
-
         let compiled = Arc::new(CompiledSchema::from_es_definition(
             req.settings.as_ref(),
             req.mappings.as_ref(),
         )?);
 
         let target_dir = self.root_dir.join(name);
-        if target_dir.exists() {
+        if target_dir.try_exists()? {
             return Err(AppError::IndexExists(name.to_string()));
         }
-
-        // Atomic staged creation: create Tantivy index + metadata in temp dir, then rename.
-        let staging_dir = self
-            .root_dir
-            .join(format!("{STAGING_PREFIX}{}-{}", name, Uuid::new_v4()));
-        fs::create_dir_all(&staging_dir)?;
-
-        let init_res: Result<IndexMetadata> = (|| {
-            let idx = Index::create_in_dir(&staging_dir, compiled.tantivy_schema.clone())?;
-            register_analyzers(&idx);
-            drop(idx);
-
-            let initial_aliases: Vec<String> = req
-                .aliases
-                .as_ref()
-                .map(|m| m.keys().cloned().collect())
-                .unwrap_or_default();
-
-            for a in &initial_aliases {
-                validate_index_name(a)?;
-                if indexes.contains_key(a) {
-                    return Err(AppError::Invalid(format!(
-                        "alias '{a}' conflicts with existing index"
-                    )));
-                }
-            }
-
-            let meta = IndexMetadata {
-                format_version: 1,
-                name: name.to_string(),
-                uuid: Uuid::new_v4().to_string(),
-                created_at: Utc::now(),
-                aliases: initial_aliases,
-                settings: req.settings.unwrap_or_else(|| json!({})),
-                mappings: req.mappings.unwrap_or_else(|| json!({})),
-                schema_spec: compiled.spec.clone(),
-                closed: false,
-            };
-            save_metadata(&staging_dir, &meta)?;
-            fs::rename(&staging_dir, &target_dir)?;
-            Ok(meta)
-        })();
-
-        let meta = match init_res {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&staging_dir);
-                return Err(e);
-            }
+        let stage = tempfile::Builder::new()
+            .prefix(STAGING_PREFIX)
+            .tempdir_in(&self.root_dir)?;
+        let idx = Index::create_in_dir(stage.path(), compiled.tantivy_schema.clone())?;
+        register_analyzers(&idx);
+        drop(idx);
+        let meta = IndexMetadata {
+            format_version: 1,
+            name: name.to_string(),
+            uuid: Uuid::new_v4().to_string(),
+            created_at: Utc::now(),
+            aliases: initial_aliases,
+            settings: req.settings.unwrap_or_else(|| json!({})),
+            mappings: req.mappings.unwrap_or_else(|| json!({})),
+            schema_spec: compiled.spec.clone(),
+            closed: false,
         };
-
-        let managed = Arc::new(ManagedIndex::from_created(
-            target_dir,
+        save_metadata(stage.path(), &meta)?;
+        fs::rename(stage.path(), &target_dir)?;
+        let managed = match ManagedIndex::from_created(
+            target_dir.clone(),
             meta.clone(),
             compiled,
             self.writer_cfg.clone(),
-        )?);
+        ) {
+            Ok(index) => Arc::new(index),
+            Err(e) => {
+                fs::rename(&target_dir, stage.path())?;
+                return Err(e);
+            }
+        };
+        let mut indexes = self.indexes.blocking_write();
+        let mut aliases_map = self.aliases.blocking_write();
         for alias in &meta.aliases {
             aliases_map
                 .entry(alias.clone())
@@ -290,47 +300,66 @@ impl Engine {
         drop(aliases_map);
         drop(indexes);
         tracing::info!(index = %name, uuid = %meta.uuid, "index created");
-        Ok(managed.info().await)
+        Ok(managed)
     }
 
     pub async fn delete_index(&self, name: &str) -> Result<()> {
         let managed = self.lookup_index(name).await?;
         let paused = managed.pause().await?;
-        let mut indexes = self.indexes.write().await;
-        if !indexes
-            .get(name)
-            .is_some_and(|idx| Arc::ptr_eq(idx, &managed))
-        {
-            return Err(AppError::IndexNotFound(name.to_string()));
-        }
-        let mut aliases_map = self.aliases.write().await;
-        let tombstone = self
-            .root_dir
-            .join(format!("{DELETING_PREFIX}{}-{}", name, Uuid::new_v4()));
-        if managed.dir.try_exists()? {
-            fs::rename(&managed.dir, &tombstone)?;
-        }
-        paused.retire();
-        indexes.remove(name);
-        for targets in aliases_map.values_mut() {
-            targets.remove(name);
-        }
-        aliases_map.retain(|_, v| !v.is_empty());
-        self.scrolls.close_for_index(name);
-        drop(aliases_map);
-        drop(indexes);
-        let _ = fs::remove_dir_all(&tombstone);
-        tracing::info!(index = %name, "index deleted");
-        Ok(())
+        let permit = self.publication.clone().lock_owned().await;
+        let engine = self.clone();
+        crate::blocking(move || {
+            let name = managed.name.as_str();
+            let mut indexes = engine.indexes.blocking_write();
+            if !indexes
+                .get(name)
+                .is_some_and(|idx| Arc::ptr_eq(idx, &managed))
+            {
+                return Err(AppError::IndexNotFound(name.to_string()));
+            }
+            let mut aliases_map = engine.aliases.blocking_write();
+            let tombstone =
+                engine
+                    .root_dir
+                    .join(format!("{DELETING_PREFIX}{}-{}", name, Uuid::new_v4()));
+            if managed.dir.try_exists()? {
+                fs::rename(&managed.dir, &tombstone)?;
+            }
+            paused.retire();
+            indexes.remove(name);
+            for targets in aliases_map.values_mut() {
+                targets.remove(name);
+            }
+            aliases_map.retain(|_, v| !v.is_empty());
+            engine.scrolls.close_for_index(name);
+            drop(aliases_map);
+            drop(indexes);
+            drop(permit);
+            let _ = fs::remove_dir_all(&tombstone);
+            tracing::info!(index = %name, "index deleted");
+            Ok(())
+        })
+        .await
     }
 
     pub async fn get_index(&self, name: &str) -> Result<Arc<ManagedIndex>> {
-        let resolved = self.resolve_index_names(&[name.to_string()]).await?;
-        let target = resolved
-            .into_iter()
-            .next()
-            .ok_or_else(|| AppError::IndexNotFound(name.to_string()))?;
-        self.lookup_index(&target).await
+        // Resolve the first live target in one registry view, without building
+        // a vector and a deduplication set for every single-document operation.
+        let indexes = self.indexes.read().await;
+        let target = if matches!(name, "_all" | "*") {
+            indexes.values().next()
+        } else if let Some(index) = indexes.get(name) {
+            Some(index)
+        } else {
+            self.aliases
+                .read()
+                .await
+                .get(name)
+                .and_then(|targets| targets.iter().find_map(|t| indexes.get(t)))
+        };
+        target
+            .cloned()
+            .ok_or_else(|| AppError::IndexNotFound(name.to_owned()))
     }
 
     async fn lookup_index(&self, name: &str) -> Result<Arc<ManagedIndex>> {
@@ -404,39 +433,63 @@ impl Engine {
     }
 
     pub async fn restore_index(&self, name: &str, source_dir: &Path) -> Result<()> {
-        validate_index_name(name)?;
-        if !source_dir.join(META_FILE_NAME).exists() {
-            return Err(AppError::Invalid(format!(
-                "restored index '{name}' is missing {META_FILE_NAME}"
-            )));
-        }
+        self.restore_from(name, source_dir.to_path_buf()).await
+    }
 
+    // An owned TempDir, when supplied by the backup manager, is removed by
+    // the staging worker before the old writer is paused.
+    pub(crate) async fn restore_from(
+        &self,
+        name: &str,
+        source: impl AsRef<Path> + Send + 'static,
+    ) -> Result<()> {
+        validate_index_name(name)?;
         // Keep staging and the final rename on the same filesystem. The guard
         // travels with the copy, so even an abandoned copy cleans up its files.
         let root = self.root_dir.clone();
-        let source = source_dir.to_owned();
-        let stage = tokio::task::spawn_blocking(move || -> Result<_> {
+        let restored_name = name.to_owned();
+        let (stage, meta) = crate::blocking(move || {
+            let source = source.as_ref();
+            if !source.join(META_FILE_NAME).try_exists()? {
+                return Err(AppError::Invalid(format!(
+                    "restored index '{restored_name}' is missing {META_FILE_NAME}"
+                )));
+            }
             let stage = tempfile::Builder::new()
                 .prefix(&format!("{STAGING_PREFIX}restore-"))
                 .tempdir_in(root)?;
-            crate::engine::index::copy_index_dir(&source, stage.path())?;
+            crate::engine::index::copy_index_dir(source, stage.path())?;
             validate_snapshot_files(stage.path())?;
-            Ok(stage)
+            let mut meta = index::load_metadata(stage.path())?;
+            meta.name = restored_name;
+            save_metadata(stage.path(), &meta)?;
+            Ok((stage, meta))
         })
-        .await
-        .map_err(|e| AppError::Internal(format!("restore copy panicked: {e}")))??;
-
-        let mut meta = crate::engine::index::load_metadata(stage.path())?;
-        meta.name = name.to_string();
-        save_metadata(stage.path(), &meta)?;
+        .await?;
 
         let existing = self.indexes.read().await.get(name).cloned();
         let previous = match &existing {
             Some(prev) => Some(prev.pause().await?),
             None => None,
         };
-        let mut indexes = self.indexes.write().await;
-        match (&existing, indexes.get(name)) {
+        let permit = self.publication.clone().lock_owned().await;
+        let engine = self.clone();
+        // Move the pause and publication guards with the swap. If the caller
+        // disconnects, the blocking worker still completes or rolls back.
+        crate::blocking(move || engine.install_restore(stage, meta, existing, previous, permit))
+            .await
+    }
+
+    fn install_restore(
+        &self,
+        stage: tempfile::TempDir,
+        meta: IndexMetadata,
+        existing: Option<Arc<ManagedIndex>>,
+        previous: Option<index::PausedIndex>,
+        permit: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<()> {
+        let name = meta.name.as_str();
+        match (&existing, self.indexes.blocking_read().get(name)) {
             (None, None) => {}
             (Some(old), Some(current)) if Arc::ptr_eq(old, current) => {}
             _ => {
@@ -445,7 +498,6 @@ impl Engine {
                 )))
             }
         }
-        let mut aliases_map = self.aliases.write().await;
         let target_dir = self.root_dir.join(name);
         let rollback_dir = self
             .root_dir
@@ -472,6 +524,8 @@ impl Engine {
         .unwrap_or_else(|_| Err(AppError::Internal("restored index failed to open".into())));
         match loaded {
             Ok(loaded) => {
+                let mut indexes = self.indexes.blocking_write();
+                let mut aliases_map = self.aliases.blocking_write();
                 if let Some(prev) = previous {
                     prev.retire();
                 }
@@ -491,6 +545,7 @@ impl Engine {
                 indexes.insert(name.to_string(), Arc::new(loaded));
                 drop(aliases_map);
                 drop(indexes);
+                drop(permit);
                 if had_existing_dir {
                     if let Err(error) = fs::remove_dir_all(&rollback_dir) {
                         tracing::warn!(%error, dir = %rollback_dir.display(), "rollback directory cleanup failed");
@@ -524,44 +579,50 @@ impl Engine {
             let state = idx.writable_state().await?;
             locked.push((idx, state));
         }
-        let indexes = self.indexes.read().await;
-        for op in &ops {
-            if let AliasOp::Add { alias, .. } = op {
-                validate_index_name(alias)?;
-                if indexes.contains_key(alias) {
-                    return Err(AppError::Invalid(format!(
-                        "alias '{alias}' conflicts with existing index"
-                    )));
+        let permit = self.publication.clone().lock_owned().await;
+        let engine = self.clone();
+        crate::blocking(move || {
+            let _permit = permit;
+            let indexes = engine.indexes.blocking_read();
+            for op in &ops {
+                if let AliasOp::Add { alias, .. } = op {
+                    validate_index_name(alias)?;
+                    if indexes.contains_key(alias) {
+                        return Err(AppError::Invalid(format!(
+                            "alias '{alias}' conflicts with existing index"
+                        )));
+                    }
                 }
             }
-        }
 
-        let mut aliases_map = self.aliases.write().await;
-        for op in ops {
-            match op {
-                AliasOp::Add { index, alias } => {
-                    aliases_map.entry(alias).or_default().insert(index);
-                }
-                AliasOp::Remove { index, alias } => {
-                    if let Some(set) = aliases_map.get_mut(&alias) {
-                        set.remove(&index);
-                        if set.is_empty() {
-                            aliases_map.remove(&alias);
+            let mut aliases_map = engine.aliases.blocking_write();
+            for op in ops {
+                match op {
+                    AliasOp::Add { index, alias } => {
+                        aliases_map.entry(alias).or_default().insert(index);
+                    }
+                    AliasOp::Remove { index, alias } => {
+                        if let Some(set) = aliases_map.get_mut(&alias) {
+                            set.remove(&index);
+                            if set.is_empty() {
+                                aliases_map.remove(&alias);
+                            }
                         }
                     }
                 }
             }
-        }
 
-        for (idx, mut state) in locked {
-            let aliases = aliases_map
-                .iter()
-                .filter(|(_, set)| set.contains(&idx.name))
-                .map(|(a, _)| a.clone())
-                .collect();
-            state.set_aliases(&idx.dir, aliases)?;
-        }
-        Ok(())
+            for (idx, mut state) in locked {
+                let aliases = aliases_map
+                    .iter()
+                    .filter(|(_, set)| set.contains(&idx.name))
+                    .map(|(a, _)| a.clone())
+                    .collect();
+                state.set_aliases(&idx.dir, aliases)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub async fn get_aliases(
@@ -612,10 +673,28 @@ impl Engine {
         refresh: RefreshPolicy,
     ) -> Result<Vec<BulkItemResult>> {
         let mut all_results = Vec::new();
-        for (idx_name, actions) in grouped {
-            let managed = self.get_index(&idx_name).await?;
-            let res = managed.bulk(actions, refresh).await?;
-            all_results.extend(res);
+        let mut groups = grouped.into_iter().peekable();
+        while let Some((name, _)) = groups.peek() {
+            let result = match self.get_index(name).await {
+                Ok(managed) => {
+                    let (_, actions) = groups.next().expect("peeked group");
+                    managed.bulk(actions, refresh).await
+                }
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(items) if all_results.is_empty() => all_results = items,
+                Ok(items) => all_results.extend(items),
+                Err(error) => {
+                    // Even freeing an unsubmitted bulk payload can tie up a
+                    // worker. Keep the failed group and all remaining ones here.
+                    return crate::blocking(move || {
+                        drop((groups, all_results));
+                        Err(error)
+                    })
+                    .await;
+                }
+            }
         }
         Ok(all_results)
     }

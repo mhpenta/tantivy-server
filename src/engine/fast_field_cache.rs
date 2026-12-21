@@ -22,11 +22,10 @@ enum CacheColKind {
     Str,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CacheKey {
-    segment_id: SegmentId,
-    field: String,
-    kind: CacheColKind,
+#[derive(Default)]
+struct CacheEntries {
+    columns: HashMap<(SegmentId, CacheColKind), HashMap<String, CachedCol>>,
+    len: usize,
 }
 
 #[derive(Clone)]
@@ -53,7 +52,7 @@ enum CachedCol {
 /// Stale segments are pruned via [`FastFieldCache::retain_segments`] after each reader reload.
 #[derive(Default)]
 pub struct FastFieldCache {
-    entries: RwLock<HashMap<CacheKey, CachedCol>>,
+    entries: RwLock<CacheEntries>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -74,72 +73,52 @@ impl FastFieldCache {
     }
 
     pub fn get_i64(&self, seg: &SegmentReader, field: &str) -> Option<Column<i64>> {
-        let key = CacheKey {
-            segment_id: seg.segment_id(),
-            field: field.to_string(),
-            kind: CacheColKind::I64,
-        };
-        if let Some(CachedCol::I64(col)) = self.lookup(&key) {
+        let key = (seg.segment_id(), CacheColKind::I64);
+        if let Some(CachedCol::I64(col)) = self.lookup(key, field) {
             return col;
         }
         let opened = seg.fast_fields().i64(field).ok();
-        self.insert(key, CachedCol::I64(opened.clone()));
+        self.insert(key, field, CachedCol::I64(opened.clone()));
         opened
     }
 
     pub fn get_f64(&self, seg: &SegmentReader, field: &str) -> Option<Column<f64>> {
-        let key = CacheKey {
-            segment_id: seg.segment_id(),
-            field: field.to_string(),
-            kind: CacheColKind::F64,
-        };
-        if let Some(CachedCol::F64(col)) = self.lookup(&key) {
+        let key = (seg.segment_id(), CacheColKind::F64);
+        if let Some(CachedCol::F64(col)) = self.lookup(key, field) {
             return col;
         }
         let opened = seg.fast_fields().f64(field).ok();
-        self.insert(key, CachedCol::F64(opened.clone()));
+        self.insert(key, field, CachedCol::F64(opened.clone()));
         opened
     }
 
     pub fn get_bool(&self, seg: &SegmentReader, field: &str) -> Option<Column<bool>> {
-        let key = CacheKey {
-            segment_id: seg.segment_id(),
-            field: field.to_string(),
-            kind: CacheColKind::Bool,
-        };
-        if let Some(CachedCol::Bool(col)) = self.lookup(&key) {
+        let key = (seg.segment_id(), CacheColKind::Bool);
+        if let Some(CachedCol::Bool(col)) = self.lookup(key, field) {
             return col;
         }
         let opened = seg.fast_fields().bool(field).ok();
-        self.insert(key, CachedCol::Bool(opened.clone()));
+        self.insert(key, field, CachedCol::Bool(opened.clone()));
         opened
     }
 
     pub fn get_date(&self, seg: &SegmentReader, field: &str) -> Option<Column<DateTime>> {
-        let key = CacheKey {
-            segment_id: seg.segment_id(),
-            field: field.to_string(),
-            kind: CacheColKind::Date,
-        };
-        if let Some(CachedCol::Date(col)) = self.lookup(&key) {
+        let key = (seg.segment_id(), CacheColKind::Date);
+        if let Some(CachedCol::Date(col)) = self.lookup(key, field) {
             return col;
         }
         let opened = seg.fast_fields().date(field).ok();
-        self.insert(key, CachedCol::Date(opened.clone()));
+        self.insert(key, field, CachedCol::Date(opened.clone()));
         opened
     }
 
     pub fn get_str(&self, seg: &SegmentReader, field: &str) -> Result<Option<StrColumn>> {
-        let key = CacheKey {
-            segment_id: seg.segment_id(),
-            field: field.to_string(),
-            kind: CacheColKind::Str,
-        };
-        if let Some(CachedCol::Str(col)) = self.lookup(&key) {
+        let key = (seg.segment_id(), CacheColKind::Str);
+        if let Some(CachedCol::Str(col)) = self.lookup(key, field) {
             return Ok(col);
         }
         let opened = seg.fast_fields().str(field)?;
-        self.insert(key, CachedCol::Str(opened.clone()));
+        self.insert(key, field, CachedCol::Str(opened.clone()));
         Ok(opened)
     }
 
@@ -175,12 +154,15 @@ impl FastFieldCache {
             .map(|r| r.segment_id())
             .collect();
         if let Ok(mut guard) = self.entries.write() {
-            guard.retain(|k, _| live.contains(&k.segment_id));
+            guard
+                .columns
+                .retain(|(segment, _), _| live.contains(segment));
+            guard.len = guard.columns.values().map(HashMap::len).sum();
         }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.read().map(|g| g.len()).unwrap_or(0)
+        self.entries.read().map(|g| g.len).unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -195,9 +177,9 @@ impl FastFieldCache {
         self.misses.load(Ordering::Relaxed)
     }
 
-    fn lookup(&self, key: &CacheKey) -> Option<CachedCol> {
+    fn lookup(&self, key: (SegmentId, CacheColKind), field: &str) -> Option<CachedCol> {
         let guard = self.entries.read().ok()?;
-        if let Some(val) = guard.get(key) {
+        if let Some(val) = guard.columns.get(&key).and_then(|fields| fields.get(field)) {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return Some(val.clone());
         }
@@ -205,12 +187,47 @@ impl FastFieldCache {
         None
     }
 
-    fn insert(&self, key: CacheKey, val: CachedCol) {
+    fn insert(&self, key: (SegmentId, CacheColKind), field: &str, val: CachedCol) {
         if let Ok(mut guard) = self.entries.write() {
-            if guard.len() >= MAX_CACHED_COLUMNS && !guard.contains_key(&key) {
-                guard.clear();
+            // Another reader might have populated this column since the miss.
+            if guard
+                .columns
+                .get(&key)
+                .is_some_and(|fields| fields.contains_key(field))
+            {
+                return;
             }
-            guard.entry(key).or_insert(val);
+            if guard.len >= MAX_CACHED_COLUMNS {
+                guard.columns.clear();
+                guard.len = 0;
+            }
+            guard
+                .columns
+                .entry(key)
+                .or_default()
+                .insert(field.to_owned(), val);
+            guard.len += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_cap_counts_columns_across_fields_and_kinds() {
+        let cache = FastFieldCache::new();
+        let segment = SegmentId::generate_random();
+        let key = (segment, CacheColKind::I64);
+        for i in 0..MAX_CACHED_COLUMNS {
+            cache.insert(key, &i.to_string(), CachedCol::I64(None));
+        }
+        cache.insert(key, "0", CachedCol::I64(None));
+        assert_eq!(cache.len(), MAX_CACHED_COLUMNS);
+        assert!(matches!(cache.lookup(key, "0"), Some(CachedCol::I64(None))));
+        cache.insert((segment, CacheColKind::Bool), "0", CachedCol::Bool(None));
+        assert_eq!(cache.len(), 1);
+        assert!(cache.lookup(key, "0").is_none());
     }
 }

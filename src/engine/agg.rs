@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -1714,28 +1714,66 @@ impl SegmentCollector for DocAddressSegmentCollector {
     }
 }
 
+// Borrow strings and integers on a hit. Float bits preserve the distinction
+// between -0.0 and 0.0 made by the previous formatted keys, unlike Value::eq.
+#[derive(Default)]
+struct StoredBuckets<T> {
+    values: HashMap<Value, T>,
+    floats: HashMap<u64, T>,
+}
+
+impl<T: Default> StoredBuckets<T> {
+    fn visit(&mut self, value: &Value, update: impl FnOnce(&mut T)) {
+        if value.is_f64() {
+            let bits = value.as_f64().expect("float").to_bits();
+            update(self.floats.entry(bits).or_default());
+        } else if value.is_string() || value.is_boolean() || value.is_number() {
+            if let Some(slot) = self.values.get_mut(value) {
+                update(slot);
+            } else {
+                let mut slot = T::default();
+                update(&mut slot);
+                self.values.insert(value.clone(), slot);
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.values.len() + self.floats.len()
+    }
+
+    fn into_entries(self) -> impl Iterator<Item = (Value, T)> {
+        self.values.into_iter().chain(
+            self.floats
+                .into_iter()
+                .map(|(bits, slot)| (Value::from(f64::from_bits(bits)), slot)),
+        )
+    }
+}
+
 enum StoredAggAcc<'a> {
     Cardinality {
-        source_path: String,
-        seen: HashSet<String>,
+        source_path: Vec<&'a str>,
+        seen: StoredBuckets<()>,
     },
     ValueCount {
-        source_path: String,
+        source_path: Vec<&'a str>,
         count: u64,
     },
     Terms {
         field: String,
-        source_path: String,
+        source_path: Vec<&'a str>,
         size: usize,
         min_doc_count: u64,
         order_by_key: bool,
         order_desc: bool,
-        counts: HashMap<String, (Value, u64)>,
+        // Count and last document ordinal avoid a fresh set of keys per document.
+        counts: StoredBuckets<(u64, usize)>,
         sub_aggs: Option<&'a Map<String, Value>>,
     },
     NumericMetric {
         kind: &'static str,
-        source_path: String,
+        source_path: Vec<&'a str>,
         count: u64,
         sum: f64,
         min: Option<f64>,
@@ -1772,12 +1810,14 @@ fn execute_stored_fallback_aggs(
         let (kind, field) = agg_target_field(obj).unwrap();
         let source_path = schema
             .field_spec(field)
-            .map(|s| s.source_path.clone())
-            .unwrap_or_else(|| field.strip_suffix(".keyword").unwrap_or(field).to_string());
+            .map(|s| s.source_path.as_str())
+            .unwrap_or_else(|| field.strip_suffix(".keyword").unwrap_or(field))
+            .split('.')
+            .collect();
         let acc = match kind {
             "cardinality" => StoredAggAcc::Cardinality {
                 source_path,
-                seen: HashSet::new(),
+                seen: StoredBuckets::default(),
             },
             "value_count" => StoredAggAcc::ValueCount {
                 source_path,
@@ -1800,7 +1840,7 @@ fn execute_stored_fallback_aggs(
                     min_doc_count,
                     order_by_key,
                     order_desc,
-                    counts: HashMap::new(),
+                    counts: StoredBuckets::default(),
                     sub_aggs,
                 }
             }
@@ -1816,9 +1856,7 @@ fn execute_stored_fallback_aggs(
         accs.push((name, acc));
     }
 
-    let mut doc_keys: HashSet<String> = HashSet::new();
-
-    for addr in addrs {
+    for (ordinal, addr) in addrs.into_iter().enumerate() {
         let doc: TantivyDocument = searcher.doc(addr)?;
         let Some(raw) = doc
             .get_first(schema.source_field)
@@ -1829,40 +1867,27 @@ fn execute_stored_fallback_aggs(
         let Ok(source) = serde_json::from_str::<Value>(raw) else {
             continue;
         };
-        let mut vals_buf: Vec<&Value> = Vec::with_capacity(4);
-
         for (_, acc) in &mut accs {
-            vals_buf.clear();
             match acc {
                 StoredAggAcc::Cardinality { source_path, seen } => {
-                    extract_json_leaf_values(&source, source_path, &mut vals_buf);
-                    for v in &vals_buf {
-                        if let Some((canon, _)) = canonical_agg_key(v) {
-                            seen.insert(canon);
-                        }
-                    }
+                    visit_json_leaves(&source, source_path, &mut |v| seen.visit(v, |_| {}));
                 }
                 StoredAggAcc::ValueCount { source_path, count } => {
-                    extract_json_leaf_values(&source, source_path, &mut vals_buf);
-                    *count += vals_buf.len() as u64;
+                    visit_json_leaves(&source, source_path, &mut |_| *count += 1);
                 }
                 StoredAggAcc::Terms {
                     source_path,
                     counts,
                     ..
                 } => {
-                    extract_json_leaf_values(&source, source_path, &mut vals_buf);
-                    doc_keys.clear();
-                    for v in &vals_buf {
-                        if let Some((canon, json_k)) = canonical_agg_key(v) {
-                            if doc_keys.insert(canon.clone()) {
-                                counts
-                                    .entry(canon)
-                                    .and_modify(|e| e.1 += 1)
-                                    .or_insert((json_k, 1));
+                    visit_json_leaves(&source, source_path, &mut |v| {
+                        counts.visit(v, |(count, last)| {
+                            if *count == 0 || *last != ordinal {
+                                *count += 1;
+                                *last = ordinal;
                             }
-                        }
-                    }
+                        });
+                    });
                 }
                 StoredAggAcc::NumericMetric {
                     source_path,
@@ -1872,15 +1897,14 @@ fn execute_stored_fallback_aggs(
                     max,
                     ..
                 } => {
-                    extract_json_leaf_values(&source, source_path, &mut vals_buf);
-                    for v in &vals_buf {
+                    visit_json_leaves(&source, source_path, &mut |v| {
                         if let Some(f) = value_as_f64(v) {
                             *count += 1;
                             *sum += f;
                             *min = Some(min.map_or(f, |m| m.min(f)));
                             *max = Some(max.map_or(f, |m| m.max(f)));
                         }
-                    }
+                    });
                 }
             }
         }
@@ -1901,34 +1925,63 @@ fn execute_stored_fallback_aggs(
                 sub_aggs,
                 ..
             } => {
-                let mut entries: Vec<(Value, u64)> = counts
-                    .into_values()
-                    .filter(|(_, c)| *c >= min_doc_count)
+                // Preserve the existing JSON-escaped ordering for strings.
+                // Serialize only once per distinct key, never in the comparator.
+                let mut entries: Vec<_> = counts
+                    .into_entries()
+                    .filter(|(_, (n, _))| *n >= min_doc_count)
+                    .map(|(key, (n, _))| {
+                        let text = (!key.is_number()).then(|| key.to_string());
+                        (key, n, text)
+                    })
                     .collect();
                 entries.sort_by(|a, b| {
+                    let by_key = || match (a.0.as_f64(), b.0.as_f64()) {
+                        (Some(x), Some(y)) => x.total_cmp(&y),
+                        (None, None) => a.2.cmp(&b.2),
+                        // JSON strings precede numbers, booleans follow them.
+                        (Some(_), None) => {
+                            if b.0.is_string() {
+                                std::cmp::Ordering::Greater
+                            } else {
+                                std::cmp::Ordering::Less
+                            }
+                        }
+                        (None, Some(_)) => {
+                            if a.0.is_string() {
+                                std::cmp::Ordering::Less
+                            } else {
+                                std::cmp::Ordering::Greater
+                            }
+                        }
+                    };
                     if order_by_key {
-                        let ord = cmp_json_keys(&a.0, &b.0);
-                        if order_desc { ord.reverse() } else { ord }
+                        let ord = by_key();
+                        if order_desc {
+                            ord.reverse()
+                        } else {
+                            ord
+                        }
                     } else {
                         let ord = a.1.cmp(&b.1);
                         let ord = if order_desc { ord.reverse() } else { ord };
-                        ord.then_with(|| cmp_json_keys(&a.0, &b.0))
+                        ord.then_with(by_key)
                     }
                 });
                 let mut sum_other = 0u64;
                 if entries.len() > size {
-                    for (_, c) in &entries[size..] {
+                    for (_, c, _) in &entries[size..] {
                         sum_other += *c;
                     }
                     entries.truncate(size);
                 }
                 let mut buckets = Vec::with_capacity(entries.len());
-                for (k, c) in entries {
+                for (k, c, _) in entries {
                     let mut b = Map::new();
-                    b.insert("key".into(), k.clone());
+                    b.insert("key".into(), k);
                     b.insert("doc_count".into(), json!(c));
                     if let Some(subs) = sub_aggs {
-                        let filter_val = json!({ "term": { field.as_str(): k } });
+                        let filter_val = json!({ "term": { field.as_str(): b["key"] } });
                         let compiled = compile_es_query_with_cache(
                             &filter_val,
                             schema,
@@ -1993,63 +2046,21 @@ fn execute_stored_fallback_aggs(
     Ok((out, total_matches))
 }
 
-fn extract_json_leaf_values<'a>(val: &'a Value, dotted_path: &str, out: &mut Vec<&'a Value>) {
-    let parts: Vec<&str> = dotted_path.split('.').collect();
-    extract_json_path_rec(val, &parts, out);
-}
-
-fn extract_json_path_rec<'a>(val: &'a Value, parts: &[&str], out: &mut Vec<&'a Value>) {
-    if parts.is_empty() {
-        match val {
-            Value::Null => {}
-            Value::Array(arr) => {
-                for item in arr {
-                    extract_json_path_rec(item, &[], out);
-                }
-            }
-            other => out.push(other),
-        }
-        return;
-    }
+fn visit_json_leaves(val: &Value, parts: &[&str], visit: &mut impl FnMut(&Value)) {
     match val {
-        Value::Object(map) => {
-            if let Some(child) = map.get(parts[0]) {
-                extract_json_path_rec(child, &parts[1..], out);
-            }
-        }
+        Value::Null => {}
         Value::Array(arr) => {
             for item in arr {
-                extract_json_path_rec(item, parts, out);
+                visit_json_leaves(item, parts, visit);
+            }
+        }
+        _ if parts.is_empty() => visit(val),
+        Value::Object(map) => {
+            if let Some(child) = map.get(parts[0]) {
+                visit_json_leaves(child, &parts[1..], visit);
             }
         }
         _ => {}
-    }
-}
-
-fn canonical_agg_key(v: &Value) -> Option<(String, Value)> {
-    match v {
-        Value::Null => None,
-        Value::String(s) => Some((format!("s:{s}"), Value::String(s.clone()))),
-        Value::Bool(b) => Some((format!("b:{b}"), Value::Bool(*b))),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Some((format!("i:{i}"), json!(i)))
-            } else if let Some(u) = n.as_u64() {
-                Some((format!("u:{u}"), json!(u)))
-            } else if let Some(f) = n.as_f64() {
-                Some((format!("f:{f}"), json!(f)))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn cmp_json_keys(a: &Value, b: &Value) -> std::cmp::Ordering {
-    match (a.as_f64(), b.as_f64()) {
-        (Some(x), Some(y)) => x.total_cmp(&y),
-        _ => a.to_string().cmp(&b.to_string()),
     }
 }
 
@@ -2241,17 +2252,17 @@ fn merge_single_agg(def_obj: &Map<String, Value>, vals: &[&Value]) -> Value {
                 }
             }
         }
-        let mut sorted: Vec<(Value, u64)> = counts.into_values().collect();
-        sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_string().cmp(&b.0.to_string())));
+        let mut sorted: Vec<_> = counts.into_iter().collect();
+        sorted.sort_by(|(ka, (_, a)), (kb, (_, b))| b.cmp(a).then_with(|| ka.cmp(kb)));
         if sorted.len() > size {
-            for (_, c) in &sorted[size..] {
+            for (_, (_, c)) in &sorted[size..] {
                 sum_other += *c;
             }
             sorted.truncate(size);
         }
         let buckets: Vec<Value> = sorted
             .into_iter()
-            .map(|(k, c)| json!({ "key": k, "doc_count": c }))
+            .map(|(_, (k, c))| json!({ "key": k, "doc_count": c }))
             .collect();
         return json!({
             "doc_count_error_upper_bound": 0,
@@ -2376,4 +2387,26 @@ fn merge_single_agg(def_obj: &Map<String, Value>, vals: &[&Value]) -> Value {
     }
 
     vals[0].clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_keys_preserve_types_and_signed_zero_in_nested_arrays() {
+        let source = json!({"a":[{"b":[0, -0.0, 0.0, null, false, "0"]},{"b":[["0"], 0]}]});
+        let mut buckets = StoredBuckets::<usize>::default();
+        visit_json_leaves(&source, &["a", "b"], &mut |v| buckets.visit(v, |n| *n += 1));
+        assert_eq!(buckets.len(), 5);
+        let counts: BTreeMap<_, _> = buckets
+            .into_entries()
+            .map(|(k, n)| (k.to_string(), n))
+            .collect();
+        assert_eq!(counts["0"], 2);
+        assert_eq!(counts["\"0\""], 2);
+        for key in ["-0.0", "0.0", "false"] {
+            assert_eq!(counts[key], 1);
+        }
+    }
 }

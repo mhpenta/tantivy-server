@@ -4,12 +4,12 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde_json::{json, Map, Value};
 
-use crate::api::{split_index_names, AppState};
+use crate::api::{split_index_names, SharedState};
 use crate::engine::{AliasOp, CreateIndexRequest};
 use crate::error::{AppError, Result};
 
 pub async fn create_index(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(index): Path<String>,
     body: Bytes,
 ) -> Result<Json<Value>> {
@@ -27,17 +27,14 @@ pub async fn create_index(
 }
 
 pub async fn delete_index(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
     state.engine.delete_index(&index).await?;
     Ok(Json(json!({ "acknowledged": true })))
 }
 
-pub async fn head_index(
-    State(state): State<AppState>,
-    Path(index): Path<String>,
-) -> StatusCode {
+pub async fn head_index(State(state): State<SharedState>, Path(index): Path<String>) -> StatusCode {
     let names = split_index_names(&index);
     if state.engine.index_exists(&names).await {
         StatusCode::OK
@@ -47,7 +44,7 @@ pub async fn head_index(
 }
 
 pub async fn get_index(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
     let names = split_index_names(&index);
@@ -80,7 +77,7 @@ pub async fn get_index(
 }
 
 pub async fn open_index(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
     let managed = state.engine.get_index(&index).await?;
@@ -89,7 +86,7 @@ pub async fn open_index(
 }
 
 pub async fn close_index(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
     let managed = state.engine.get_index(&index).await?;
@@ -99,7 +96,7 @@ pub async fn close_index(
 }
 
 pub async fn refresh_index(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
     let names = split_index_names(&index);
@@ -113,13 +110,13 @@ pub async fn refresh_index(
     })))
 }
 
-pub async fn get_aliases_all(State(state): State<AppState>) -> Result<Json<Value>> {
+pub async fn get_aliases_all(State(state): State<SharedState>) -> Result<Json<Value>> {
     let map = state.engine.get_aliases(None, None).await?;
     Ok(Json(Value::Object(map)))
 }
 
 pub async fn get_alias_by_name(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(alias): Path<String>,
 ) -> Result<Json<Value>> {
     let aliases = split_index_names(&alias);
@@ -128,7 +125,7 @@ pub async fn get_alias_by_name(
 }
 
 pub async fn head_alias_by_name(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(alias): Path<String>,
 ) -> StatusCode {
     let aliases = split_index_names(&alias);
@@ -140,7 +137,7 @@ pub async fn head_alias_by_name(
 }
 
 pub async fn get_index_aliases(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
     let indexes = split_index_names(&index);
@@ -149,7 +146,7 @@ pub async fn get_index_aliases(
 }
 
 pub async fn get_index_alias(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path((index, alias)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
     let indexes = split_index_names(&index);
@@ -162,7 +159,7 @@ pub async fn get_index_alias(
 }
 
 pub async fn head_index_alias(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path((index, alias)): Path<(String, String)>,
 ) -> StatusCode {
     let indexes = split_index_names(&index);
@@ -180,7 +177,7 @@ pub async fn head_index_alias(
 }
 
 pub async fn put_index_alias(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path((index, alias)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
     state
@@ -191,7 +188,7 @@ pub async fn put_index_alias(
 }
 
 pub async fn delete_index_alias(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path((index, alias)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
     state
@@ -202,7 +199,7 @@ pub async fn delete_index_alias(
 }
 
 pub async fn update_aliases(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>> {
     let actions = body

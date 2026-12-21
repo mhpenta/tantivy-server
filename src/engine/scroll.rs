@@ -13,7 +13,7 @@ use crate::engine::highlight::HighlightRequest;
 use crate::engine::query::HighlightSpec;
 use crate::engine::schema::CompiledSchema;
 use crate::engine::search::{
-    cmp_sort_keys, hydrate_hit, SearchHit, SegmentSortReaders, SortSpec, SortValue, SourceFilter,
+    hydrate_hit, SearchHit, SegmentSortReaders, SortKeys, SortSpec, SourceFilter, TopKHeap,
 };
 use crate::error::{AppError, Result};
 
@@ -34,9 +34,18 @@ pub struct PinnedScrollShard {
 
 #[derive(Debug, Clone)]
 struct ScrollCursor {
-    keys: Vec<SortValue>,
+    keys: SortKeys,
     shard_idx: usize,
     addr: DocAddress,
+}
+
+impl ScrollCursor {
+    fn cmp_with(&self, other: &Self, specs: &[SortSpec]) -> Ordering {
+        self.keys
+            .cmp_with(&other.keys, specs)
+            .then_with(|| self.shard_idx.cmp(&other.shard_idx))
+            .then_with(|| self.addr.cmp(&other.addr))
+    }
 }
 
 pub struct ScrollContext {
@@ -83,7 +92,13 @@ impl ScrollContext {
                 .unwrap_or(true);
         let compute_score = expose_score || self.force_scoring;
 
-        let mut page_candidates: Vec<(usize, DocAddress, Score, Vec<SortValue>)> = Vec::new();
+        // Use a single bounded heap with the same total order as the cursor.
+        let specs = self
+            .shards
+            .first()
+            .map_or(&[][..], |s| s.sort_specs.as_slice());
+        let cmp = |a: &(ScrollCursor, Score), b: &(ScrollCursor, Score)| a.0.cmp_with(&b.0, specs);
+        let mut heap = TopKHeap::new(self.page_size);
         let mut page_total = 0u64;
         let mut page_max_score: Option<f64> = None;
 
@@ -102,7 +117,6 @@ impl ScrollContext {
                     ))?
             };
 
-            let mut shard_candidates: Vec<(DocAddress, Score, Vec<SortValue>)> = Vec::new();
             for (seg_ord, seg_reader) in shard.searcher.segment_readers().iter().enumerate() {
                 let alive = seg_reader.alive_bitset();
                 let mut scorer = weight.scorer(seg_reader, 1.0)?;
@@ -113,38 +127,33 @@ impl ScrollContext {
                 let mut readers: Option<SegmentSortReaders> = None;
                 while doc != TERMINATED {
                     if alive.map_or(true, |b| b.is_alive(doc)) {
-                        let readers_ref = match readers.as_ref() {
-                            Some(r) => r,
-                            None => readers.insert(SegmentSortReaders::open_cached(
-                                seg_reader,
-                                &shard.sort_specs,
-                                Some(&shard.fast_field_cache),
-                            )?),
-                        };
                         page_total += 1;
                         let score = if compute_score { scorer.score() } else { 0.0 };
                         if expose_score {
                             let s64 = score as f64;
                             page_max_score = Some(page_max_score.map_or(s64, |m| m.max(s64)));
                         }
-                        let addr = DocAddress::new(seg_ord as u32, doc);
-                        let keys = readers_ref.extract_keys(doc, score);
-                        let after_cursor = match &self.cursor {
-                            Some(cur) => {
-                                cmp_scroll_pos(
-                                    &keys,
-                                    shard_idx,
-                                    addr,
-                                    &cur.keys,
-                                    cur.shard_idx,
-                                    cur.addr,
+                        if self.page_size > 0 {
+                            let readers_ref = match readers.as_ref() {
+                                Some(r) => r,
+                                None => readers.insert(SegmentSortReaders::open_cached(
+                                    seg_reader,
                                     &shard.sort_specs,
-                                ) == Ordering::Greater
+                                    Some(&shard.fast_field_cache),
+                                )?),
+                            };
+                            let pos = ScrollCursor {
+                                keys: readers_ref.extract_sort_keys(doc, score),
+                                shard_idx,
+                                addr: DocAddress::new(seg_ord as u32, doc),
+                            };
+                            if self
+                                .cursor
+                                .as_ref()
+                                .is_none_or(|cur| pos.cmp_with(cur, specs).is_gt())
+                            {
+                                heap.push_with((pos, score), cmp);
                             }
-                            None => true,
-                        };
-                        if after_cursor {
-                            shard_candidates.push((addr, score, keys));
                         }
                     }
                     doc = scorer.advance();
@@ -157,15 +166,6 @@ impl ScrollContext {
                 }
             }
 
-            shard_candidates.sort_by(|a, b| {
-                cmp_sort_keys(&a.2, &b.2, &shard.sort_specs).then_with(|| a.0.cmp(&b.0))
-            });
-            if shard_candidates.len() > self.page_size {
-                shard_candidates.truncate(self.page_size);
-            }
-            for (addr, score, keys) in shard_candidates {
-                page_candidates.push((shard_idx, addr, score, keys));
-            }
         }
 
         if !self.has_total {
@@ -174,29 +174,20 @@ impl ScrollContext {
             self.has_total = true;
         }
 
-        if self.shards.len() > 1 {
-            let specs = &self.shards[0].sort_specs;
-            page_candidates.sort_by(|a, b| {
-                cmp_scroll_pos(&a.3, a.0, a.1, &b.3, b.0, b.1, specs)
-            });
-            if page_candidates.len() > self.page_size {
-                page_candidates.truncate(self.page_size);
-            }
-        }
-
-        if page_candidates.is_empty() || self.page_size == 0 {
-            self.exhausted = true;
-        } else {
-            let last = page_candidates.last().unwrap();
-            self.cursor = Some(ScrollCursor {
-                keys: last.3.clone(),
-                shard_idx: last.0,
-                addr: last.1,
-            });
-        }
+        let page_candidates = heap.into_sorted_vec(cmp);
+        self.cursor = page_candidates.last().map(|(pos, _)| pos.clone());
+        self.exhausted = self.cursor.is_none();
 
         let mut hits: Vec<SearchHit> = Vec::with_capacity(page_candidates.len());
-        for (shard_idx, addr, score, keys) in page_candidates {
+        for (
+            ScrollCursor {
+                keys,
+                shard_idx,
+                addr,
+            },
+            score,
+        ) in page_candidates
+        {
             let shard = &self.shards[shard_idx];
             let hit_score = if expose_score {
                 Some(score as f64)
@@ -204,7 +195,7 @@ impl ScrollContext {
                 None
             };
             let sort_out = if self.has_explicit_sort {
-                Some(keys)
+                Some(keys.into_vec())
             } else {
                 None
             };
@@ -247,20 +238,6 @@ impl ScrollContext {
             }
         })
     }
-}
-
-fn cmp_scroll_pos(
-    a_keys: &[SortValue],
-    a_shard: usize,
-    a_addr: DocAddress,
-    b_keys: &[SortValue],
-    b_shard: usize,
-    b_addr: DocAddress,
-    specs: &[SortSpec],
-) -> Ordering {
-    cmp_sort_keys(a_keys, b_keys, specs)
-        .then_with(|| a_shard.cmp(&b_shard))
-        .then_with(|| a_addr.cmp(&b_addr))
 }
 
 struct ScrollEntry {
@@ -462,6 +439,79 @@ mod tests {
     use super::*;
     use crate::config::DataConfig;
     use crate::engine::Engine;
+
+    #[tokio::test]
+    async fn tied_pages_across_indexes_resume_without_skips_or_duplicates() {
+        use crate::engine::{index::BulkAction, writer::RefreshPolicy, CreateIndexRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(
+            DataConfig {
+                dir: dir.path().display().to_string(),
+                ..Default::default()
+            },
+            crate::config::WriterConfig {
+                num_threads: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let names = ["one".to_owned(), "two".to_owned()];
+        for name in &names {
+            engine
+                .create_index(
+                    name,
+                    CreateIndexRequest {
+                        mappings: Some(json!({"properties":{"rank":{"type":"long"}}})),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let actions = [1, 3, 3, 2]
+                .into_iter()
+                .enumerate()
+                .map(|(i, rank)| BulkAction::Index {
+                    id: format!("{name}-{i}"),
+                    source: json!({"rank":rank}),
+                })
+                .collect();
+            engine
+                .get_index(name)
+                .await
+                .unwrap()
+                .bulk(actions, RefreshPolicy::WaitFor)
+                .await
+                .unwrap();
+        }
+
+        for size in [0, 1, 3, 8] {
+            let body = json!({"_scroll_ttl":"1m", "size":size, "sort":[{"rank":"desc"}]});
+            let mut page = engine.search_es(&names, &body).await.unwrap();
+            let mut ids = Vec::new();
+            loop {
+                assert_eq!(page["hits"]["total"]["value"], 8);
+                let hits = page["hits"]["hits"].as_array().unwrap();
+                assert!(hits.len() <= size);
+                if hits.is_empty() {
+                    break;
+                }
+                ids.extend(hits.iter().map(|h| h["_id"].as_str().unwrap().to_owned()));
+                assert!(ids.len() <= 8);
+                page = engine
+                    .continue_scroll(page["_scroll_id"].as_str().unwrap(), None)
+                    .await
+                    .unwrap();
+            }
+            if size > 0 {
+                assert_eq!(
+                    ids,
+                    ["one-1", "one-2", "two-1", "two-2", "one-3", "two-3", "one-0", "two-0"]
+                );
+            }
+            engine.clear_scroll(&[], true);
+        }
+        engine.shutdown().await;
+    }
 
     #[tokio::test]
     async fn invalidate_even_while_a_page_holds_the_context_lock() {

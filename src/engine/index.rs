@@ -41,12 +41,19 @@ fn slow_query_threshold_ms() -> u64 {
     })
 }
 
+fn search_parallelism() -> usize {
+    static CPUS: OnceLock<usize> = OnceLock::new();
+    *CPUS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+    })
+}
+
 fn shared_search_executor() -> Option<Executor> {
     static EXEC: OnceLock<Option<Executor>> = OnceLock::new();
     EXEC.get_or_init(|| {
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2);
+        let cpus = search_parallelism();
         if cpus <= 1 {
             return None;
         }
@@ -56,10 +63,7 @@ fn shared_search_executor() -> Option<Executor> {
 }
 
 fn adaptive_multithread_limit() -> usize {
-    let cpus = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2);
-    (cpus / 2).max(1)
+    (search_parallelism() / 2).max(1)
 }
 
 struct InFlightGuard(Arc<AtomicUsize>);
@@ -159,14 +163,14 @@ pub(super) struct IndexState {
 }
 
 impl IndexState {
-    fn info(&self, dir: &Path, searcher: Option<&Searcher>) -> IndexInfo {
+    fn info(&self, disk_size_bytes: u64, searcher: Option<&Searcher>) -> IndexInfo {
         let meta = &self.meta;
         IndexInfo {
             name: meta.name.clone(),
             uuid: meta.uuid.clone(),
             state: if searcher.is_some() { "open" } else { "close" }.to_string(),
             doc_count: searcher.map_or(0, Searcher::num_docs),
-            disk_size_bytes: dir_size(dir),
+            disk_size_bytes,
             created_at: meta.created_at,
             aliases: meta.aliases.clone(),
             settings: meta.settings.clone(),
@@ -266,9 +270,24 @@ impl ManagedIndex {
     }
 
     pub async fn info(&self) -> IndexInfo {
-        let guard = self.state.read().await;
+        let guard = self.state.clone().read_owned().await;
         let searcher = guard.handle.as_ref().map(|h| h.reader.searcher());
-        guard.info(&self.dir, searcher.as_ref())
+        let mut info = guard.info(0, searcher.as_ref());
+        if guard.retired {
+            // The path may already belong to a different index.
+            return info;
+        }
+        let dir = self.dir.clone();
+        info.disk_size_bytes = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            dir_size(&dir)
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, index = %self.name, "disk size unavailable");
+            0
+        });
+        info
     }
 
     pub async fn is_open(&self) -> bool {
@@ -290,20 +309,29 @@ impl ManagedIndex {
     }
 
     pub async fn set_aliases(&self, aliases: Vec<String>) -> Result<()> {
-        self.writable_state().await?.set_aliases(&self.dir, aliases)
+        let mut state = self.writable_state().await?;
+        let dir = self.dir.clone();
+        crate::blocking(move || state.set_aliases(&dir, aliases)).await
     }
 
     pub async fn open(&self) -> Result<IndexInfo> {
-        {
-            let mut state = self.writable_state().await?;
-            if state.handle.is_none() {
-                let opened = open_handle(&self.dir, &self.schema, &self.writer_cfg)?;
+        let mut state = self.writable_state().await?;
+        if state.handle.is_none() {
+            let dir = self.dir.clone();
+            let schema = self.schema.clone();
+            let cfg = self.writer_cfg.clone();
+            crate::blocking(move || {
+                let opened = open_handle(&dir, &schema, &cfg)?;
                 let mut meta = state.meta.clone();
                 meta.closed = false;
-                save_metadata(&self.dir, &meta)?;
+                save_metadata(&dir, &meta)?;
                 state.meta = meta;
                 state.handle = Some(opened);
-            }
+                Ok(())
+            })
+            .await?;
+        } else {
+            drop(state);
         }
         Ok(self.info().await)
     }
@@ -338,22 +366,19 @@ impl ManagedIndex {
         if state.handle.is_none() {
             return Ok(());
         }
-        if persist_close {
-            let mut meta = state.meta.clone();
-            meta.closed = true;
-            save_metadata(&self.dir, &meta)?;
-            state.meta = meta;
-        }
-        // No cancellation point between saving the flag and taking the handle.
-        // Keep the lock until the old writer has released its directory lock,
-        // even if the caller goes away before shutdown completes.
-        let handle = state.handle.take().expect("checked open handle");
-        tokio::task::spawn_blocking(move || {
-            let _guard = state;
-            handle.shutdown()
+        let dir = self.dir.clone();
+        // The worker owns the state through both persistence and shutdown,
+        // including when the original request is cancelled.
+        crate::blocking(move || {
+            if persist_close {
+                let mut meta = state.meta.clone();
+                meta.closed = true;
+                save_metadata(&dir, &meta)?;
+                state.meta = meta;
+            }
+            state.handle.take().expect("checked open handle").shutdown()
         })
         .await
-        .map_err(|e| AppError::Internal(format!("writer shutdown failed: {e}")))?
     }
 
     pub async fn flush(&self) -> Result<()> {
@@ -381,7 +406,7 @@ impl ManagedIndex {
         let src_dir = self.dir.clone();
         let dst_dir = dest_dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            let info = state.info(&src_dir, pinned_searcher.as_ref());
+            let info = state.info(dir_size(&src_dir), pinned_searcher.as_ref());
             copy_index_dir(&src_dir, &dst_dir)?;
             Ok(info)
         })
@@ -437,8 +462,28 @@ impl ManagedIndex {
     }
 
     pub async fn get_document(&self, id: &str) -> Result<Option<Value>> {
-        let (searcher, _) = self.searcher_and_index().await?;
-        let term = Term::from_field_text(self.schema.id_field, id);
+        let searcher = self.read_handle().await?.reader.searcher();
+        // Avoid queueing a second task for short point lookups when Tokio
+        // can hand the worker's other tasks to a replacement thread.
+        if matches!(
+            tokio::runtime::Handle::current().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        ) {
+            return tokio::task::block_in_place(|| {
+                Self::read_document(&searcher, &self.schema, id)
+            });
+        }
+        let schema = self.schema.clone();
+        let id = id.to_owned();
+        crate::blocking(move || Self::read_document(&searcher, &schema, &id)).await
+    }
+
+    fn read_document(
+        searcher: &Searcher,
+        schema: &CompiledSchema,
+        id: &str,
+    ) -> Result<Option<Value>> {
+        let term = Term::from_field_text(schema.id_field, id);
         let q = TermQuery::new(term, IndexRecordOption::Basic);
         let top = searcher.search(&q, &TopDocs::with_limit(1).order_by_score())?;
         let Some((_, addr)) = top.first() else {
@@ -446,7 +491,7 @@ impl ManagedIndex {
         };
         let doc: TantivyDocument = searcher.doc(*addr)?;
         let raw = doc
-            .get_first(self.schema.source_field)
+            .get_first(schema.source_field)
             .and_then(|v| v.as_str())
             .unwrap_or("{}");
         let parsed: Value = serde_json::from_str(raw)?;
@@ -508,45 +553,44 @@ impl ManagedIndex {
         Ok(created)
     }
 
-    pub async fn bulk(&self, actions: Vec<BulkAction>, refresh: RefreshPolicy) -> Result<Vec<BulkItemResult>> {
-        let writer = self.clone_writer().await?;
+    pub async fn bulk(
+        &self,
+        actions: Vec<BulkAction>,
+        refresh: RefreshPolicy,
+    ) -> Result<Vec<BulkItemResult>> {
+        let (writer, reader) = {
+            let h = self.read_handle().await?;
+            (h.writer.clone(), h.reader.clone())
+        };
+        let schema = self.schema.clone();
+        let name = self.name.clone();
+        // Batch the lookups and document builds together. Keep enqueueing the
+        // writes in the caller so cancelling preparation cannot submit a batch.
+        let (ops, results) =
+            crate::blocking(move || Self::prepare_bulk(&name, &schema, &reader, actions)).await?;
+        if !ops.is_empty() {
+            writer.apply(ops, refresh).await?;
+        }
+        Ok(results)
+    }
+
+    fn prepare_bulk(
+        name: &str,
+        schema: &CompiledSchema,
+        reader: &IndexReader,
+        actions: Vec<BulkAction>,
+    ) -> Result<(Vec<WriteOp>, Vec<BulkItemResult>)> {
         let mut ops = Vec::with_capacity(actions.len());
         let mut results = Vec::with_capacity(actions.len());
 
         for action in actions {
+            let create = matches!(action, BulkAction::Create { .. });
             match action {
-                BulkAction::Index { id, source } => match self.schema.build_document(&id, &source) {
-                    Ok(doc) => {
-                        ops.push(WriteOp::Upsert {
-                            id_term: Term::from_field_text(self.schema.id_field, &id),
-                            doc,
-                        });
+                BulkAction::Index { id, source } | BulkAction::Create { id, source } => {
+                    if create && Self::read_document(&reader.searcher(), schema, &id)?.is_some() {
                         results.push(BulkItemResult {
-                            action: "index".into(),
-                            index: self.name.clone(),
-                            id,
-                            status: 201,
-                            result: Some("created".into()),
-                            error: None,
-                        });
-                    }
-                    Err(e) => results.push(BulkItemResult {
-                        action: "index".into(),
-                        index: self.name.clone(),
-                        id,
-                        status: 400,
-                        result: None,
-                        error: Some(serde_json::json!({
-                            "type": "mapper_parsing_exception",
-                            "reason": e.to_string()
-                        })),
-                    }),
-                },
-                BulkAction::Create { id, source } => {
-                    if self.get_document(&id).await?.is_some() {
-                        results.push(BulkItemResult {
-                            action: "create".into(),
-                            index: self.name.clone(),
+                            action: if create { "create" } else { "index" }.into(),
+                            index: name.to_owned(),
                             id,
                             status: 409,
                             result: None,
@@ -557,15 +601,15 @@ impl ManagedIndex {
                         });
                         continue;
                     }
-                    match self.schema.build_document(&id, &source) {
+                    match schema.build_document(&id, &source) {
                         Ok(doc) => {
                             ops.push(WriteOp::Upsert {
-                                id_term: Term::from_field_text(self.schema.id_field, &id),
+                                id_term: Term::from_field_text(schema.id_field, &id),
                                 doc,
                             });
                             results.push(BulkItemResult {
-                                action: "create".into(),
-                                index: self.name.clone(),
+                                action: if create { "create" } else { "index" }.into(),
+                                index: name.to_owned(),
                                 id,
                                 status: 201,
                                 result: Some("created".into()),
@@ -573,8 +617,8 @@ impl ManagedIndex {
                             });
                         }
                         Err(e) => results.push(BulkItemResult {
-                            action: "create".into(),
-                            index: self.name.clone(),
+                            action: if create { "create" } else { "index" }.into(),
+                            index: name.to_owned(),
                             id,
                             status: 400,
                             result: None,
@@ -587,11 +631,11 @@ impl ManagedIndex {
                 }
                 BulkAction::Delete { id } => {
                     ops.push(WriteOp::Delete {
-                        id_term: Term::from_field_text(self.schema.id_field, &id),
+                        id_term: Term::from_field_text(schema.id_field, &id),
                     });
                     results.push(BulkItemResult {
                         action: "delete".into(),
-                        index: self.name.clone(),
+                        index: name.to_owned(),
                         id,
                         status: 200,
                         result: Some("deleted".into()),
@@ -599,13 +643,13 @@ impl ManagedIndex {
                     });
                 }
                 BulkAction::Update { id, doc, upsert } => {
-                    let existing = self.get_document(&id).await?;
+                    let existing = Self::read_document(&reader.searcher(), schema, &id)?;
                     let merged = match existing {
                         Some(mut base) => {
                             if let Err(e) = merge_json_patch(&mut base, doc) {
                                 results.push(BulkItemResult {
                                     action: "update".into(),
-                                    index: self.name.clone(),
+                                    index: name.to_owned(),
                                     id,
                                     status: 400,
                                     result: None,
@@ -622,7 +666,7 @@ impl ManagedIndex {
                         None => {
                             results.push(BulkItemResult {
                                 action: "update".into(),
-                                index: self.name.clone(),
+                                index: name.to_owned(),
                                 id,
                                 status: 404,
                                 result: None,
@@ -634,15 +678,15 @@ impl ManagedIndex {
                             continue;
                         }
                     };
-                    match self.schema.build_document(&id, &merged) {
+                    match schema.build_document(&id, &merged) {
                         Ok(tdoc) => {
                             ops.push(WriteOp::Upsert {
-                                id_term: Term::from_field_text(self.schema.id_field, &id),
+                                id_term: Term::from_field_text(schema.id_field, &id),
                                 doc: tdoc,
                             });
                             results.push(BulkItemResult {
                                 action: "update".into(),
-                                index: self.name.clone(),
+                                index: name.to_owned(),
                                 id,
                                 status: 200,
                                 result: Some("updated".into()),
@@ -651,7 +695,7 @@ impl ManagedIndex {
                         }
                         Err(e) => results.push(BulkItemResult {
                             action: "update".into(),
-                            index: self.name.clone(),
+                            index: name.to_owned(),
                             id,
                             status: 400,
                             result: None,
@@ -665,10 +709,7 @@ impl ManagedIndex {
             }
         }
 
-        if !ops.is_empty() {
-            writer.apply(ops, refresh).await?;
-        }
-        Ok(results)
+        Ok((ops, results))
     }
 
     pub async fn delete_by_query(&self, query_val: &Value, refresh: RefreshPolicy) -> Result<u64> {
@@ -1068,10 +1109,12 @@ pub fn dir_size(path: &Path) -> u64 {
     let mut total = 0u64;
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                total += dir_size(&p);
-            } else if let Ok(meta) = entry.metadata() {
+            // Reuse the size lookup for the file type. Only directories
+            // and symlinks need a path or a second filesystem call.
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() || (meta.is_symlink() && entry.path().is_dir()) {
+                total += dir_size(&entry.path());
+            } else {
                 total += meta.len();
             }
         }

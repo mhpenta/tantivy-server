@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde_json::Value;
@@ -206,20 +207,21 @@ fn parse_scanner(v: Option<&Value>, hl_type: &str) -> Result<BoundaryScanner> {
     }
 }
 
-fn extract_source_string(source: &Value, path: &str) -> Option<String> {
+fn extract_source_string<'a>(source: &'a Value, path: &str) -> Option<Cow<'a, str>> {
     let mut cur = source;
     for part in path.split('.') {
         cur = cur.get(part)?;
     }
     match cur {
-        Value::String(s) => Some(s.clone()),
+        Value::String(s) => Some(Cow::Borrowed(s)),
         Value::Array(arr) => {
-            let joined: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
-            if joined.is_empty() {
-                None
-            } else {
-                Some(joined.join(" "))
+            let mut parts = arr.iter().filter_map(Value::as_str);
+            let mut text = Cow::Borrowed(parts.next()?);
+            for part in parts {
+                text.to_mut().push(' ');
+                text.to_mut().push_str(part);
             }
+            Some(text)
         }
         _ => None,
     }
@@ -316,7 +318,15 @@ fn highlight_text(
         let mut stream = tok.token_stream(text);
         while stream.advance() {
             let t = stream.token();
-            let word = t.text.to_lowercase();
+            let word = if t
+                .text
+                .bytes()
+                .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+            {
+                Cow::Borrowed(t.text.as_str())
+            } else {
+                Cow::Owned(t.text.to_lowercase())
+            };
             if is_matched_word(&word, field_terms, field_prefixes, field_wildcards) {
                 matches.push(Span {
                     start: t.offset_from,
@@ -537,32 +547,32 @@ fn is_matched_word(
 }
 
 /// Glob wildcard matcher (`*` matches 0+ chars, `?` matches 1 char) for highlight spans.
-fn wildcard_matches(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_pi, mut star_ti) = (None, 0usize);
-
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
+fn wildcard_matches(mut pattern: &str, mut text: &str) -> bool {
+    // Both cursors always point at Unicode scalar boundaries. After a '*'
+    // retry the suffix with one more character consumed by that star.
+    let mut star = None;
+    while let Some(ch) = text.chars().next() {
+        if let Some(rest) = pattern.strip_prefix('*') {
+            pattern = rest;
+            star = Some((pattern, text));
+        } else if let Some(rest) = pattern
+            .strip_prefix('?')
+            .or_else(|| pattern.strip_prefix(ch))
+        {
+            pattern = rest;
+            text = &text[ch.len_utf8()..];
+        } else if let Some((suffix, matched)) = star {
+            let Some(next) = matched.chars().next() else {
+                return false;
+            };
+            text = &matched[next.len_utf8()..];
+            pattern = suffix;
+            star = Some((suffix, text));
         } else {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    pattern.trim_start_matches('*').is_empty()
 }
 
 fn snap_boundaries(
@@ -733,6 +743,15 @@ fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn wildcard_backtracks_at_unicode_boundaries() {
+        assert!(wildcard_matches("*é?月", "béé🚀月"));
+        assert!(wildcard_matches("**?*?", "猫犬"));
+        assert!(!wildcard_matches("??", "猫"));
+        assert!(wildcard_matches("***", ""));
+        assert!(!wildcard_matches("*月", "月曜"));
+    }
 
     #[test]
     fn phrase_highlight_does_not_leak_stray_single_words() {

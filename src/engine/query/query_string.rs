@@ -137,74 +137,61 @@ pub(crate) fn compile_query_string(
 }
 
 fn lex_qs(input: &str) -> Result<Vec<QsToken>> {
-    let chars: Vec<char> = input.chars().collect();
-    let len = chars.len();
-    let mut i = 0usize;
+    let mut chars = input.chars();
     let mut tokens = Vec::new();
 
-    while i < len {
-        // Skip whitespace
-        while i < len && chars[i].is_whitespace() {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-
-        match chars[i] {
-            '(' => {
-                tokens.push(QsToken::LParen);
-                i += 1;
+    while let Some(ch) = chars.clone().next() {
+        match ch {
+            c if c.is_whitespace() => {
+                chars.next();
             }
-            ')' => {
-                tokens.push(QsToken::RParen);
-                i += 1;
+            '(' | ')' | '!' => {
+                chars.next();
+                tokens.push(match ch {
+                    '(' => QsToken::LParen,
+                    ')' => QsToken::RParen,
+                    _ => QsToken::Not,
+                });
             }
-            '!' => {
-                tokens.push(QsToken::Not);
-                i += 1;
-            }
-            '&' if i + 1 < len && chars[i + 1] == '&' => {
+            '&' if chars.as_str().starts_with("&&") => {
+                chars.nth(1);
                 tokens.push(QsToken::And);
-                i += 2;
             }
-            '|' if i + 1 < len && chars[i + 1] == '|' => {
+            '|' if chars.as_str().starts_with("||") => {
+                chars.nth(1);
                 tokens.push(QsToken::Or);
-                i += 2;
             }
-            '+' => {
-                if i + 1 < len && !chars[i + 1].is_whitespace() && chars[i + 1] != ')' {
-                    tokens.push(QsToken::Plus);
+            '+' | '-' => {
+                chars.next();
+                if chars
+                    .clone()
+                    .next()
+                    .is_some_and(|c| !c.is_whitespace() && c != ')')
+                {
+                    tokens.push(if ch == '+' {
+                        QsToken::Plus
+                    } else {
+                        QsToken::Minus
+                    });
                 }
-                i += 1;
-            }
-            '-' => {
-                if i + 1 < len && !chars[i + 1].is_whitespace() && chars[i + 1] != ')' {
-                    tokens.push(QsToken::Minus);
-                }
-                i += 1;
             }
             '"' => {
-                i += 1; // consume opening quote
+                chars.next();
                 let mut text = String::new();
                 let mut closed = false;
-                while i < len {
-                    if chars[i] == '\\' {
-                        i += 1;
-                        if i >= len {
-                            return Err(AppError::Invalid(
-                                "query_string syntax error: dangling escape in quoted phrase".into(),
-                            ));
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => text.push(chars.next().ok_or_else(|| {
+                            AppError::Invalid(
+                                "query_string syntax error: dangling escape in quoted phrase"
+                                    .into(),
+                            )
+                        })?),
+                        '"' => {
+                            closed = true;
+                            break;
                         }
-                        text.push(chars[i]);
-                        i += 1;
-                    } else if chars[i] == '"' {
-                        i += 1;
-                        closed = true;
-                        break;
-                    } else {
-                        text.push(chars[i]);
-                        i += 1;
+                        _ => text.push(c),
                     }
                 }
                 if !closed {
@@ -213,68 +200,54 @@ fn lex_qs(input: &str) -> Result<Vec<QsToken>> {
                     ));
                 }
                 let mut slop = 0u32;
-                if i < len && chars[i] == '~' {
-                    i += 1;
-                    let start = i;
-                    while i < len && chars[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                    if i == start {
+                if chars.as_str().starts_with('~') {
+                    chars.next();
+                    let num_str = take_while(&mut chars, |c| c.is_ascii_digit());
+                    if num_str.is_empty() {
                         return Err(AppError::Invalid(
                             "query_string syntax error: phrase proximity '~' requires a non-negative integer".into(),
                         ));
                     }
-                    let num_str: String = chars[start..i].iter().collect();
                     slop = num_str.parse::<u32>().map_err(|_| {
                         AppError::Invalid(format!(
                             "query_string syntax error: invalid phrase slop '{num_str}'"
                         ))
                     })?;
                 }
-                let boost = lex_optional_boost(&chars, &mut i)?;
-                if i < len && !is_token_boundary(chars[i]) {
+                let boost = lex_optional_boost(&mut chars)?;
+                if let Some(ch) = chars.clone().next().filter(|&c| !is_token_boundary(c)) {
                     return Err(AppError::Invalid(format!(
                         "query_string syntax error: unexpected character '{}' after quoted phrase",
-                        chars[i]
+                        ch
                     )));
                 }
                 tokens.push(QsToken::Phrase { text, slop, boost });
             }
             '[' | '{' => {
-                let lower_incl = chars[i] == '[';
-                i += 1;
-                let mut inner = String::new();
-                let mut closed_with: Option<char> = None;
-                while i < len {
-                    if chars[i] == ']' || chars[i] == '}' {
-                        closed_with = Some(chars[i]);
-                        i += 1;
-                        break;
-                    }
-                    inner.push(chars[i]);
-                    i += 1;
-                }
-                let Some(close_ch) = closed_with else {
+                let lower_incl = ch == '[';
+                chars.next();
+                let inner = take_while(&mut chars, |c| c != ']' && c != '}');
+                let Some(close_ch) = chars.next() else {
                     return Err(AppError::Invalid(
                         "query_string syntax error: unterminated range expression".into(),
                     ));
                 };
                 let upper_incl = close_ch == ']';
-                let (lower, upper) = split_range_bounds(&inner).ok_or_else(|| {
+                let (lower, upper) = split_range_bounds(inner).ok_or_else(|| {
                     AppError::Invalid(format!(
                         "query_string syntax error: invalid range '[{inner}]'; expected '[lower TO upper]'"
                     ))
                 })?;
-                if i < len && chars[i] == '~' {
+                if chars.as_str().starts_with('~') {
                     return Err(AppError::Invalid(
                         "query_string syntax error: proximity '~' is not valid after bracket expression".into(),
                     ));
                 }
-                let boost = lex_optional_boost(&chars, &mut i)?;
-                if i < len && !is_token_boundary(chars[i]) {
+                let boost = lex_optional_boost(&mut chars)?;
+                if let Some(ch) = chars.clone().next().filter(|&c| !is_token_boundary(c)) {
                     return Err(AppError::Invalid(format!(
                         "query_string syntax error: unexpected character '{}' after range",
-                        chars[i]
+                        ch
                     )));
                 }
                 tokens.push(QsToken::Range {
@@ -288,7 +261,7 @@ fn lex_qs(input: &str) -> Result<Vec<QsToken>> {
             ']' | '}' => {
                 return Err(AppError::Invalid(format!(
                     "query_string syntax error: unexpected '{}'",
-                    chars[i]
+                    ch
                 )));
             }
             '~' => {
@@ -298,7 +271,7 @@ fn lex_qs(input: &str) -> Result<Vec<QsToken>> {
             }
             '^' => {
                 if matches!(tokens.last(), Some(QsToken::RParen)) {
-                    if let Some(b) = lex_optional_boost(&chars, &mut i)? {
+                    if let Some(b) = lex_optional_boost(&mut chars)? {
                         tokens.push(QsToken::GroupBoost(b));
                         continue;
                     }
@@ -317,36 +290,29 @@ fn lex_qs(input: &str) -> Result<Vec<QsToken>> {
                 let mut has_unescaped_wildcard = false;
                 let mut has_escape = false;
                 let mut is_field_prefix = false;
-                while i < len {
-                    let ch = chars[i];
-                    if ch == '\\' {
+                while let Some(c) = chars.clone().next() {
+                    if c == '\\' {
                         has_escape = true;
-                        i += 1;
-                        if i >= len {
-                            return Err(AppError::Invalid(
+                        chars.next();
+                        text.push(chars.next().ok_or_else(|| {
+                            AppError::Invalid(
                                 "query_string syntax error: dangling escape '\\'".into(),
-                            ));
-                        }
-                        text.push(chars[i]);
-                        i += 1;
-                    } else if ch == ':' {
-                        i += 1;
+                            )
+                        })?);
+                    } else if c == ':' {
+                        chars.next();
                         is_field_prefix = true;
                         break;
-                    } else if ch.is_whitespace()
-                        || matches!(ch, '(' | ')' | '"' | '[' | ']' | '{' | '}' | '~' | '^')
+                    } else if is_token_boundary(c)
+                        || matches!(c, '"' | '[' | ']' | '{' | '}' | '~' | '^')
+                        || chars.as_str().starts_with("&&")
+                        || chars.as_str().starts_with("||")
                     {
                         break;
-                    } else if ch == '&' && i + 1 < len && chars[i + 1] == '&' {
-                        break;
-                    } else if ch == '|' && i + 1 < len && chars[i + 1] == '|' {
-                        break;
                     } else {
-                        if ch == '*' || ch == '?' {
-                            has_unescaped_wildcard = true;
-                        }
-                        text.push(ch);
-                        i += 1;
+                        has_unescaped_wildcard |= matches!(c, '*' | '?');
+                        text.push(c);
+                        chars.next();
                     }
                 }
 
@@ -379,16 +345,12 @@ fn lex_qs(input: &str) -> Result<Vec<QsToken>> {
                 }
 
                 let mut fuzziness = None;
-                if i < len && chars[i] == '~' {
-                    i += 1;
-                    let start = i;
-                    while i < len && !is_token_boundary(chars[i]) && chars[i] != '^' {
-                        i += 1;
-                    }
-                    if i == start {
+                if chars.as_str().starts_with('~') {
+                    chars.next();
+                    let fstr = take_while(&mut chars, |c| !is_token_boundary(c) && c != '^');
+                    if fstr.is_empty() {
                         fuzziness = Some(2);
                     } else {
-                        let fstr: String = chars[start..i].iter().collect();
                         let dist = fstr.parse::<u8>().map_err(|_| {
                             AppError::Invalid(format!(
                                 "query_string syntax error: invalid fuzziness '~{fstr}'"
@@ -403,11 +365,11 @@ fn lex_qs(input: &str) -> Result<Vec<QsToken>> {
                     }
                 }
 
-                let boost = lex_optional_boost(&chars, &mut i)?;
-                if i < len && !is_token_boundary(chars[i]) {
+                let boost = lex_optional_boost(&mut chars)?;
+                if let Some(ch) = chars.clone().next().filter(|&c| !is_token_boundary(c)) {
                     return Err(AppError::Invalid(format!(
                         "query_string syntax error: unexpected character '{}' after term '{text}'",
-                        chars[i]
+                        ch
                     )));
                 }
 
@@ -428,21 +390,27 @@ fn is_token_boundary(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '(' | ')')
 }
 
-fn lex_optional_boost(chars: &[char], i: &mut usize) -> Result<Option<Score>> {
-    if *i >= chars.len() || chars[*i] != '^' {
+// Chars keeps the cursor on UTF-8 boundaries. Borrow the consumed slice for
+// numeric suffixes and ranges instead of building temporary strings.
+fn take_while<'a>(chars: &mut std::str::Chars<'a>, accept: impl Fn(char) -> bool) -> &'a str {
+    let start = chars.as_str();
+    while chars.clone().next().is_some_and(&accept) {
+        chars.next();
+    }
+    &start[..start.len() - chars.as_str().len()]
+}
+
+fn lex_optional_boost(chars: &mut std::str::Chars<'_>) -> Result<Option<Score>> {
+    if !chars.as_str().starts_with('^') {
         return Ok(None);
     }
-    *i += 1;
-    let start = *i;
-    while *i < chars.len() && !is_token_boundary(chars[*i]) {
-        *i += 1;
-    }
-    if *i == start {
+    chars.next();
+    let s = take_while(chars, |c| !is_token_boundary(c));
+    if s.is_empty() {
         return Err(AppError::Invalid(
             "query_string syntax error: '^' requires a numeric boost".into(),
         ));
     }
-    let s: String = chars[start..*i].iter().collect();
     let b = s.parse::<f64>().map_err(|_| {
         AppError::Invalid(format!("query_string syntax error: invalid boost '^{s}'"))
     })?;
@@ -455,12 +423,16 @@ fn lex_optional_boost(chars: &[char], i: &mut usize) -> Result<Option<Score>> {
 }
 
 fn split_range_bounds(inner: &str) -> Option<(String, String)> {
-    let trimmed = inner.trim();
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-    if parts.len() == 3 && parts[1] == "TO" {
-        return Some((parts[0].to_string(), parts[2].to_string()));
+    let mut parts = inner.split_whitespace();
+    let lower = parts.next()?;
+    if parts.next()? != "TO" {
+        return None;
     }
-    None
+    let upper = parts.next()?;
+    parts
+        .next()
+        .is_none()
+        .then(|| (lower.to_owned(), upper.to_owned()))
 }
 
 struct QsParser<'a> {
@@ -970,4 +942,54 @@ fn combine_field_disjunction(mut subs: Vec<(Occur, Box<dyn Query>)>) -> Box<dyn 
         return subs.pop().unwrap().1;
     }
     Box::new(BooleanQuery::new(subs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unicode_escapes_and_suffixes_keep_character_boundaries() {
+        use QsToken::*;
+        assert_eq!(
+            lex_qs(r#"+名:("café \"猫\""~2^1.5 OR 雪\ 山~1)^3 && [ä TO 月}"#).unwrap(),
+            vec![
+                Plus,
+                FieldPrefix("名".into()),
+                LParen,
+                Phrase {
+                    text: "café \"猫\"".into(),
+                    slop: 2,
+                    boost: Some(1.5)
+                },
+                Or,
+                Term {
+                    text: "雪 山".into(),
+                    has_unescaped_wildcard: false,
+                    fuzziness: Some(1),
+                    boost: None
+                },
+                RParen,
+                GroupBoost(3.0),
+                And,
+                Range {
+                    lower_incl: true,
+                    upper_incl: false,
+                    lower: "ä".into(),
+                    upper: "月".into(),
+                    boost: None
+                },
+            ]
+        );
+        for invalid in [
+            "é\\",
+            "\"月\\",
+            "月^猫",
+            "月~猫",
+            "[ä TO 雪 extra]",
+            "\"猫\"~",
+        ] {
+            assert!(lex_qs(invalid).is_err(), "{invalid}");
+        }
+    }
 }

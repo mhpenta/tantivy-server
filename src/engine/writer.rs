@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tantivy::query::Query;
@@ -154,6 +155,20 @@ impl GroupCommitWriter {
     }
 }
 
+// Use the channel's own wakeups with the dedicated writer thread's timer.
+// An unpark racing with park leaves a token, so a notification cannot be lost.
+struct WriterWake(thread::Thread);
+
+impl Wake for WriterWake {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
 fn run_writer_loop(
     mut writer: IndexWriter,
     reader: IndexReader,
@@ -162,102 +177,75 @@ fn run_writer_loop(
     commit_interval: Duration,
     group_window: Duration,
 ) -> Result<()> {
+    let waker = Waker::from(Arc::new(WriterWake(thread::current())));
+    let mut cx = Context::from_waker(&waker);
     let mut dirty = false;
     let mut last_commit = Instant::now();
-    let mut waiters: Vec<oneshot::Sender<Result<()>>> = Vec::new();
+    let mut waiters = Vec::new();
+    let mut group_started: Option<Instant> = None;
 
     loop {
-        // Wait for the next message, or commit if dirty and commit_interval elapsed.
-        let msg = if dirty {
-            let remaining = commit_interval.saturating_sub(last_commit.elapsed());
-            if remaining.is_zero() {
-                dirty = commit_and_notify(&mut writer, &reader, &fast_field_cache, &mut waiters)
-                    .is_err();
-                last_commit = Instant::now();
-                continue;
-            }
-            match rx.try_recv() {
-                Ok(m) => Some(m),
-                Err(mpsc::error::TryRecvError::Disconnected) => None,
-                Err(mpsc::error::TryRecvError::Empty) => {
-                    std::thread::sleep(remaining.min(Duration::from_millis(20)));
-                    continue;
-                }
-            }
-        } else {
-            rx.blocking_recv()
+        // Check elapsed time *before* receiving. A continuously ready receiver
+        // can otherwise starve both the background and group commit deadlines.
+        let remaining = match group_started {
+            Some(start) => Some(group_window.saturating_sub(start.elapsed())),
+            None if dirty => Some(commit_interval.saturating_sub(last_commit.elapsed())),
+            None => None,
         };
-
-        let Some(first_msg) = msg else {
-            break;
-        };
-
-        let mut need_commit = false;
-        let mut shutdown = false;
-
-        process_message(
-            first_msg,
-            &mut writer,
-            &mut dirty,
-            &mut need_commit,
-            &mut waiters,
-            &mut shutdown,
-        );
-
-        // Group-commit coalescing: if we're about to commit, drain any other queued
-        // requests arriving within `group_window` so concurrent writes share one fsync.
-        if need_commit && !shutdown && !group_window.is_zero() {
-            let deadline = Instant::now() + group_window;
-            loop {
-                match rx.try_recv() {
-                    Ok(next) => {
-                        process_message(
-                            next,
-                            &mut writer,
-                            &mut dirty,
-                            &mut need_commit,
-                            &mut waiters,
-                            &mut shutdown,
-                        );
-                        if shutdown {
-                            break;
-                        }
-                    }
-                    Err(mpsc::error::TryRecvError::Empty) => {
-                        if Instant::now() >= deadline {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(mpsc::error::TryRecvError::Disconnected) => break,
-                }
-            }
-        } else {
-            // Drain immediately available messages without sleeping.
-            while !shutdown {
-                match rx.try_recv() {
-                    Ok(next) => {
-                        process_message(
-                            next,
-                            &mut writer,
-                            &mut dirty,
-                            &mut need_commit,
-                            &mut waiters,
-                            &mut shutdown,
-                        );
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-
-        if shutdown {
-            break;
-        }
-        if need_commit {
+        if remaining.is_some_and(|wait| wait.is_zero()) {
             dirty =
                 commit_and_notify(&mut writer, &reader, &fast_field_cache, &mut waiters).is_err();
             last_commit = Instant::now();
+            group_started = None;
+            continue;
+        }
+        let msg = match rx.poll_recv(&mut cx) {
+            Poll::Ready(Some(msg)) => msg,
+            Poll::Ready(None) => break,
+            Poll::Pending => {
+                match remaining {
+                    Some(wait) => {
+                        // macOS coalesces long timers. A single 10ms park can take
+                        // 12.5ms. Allow one early wake, then wait out any remainder
+                        // against the original deadline. Never commit early.
+                        #[cfg(target_os = "macos")]
+                        let wait = {
+                            let period = if group_started.is_some() {
+                                group_window
+                            } else {
+                                commit_interval
+                            };
+                            if wait > period / 2 {
+                                wait - wait / 5
+                            } else {
+                                wait
+                            }
+                        };
+                        thread::park_timeout(wait);
+                    }
+                    None => thread::park(),
+                }
+                continue;
+            }
+        };
+        let mut shutdown = false;
+        process_message(msg, &mut writer, &mut dirty, &mut waiters, &mut shutdown);
+        if !waiters.is_empty() && group_started.is_none() {
+            group_started = Some(Instant::now());
+            if group_window.is_zero() && !shutdown {
+                // Share a commit with messages already queued, without letting
+                // continuously arriving requests postpone the commit.
+                for _ in 0..rx.len() {
+                    let Ok(next) = rx.try_recv() else { break };
+                    process_message(next, &mut writer, &mut dirty, &mut waiters, &mut shutdown);
+                    if shutdown {
+                        break;
+                    }
+                }
+            }
+        }
+        if shutdown {
+            break;
         }
     }
 
@@ -275,7 +263,6 @@ fn process_message(
     msg: ActorMessage,
     writer: &mut IndexWriter,
     dirty: &mut bool,
-    need_commit: &mut bool,
     waiters: &mut Vec<oneshot::Sender<Result<()>>>,
     shutdown: &mut bool,
 ) {
@@ -311,7 +298,6 @@ fn process_message(
             }
             match req.refresh {
                 RefreshPolicy::WaitFor => {
-                    *need_commit = true;
                     waiters.push(req.reply);
                 }
                 RefreshPolicy::None => {
@@ -320,7 +306,6 @@ fn process_message(
             }
         }
         ActorMessage::Flush(reply) => {
-            *need_commit = true;
             waiters.push(reply);
         }
         ActorMessage::Shutdown => *shutdown = true,
@@ -372,6 +357,45 @@ mod tests {
             worker: Arc::new(Mutex::new(Some(worker))),
         };
         assert!(writer.shutdown().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn flush_wakes_a_dirty_writer_and_publishes_before_replying() {
+        let mut schema = Schema::builder();
+        let id = schema.add_text_field("id", STRING);
+        let index = Index::create_in_ram(schema.build());
+        let reader = index.reader().unwrap();
+        let actor = GroupCommitWriter::spawn(
+            index,
+            reader.clone(),
+            Arc::new(FastFieldCache::new()),
+            &WriterConfig {
+                commit_interval_ms: 60_000,
+                group_commit_window_ms: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for n in 1..=3 {
+                let key = n.to_string();
+                actor
+                    .apply(
+                        vec![WriteOp::Upsert {
+                            id_term: Term::from_field_text(id, &key),
+                            doc: tantivy::doc!(id => key),
+                        }],
+                        RefreshPolicy::None,
+                    )
+                    .await
+                    .unwrap();
+                actor.flush().await.unwrap();
+                assert_eq!(reader.searcher().num_docs(), n);
+            }
+            actor.shutdown().await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

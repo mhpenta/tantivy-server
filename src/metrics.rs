@@ -40,12 +40,17 @@ impl HistogramData {
 
 #[derive(Debug, Default)]
 struct MetricsInner {
-    http_requests: BTreeMap<(String, String, u16), u64>,
-    http_latency: BTreeMap<(String, String), HistogramData>,
+    http: BTreeMap<String, BTreeMap<String, RouteMetrics>>,
     index_ops: BTreeMap<(String, String), u64>,
     searches: BTreeMap<String, u64>,
     backup_runs: BTreeMap<String, u64>,
     backup_latency: BTreeMap<String, HistogramData>,
+}
+
+#[derive(Debug)]
+struct RouteMetrics {
+    requests: BTreeMap<u16, u64>,
+    latency: HistogramData,
 }
 
 /// Prometheus metrics collector for HTTP, index, search, and backup telemetry.
@@ -60,17 +65,25 @@ impl Metrics {
     }
 
     pub fn observe_request(&self, method: &str, route: &str, status: u16, duration: Duration) {
-        let method = normalize_method(method).to_string();
-        let route_str = route.to_string();
-        let secs = duration.as_secs_f64();
+        let method = normalize_method(method);
         let mut g = self.inner.lock().unwrap();
-        *g.http_requests
-            .entry((method.clone(), route_str.clone(), status))
-            .or_insert(0) += 1;
-        g.http_latency
-            .entry((method, route_str))
-            .or_insert_with(|| HistogramData::new(HTTP_BUCKETS.len()))
-            .observe(secs, &HTTP_BUCKETS);
+        let routes = match g.http.get_mut(method) {
+            Some(routes) => routes,
+            None => g.http.entry(method.to_owned()).or_default(),
+        };
+        let metrics = match routes.get_mut(route) {
+            Some(metrics) => metrics,
+            None => routes
+                .entry(route.to_owned())
+                .or_insert_with(|| RouteMetrics {
+                    requests: BTreeMap::new(),
+                    latency: HistogramData::new(HTTP_BUCKETS.len()),
+                }),
+        };
+        *metrics.requests.entry(status).or_default() += 1;
+        metrics
+            .latency
+            .observe(duration.as_secs_f64(), &HTTP_BUCKETS);
     }
 
     pub fn record_index_operation(&self, index: &str, operation: &str) {
@@ -111,19 +124,29 @@ impl Metrics {
 
         out.push_str("# HELP tantivy_server_http_requests_total Total number of HTTP requests.\n");
         out.push_str("# TYPE tantivy_server_http_requests_total counter\n");
-        for ((m, r, s), cnt) in &g.http_requests {
-            out.push_str(&format!(
+        let routes = || {
+            g.http.iter().flat_map(|(method, routes)| {
+                routes
+                    .iter()
+                    .map(move |(route, data)| (method, route, data))
+            })
+        };
+        for (m, r, data) in routes() {
+            for (s, cnt) in &data.requests {
+                out.push_str(&format!(
                 "tantivy_server_http_requests_total{{method=\"{}\",route=\"{}\",status=\"{}\"}} {}\n",
                 esc(m),
                 esc(r),
                 s,
                 cnt
             ));
+            }
         }
 
         out.push_str("# HELP tantivy_server_http_request_duration_seconds HTTP request duration by route.\n");
         out.push_str("# TYPE tantivy_server_http_request_duration_seconds histogram\n");
-        for ((m, r), h) in &g.http_latency {
+        for (m, r, data) in routes() {
+            let h = &data.latency;
             let em = esc(m);
             let er = esc(r);
             for (i, &b) in HTTP_BUCKETS.iter().enumerate() {

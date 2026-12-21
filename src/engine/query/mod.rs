@@ -855,6 +855,38 @@ fn compile_wildcard(
     Ok(apply_boost(q, boost))
 }
 
+#[derive(Clone, Copy)]
+struct MatchOptions<'a> {
+    query_val: &'a Value,
+    operator_and: bool,
+    boost: Option<Score>,
+    fuzziness: Option<&'a Value>,
+    min_should_raw: Option<&'a Value>,
+    analyzer_override: Option<&'a str>,
+}
+
+impl<'a> MatchOptions<'a> {
+    fn parse(raw: &'a Value) -> Result<Self> {
+        let query_val = if raw.is_object() {
+            raw.get("query")
+                .ok_or_else(|| AppError::Invalid("match object requires 'query'".into()))?
+        } else {
+            raw
+        };
+        Ok(Self {
+            query_val,
+            operator_and: raw
+                .get("operator")
+                .and_then(Value::as_str)
+                .is_some_and(|op| op.eq_ignore_ascii_case("and")),
+            boost: raw.get("boost").and_then(Value::as_f64).map(|x| x as Score),
+            fuzziness: raw.get("fuzziness"),
+            min_should_raw: raw.get("minimum_should_match"),
+            analyzer_override: raw.get("analyzer").and_then(Value::as_str),
+        })
+    }
+}
+
 fn compile_match(
     val: &Value,
     schema: &CompiledSchema,
@@ -864,25 +896,34 @@ fn compile_match(
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
     let (field_name, raw_v) = single_entry(val, "match")?;
-    let (query_val, operator_and, boost, fuzziness, min_should_raw, analyzer_override) =
-        if let Some(obj) = raw_v.as_object() {
-            let qv = obj
-                .get("query")
-                .ok_or_else(|| AppError::Invalid("match object requires 'query'".into()))?;
-            let op = obj
-                .get("operator")
-                .and_then(|v| v.as_str())
-                .map(|s| s.eq_ignore_ascii_case("and"))
-                .unwrap_or(false);
-            let b = obj.get("boost").and_then(|v| v.as_f64()).map(|x| x as Score);
-            let fuzz = obj.get("fuzziness");
-            let msm = obj.get("minimum_should_match");
-            let an = obj.get("analyzer").and_then(|v| v.as_str());
-            (qv, op, b, fuzz, msm, an)
-        } else {
-            (raw_v, false, None, None, None, None)
-        };
+    compile_match_field(
+        field_name,
+        MatchOptions::parse(raw_v)?,
+        schema,
+        index,
+        filter_context,
+        in_conjunction,
+        hl,
+    )
+}
 
+fn compile_match_field(
+    field_name: &str,
+    options: MatchOptions<'_>,
+    schema: &CompiledSchema,
+    index: &Index,
+    filter_context: bool,
+    in_conjunction: bool,
+    hl: &mut HighlightSpec,
+) -> Result<Box<dyn Query>> {
+    let MatchOptions {
+        query_val,
+        operator_and,
+        boost,
+        fuzziness,
+        min_should_raw,
+        analyzer_override,
+    } = options;
     let Some(spec) = schema.field_spec(field_name) else {
         return Ok(Box::new(EmptyQuery));
     };
@@ -898,11 +939,17 @@ fn compile_match(
         return Ok(apply_boost(q, boost));
     }
 
-    let text = value_as_string(query_val).unwrap_or_default();
+    let converted;
+    let text = if let Some(s) = query_val.as_str() {
+        s
+    } else {
+        converted = value_as_string(query_val).unwrap_or_default();
+        &converted
+    };
     let analyzer = analyzer_override
         .or(spec.analyzer.as_deref())
         .unwrap_or("standard");
-    let tokens = analyze_terms(index, analyzer, &text);
+    let tokens = analyze_terms(index, analyzer, text);
     if tokens.is_empty() {
         return Ok(Box::new(EmptyQuery));
     }
@@ -988,40 +1035,20 @@ fn compile_match_phrase(
         ));
     };
 
-    let Some(spec) = schema.field_spec(field_name) else {
-        return Ok(Box::new(EmptyQuery));
-    };
-    let Some(handle) = schema.field_handle(field_name) else {
-        return Ok(Box::new(EmptyQuery));
-    };
-    let analyzer = analyzer_override
-        .or(spec.analyzer.as_deref())
-        .unwrap_or("standard");
-    let tokens = analyze_terms(index, analyzer, text);
-    if tokens.is_empty() {
-        return Ok(Box::new(EmptyQuery));
-    }
-
-    if !filter_context {
-        let phrase_words: Vec<String> = tokens.iter().map(|(_, t)| t.clone()).collect();
-        hl.add_phrase(field_name, phrase_words, slop as usize, false);
-    }
-
-    if tokens.len() == 1 {
-        let term = Term::from_field_text(handle, &tokens[0].1);
-        return Ok(apply_boost(
-            Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)),
+    compile_phrase_field(
+        field_name,
+        PhraseOptions {
+            text,
+            slop,
             boost,
-        ));
-    }
-
-    let terms_with_offset: Vec<(usize, Term)> = tokens
-        .into_iter()
-        .map(|(pos, tok)| (pos, Term::from_field_text(handle, &tok)))
-        .collect();
-    let mut pq = PhraseQuery::new_with_offset(terms_with_offset);
-    pq.set_slop(slop);
-    Ok(apply_boost(Box::new(pq), boost))
+            analyzer_override,
+            max_expansions: None,
+        },
+        schema,
+        index,
+        filter_context,
+        hl,
+    )
 }
 
 fn compile_match_phrase_prefix(
@@ -1053,6 +1080,46 @@ fn compile_match_phrase_prefix(
         ));
     };
 
+    compile_phrase_field(
+        field_name,
+        PhraseOptions {
+            text,
+            slop,
+            boost,
+            analyzer_override,
+            max_expansions: Some(max_expansions),
+        },
+        schema,
+        index,
+        filter_context,
+        hl,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct PhraseOptions<'a> {
+    text: &'a str,
+    slop: u32,
+    boost: Option<Score>,
+    analyzer_override: Option<&'a str>,
+    max_expansions: Option<u32>,
+}
+
+fn compile_phrase_field(
+    field_name: &str,
+    options: PhraseOptions<'_>,
+    schema: &CompiledSchema,
+    index: &Index,
+    filter_context: bool,
+    hl: &mut HighlightSpec,
+) -> Result<Box<dyn Query>> {
+    let PhraseOptions {
+        text,
+        slop,
+        boost,
+        analyzer_override,
+        max_expansions,
+    } = options;
     let Some(spec) = schema.field_spec(field_name) else {
         return Ok(Box::new(EmptyQuery));
     };
@@ -1069,17 +1136,36 @@ fn compile_match_phrase_prefix(
 
     if !filter_context {
         let phrase_words: Vec<String> = tokens.iter().map(|(_, t)| t.clone()).collect();
-        hl.add_phrase(field_name, phrase_words, slop as usize, true);
+        hl.add_phrase(
+            field_name,
+            phrase_words,
+            slop as usize,
+            max_expansions.is_some(),
+        );
+    }
+
+    if max_expansions.is_none() && tokens.len() == 1 {
+        let term = Term::from_field_text(handle, &tokens[0].1);
+        return Ok(apply_boost(
+            Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)),
+            boost,
+        ));
     }
 
     let terms_with_offset: Vec<(usize, Term)> = tokens
         .into_iter()
         .map(|(pos, tok)| (pos, Term::from_field_text(handle, &tok)))
         .collect();
-    let mut ppq = ScoredPhrasePrefixQuery::new_with_offset(terms_with_offset);
-    ppq.set_max_expansions(max_expansions);
-    ppq.set_slop(slop);
-    Ok(apply_boost(Box::new(ppq), boost))
+    if let Some(max_expansions) = max_expansions {
+        let mut ppq = ScoredPhrasePrefixQuery::new_with_offset(terms_with_offset);
+        ppq.set_max_expansions(max_expansions);
+        ppq.set_slop(slop);
+        Ok(apply_boost(Box::new(ppq), boost))
+    } else {
+        let mut pq = PhraseQuery::new_with_offset(terms_with_offset);
+        pq.set_slop(slop);
+        Ok(apply_boost(Box::new(pq), boost))
+    }
 }
 
 fn compile_multi_match(
@@ -1131,46 +1217,43 @@ fn compile_multi_match(
         .and_then(|v| v.as_f64())
         .map(|b| b as Score);
 
-    let mut sub_queries: Vec<Box<dyn Query>> = Vec::new();
-    for f_val in fields {
-        let Some(f_str) = f_val.as_str() else {
-            continue;
-        };
+    // Each field uses its mapped analyzer. Apply the overall boost only after
+    // combining the clauses, and the ^boost suffix only to its own clause.
+    let mut options = MatchOptions::parse(val)?;
+    options.analyzer_override = None;
+    let phrase = PhraseOptions {
+        text: query_text,
+        slop: obj.get("slop").and_then(Value::as_u64).unwrap_or(0) as u32,
+        max_expansions: (mode == "phrase_prefix").then(|| {
+            obj.get("max_expansions")
+                .and_then(Value::as_u64)
+                .unwrap_or(50) as u32
+        }),
+        analyzer_override: None,
+        boost: None,
+    };
+    let mut sub_queries = Vec::with_capacity(fields.len());
+    for f_str in fields.iter().filter_map(Value::as_str) {
         let (fname, fboost) = parse_field_boost(f_str);
-        let mut inner = serde_json::Map::new();
-        inner.insert("query".into(), Value::String(query_text.to_string()));
-        if let Some(op) = obj.get("operator") {
-            inner.insert("operator".into(), op.clone());
-        }
-        if let Some(msm) = obj.get("minimum_should_match") {
-            inner.insert("minimum_should_match".into(), msm.clone());
-        }
-        if let Some(fuzz) = obj.get("fuzziness") {
-            inner.insert("fuzziness".into(), fuzz.clone());
-        }
-        if let Some(slop) = obj.get("slop") {
-            inner.insert("slop".into(), slop.clone());
-        }
-        if let Some(me) = obj.get("max_expansions") {
-            inner.insert("max_expansions".into(), me.clone());
-        }
-        if let Some(fb) = fboost {
-            inner.insert("boost".into(), Value::from(fb));
-        }
-        let mut wrapper = serde_json::Map::new();
-        wrapper.insert(fname.to_string(), Value::Object(inner));
+        let boost = fboost.filter(|v| v.is_finite()).map(|v| v as Score);
         let sub = match mode {
-            "phrase" => {
-                compile_match_phrase(&Value::Object(wrapper), schema, index, filter_context, hl)?
-            }
-            "phrase_prefix" => compile_match_phrase_prefix(
-                &Value::Object(wrapper),
+            "phrase" | "phrase_prefix" => compile_phrase_field(
+                fname,
+                PhraseOptions { boost, ..phrase },
                 schema,
                 index,
                 filter_context,
                 hl,
             )?,
-            _ => compile_match(&Value::Object(wrapper), schema, index, filter_context, false, hl)?,
+            _ => compile_match_field(
+                fname,
+                MatchOptions { boost, ..options },
+                schema,
+                index,
+                filter_context,
+                false,
+                hl,
+            )?,
         };
         sub_queries.push(sub);
     }

@@ -182,10 +182,19 @@ async fn dropped_restore_request_finishes_install_and_releases_admission() {
         Err(AppError::IndexNotFound(_))
     ));
     assert!(restored.get_document("new").await.unwrap().is_none());
-    manager
-        .start_snapshot("next", Default::default())
-        .await
-        .unwrap();
+    // The new index becomes visible before the worker finishes removing
+    // the rollback directory. Admission stays exclusive through cleanup.
+    timeout(LIMIT, async {
+        loop {
+            match manager.start_snapshot("next", Default::default()).await {
+                Ok(()) => break,
+                Err(AppError::Conflict(_)) => tokio::task::yield_now().await,
+                Err(err) => panic!("unexpected admission error: {err}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
     timeout(LIMIT, manager.stop()).await.unwrap();
     assert_eq!(dir.path().join("tmp").read_dir().unwrap().count(), 0);
     engine.shutdown().await;

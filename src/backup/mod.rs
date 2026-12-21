@@ -343,16 +343,13 @@ impl BackupManager {
         tracing::info!(snapshot = %snapshot_name, indexes = selected.len(), "snapshot restore started");
 
         for item in selected {
-            let temp_root = Self::make_temp_dir(temp_dir, "tantivy-restore-")?;
-            let index_dir = temp_root.path().join("index");
+            let base = temp_dir.to_owned();
             let store_dl = store.clone();
-            let item_clone = item.clone();
-            let index_dir_clone = index_dir.clone();
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                fs::create_dir_all(&index_dir_clone)?;
-                for f in &item_clone.files {
+            let temp_root = crate::blocking(move || {
+                let temp_root = Self::make_temp_dir(&base, "tantivy-restore-")?;
+                for f in &item.files {
                     validate_rel_path(&f.rel_path)?;
-                    let dst = index_dir_clone.join(&f.rel_path);
+                    let dst = temp_root.path().join(&f.rel_path);
                     store_dl.copy_to_file(&f.object_path, &dst)?;
                     let (actual_size, actual_sha) = sha256_file(&dst)?;
                     if actual_size != f.size {
@@ -368,11 +365,10 @@ impl BackupManager {
                         )));
                     }
                 }
-                Ok(())
+                Ok(temp_root)
             })
-            .await
-            .map_err(|e| AppError::Internal(format!("restore download panicked: {e}")))??;
-            engine.restore_index(&item.name, &index_dir).await?;
+            .await?;
+            engine.restore_from(&item.name, temp_root).await?;
         }
 
         tracing::info!(
@@ -468,7 +464,6 @@ impl BackupManager {
                 .await
                 .map_err(|e| AppError::Internal(format!("load known blobs panicked: {e}")))?;
 
-        let temp_root = Self::make_temp_dir(&self.cfg.temp_dir, "tantivy-snapshot-")?;
         let mut manifest = SnapshotManifest {
             format_version: SNAPSHOT_FORMAT_INCREMENTAL,
             snapshot: snapshot_name.to_string(),
@@ -477,42 +472,43 @@ impl BackupManager {
         };
 
         for stat in &selected {
-            let copy_dir = temp_root.path().join(&stat.name);
-            let info = self.engine.snapshot_copy(&stat.name, &copy_dir).await?;
-
+            let base = self.cfg.temp_dir.clone();
+            let copy =
+                crate::blocking(move || Self::make_temp_dir(&base, "tantivy-snapshot-")).await?;
+            let copied = self.engine.snapshot_copy(&stat.name, copy.path()).await;
             let store_up = store.clone();
             let layout_up = layout.clone();
-            let snap_name = snapshot_name.to_string();
-            let idx_name = stat.name.clone();
-            let idx_uuid = if info.uuid.is_empty() {
-                stat.uuid.clone()
-            } else {
-                info.uuid.clone()
-            };
-            let copy_dir_c = copy_dir.clone();
-            let kb = known_blobs.clone();
-            let pb = present_blobs.clone();
-
-            let (files, bytes_uploaded, bytes_reused, new_blobs) =
-                tokio::task::spawn_blocking(move || {
-                    upload_index_snapshot(
+            let snap_name = snapshot_name.to_owned();
+            let fallback_uuid = stat.uuid.clone();
+            // Drop this index's temporary files on the blocking pool on both
+            // success and failure. Move the dedup maps instead of cloning them.
+            let (info, files, bytes_uploaded, bytes_reused, known, present) =
+                crate::blocking(move || {
+                    let info = copied?;
+                    let uuid = if info.uuid.is_empty() {
+                        &fallback_uuid
+                    } else {
+                        &info.uuid
+                    };
+                    let (files, uploaded, reused, additions) = upload_index_snapshot(
                         &store_up,
                         &layout_up,
                         &snap_name,
-                        &idx_name,
-                        &idx_uuid,
-                        &copy_dir_c,
-                        &kb,
-                        &pb,
-                    )
+                        &info.name,
+                        uuid,
+                        copy.path(),
+                        &known_blobs,
+                        &present_blobs,
+                    )?;
+                    for (k, sf) in additions {
+                        present_blobs.insert(k.clone(), sf.size);
+                        known_blobs.insert(k, sf);
+                    }
+                    Ok((info, files, uploaded, reused, known_blobs, present_blobs))
                 })
-                .await
-                .map_err(|e| AppError::Internal(format!("upload snapshot panicked: {e}")))??;
-
-            for (k, sf) in new_blobs {
-                present_blobs.insert(k.clone(), sf.size);
-                known_blobs.insert(k, sf);
-            }
+                .await?;
+            known_blobs = known;
+            present_blobs = present;
 
             manifest.indexes.push(ManifestIndex {
                 name: stat.name.clone(),

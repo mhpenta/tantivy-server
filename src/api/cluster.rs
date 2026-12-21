@@ -4,10 +4,10 @@ use axum::response::IntoResponse;
 use axum::Json;
 use serde_json::{json, Map, Value};
 
-use crate::api::{split_index_names, AppState};
+use crate::api::{split_index_names, SharedState};
 use crate::error::Result;
 
-pub async fn root(State(state): State<AppState>) -> Json<Value> {
+pub async fn root(State(state): State<SharedState>) -> Json<Value> {
     Json(json!({
         "name": "tantivy-server",
         "cluster_name": "tantivy-server",
@@ -29,7 +29,7 @@ pub async fn live() -> Json<Value> {
     Json(json!({ "status": "alive" }))
 }
 
-pub async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
     let infos = state.engine.list_index_infos().await;
     let active_scrolls = state.engine.active_scroll_count();
     let out = state.metrics.render_prometheus(&infos, active_scrolls);
@@ -40,7 +40,7 @@ pub async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     )
 }
 
-pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn health(State(state): State<SharedState>) -> impl IntoResponse {
     let (ready, body) = state.engine.health().await;
     let status = if ready {
         StatusCode::OK
@@ -50,7 +50,7 @@ pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
     (status, Json(body))
 }
 
-pub async fn cluster_health(State(state): State<AppState>) -> Json<Value> {
+pub async fn cluster_health(State(state): State<SharedState>) -> Json<Value> {
     let (ready, _) = state.engine.health().await;
     let infos = state.engine.list_index_infos().await;
     let open_count = infos.iter().filter(|i| i.state == "open").count();
@@ -69,7 +69,7 @@ pub async fn cluster_health(State(state): State<AppState>) -> Json<Value> {
 }
 
 pub async fn cluster_health_index(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
     let names = split_index_names(&index);
@@ -85,7 +85,7 @@ pub async fn cluster_health_index(
     })))
 }
 
-pub async fn nodes(State(state): State<AppState>) -> Json<Value> {
+pub async fn nodes(State(state): State<SharedState>) -> Json<Value> {
     Json(json!({
         "_nodes": { "total": 1, "successful": 1, "failed": 0 },
         "cluster_name": "tantivy-server",
@@ -98,7 +98,7 @@ pub async fn nodes(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
-pub async fn cat_indices(State(state): State<AppState>) -> Json<Value> {
+pub async fn cat_indices(State(state): State<SharedState>) -> Json<Value> {
     let infos = state.engine.list_index_infos().await;
     let rows: Vec<Value> = infos
         .into_iter()
@@ -118,13 +118,13 @@ pub async fn cat_indices(State(state): State<AppState>) -> Json<Value> {
     Json(Value::Array(rows))
 }
 
-pub async fn stats_all(State(state): State<AppState>) -> Json<Value> {
+pub async fn stats_all(State(state): State<SharedState>) -> Json<Value> {
     let infos = state.engine.list_index_infos().await;
     Json(format_stats(infos))
 }
 
 pub async fn stats_index(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
     let names = split_index_names(&index);

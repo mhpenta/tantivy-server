@@ -641,39 +641,23 @@ fn eval_raw(func: &CompiledSegmentFunc, doc: DocId) -> std::result::Result<f64, 
             mv_mode,
             ..
         } => {
-            let dist = match &func.col {
-                FastCol::Date(Some(c)) => {
-                    let mut vals = Vec::new();
-                    for dt in c.values_for_doc(doc) {
-                        vals.push(dt.into_timestamp_nanos());
-                    }
-                    if vals.is_empty() {
-                        return Ok(1.0);
-                    }
-                    aggregate_date_distance(&vals, *origin_ns, *mv_mode)
-                }
-                FastCol::I64(Some(c)) => {
-                    let mut vals = Vec::new();
-                    for v in c.values_for_doc(doc) {
-                        vals.push(v as f64);
-                    }
-                    if vals.is_empty() {
-                        return Ok(1.0);
-                    }
-                    aggregate_numeric_distance(&vals, *origin_num, *mv_mode)
-                }
-                FastCol::F64(Some(c)) => {
-                    let mut vals = Vec::new();
-                    for v in c.values_for_doc(doc) {
-                        vals.push(v);
-                    }
-                    if vals.is_empty() {
-                        return Ok(1.0);
-                    }
-                    aggregate_numeric_distance(&vals, *origin_num, *mv_mode)
-                }
-                _ => return Ok(1.0),
+            let distance = match &func.col {
+                FastCol::Date(Some(c)) => aggregate_distances(
+                    c.values_for_doc(doc)
+                        .map(|v| abs_i64_diff(v.into_timestamp_nanos(), *origin_ns)),
+                    *mv_mode,
+                ),
+                FastCol::I64(Some(c)) => aggregate_distances(
+                    c.values_for_doc(doc).map(|v| (v as f64 - origin_num).abs()),
+                    *mv_mode,
+                ),
+                FastCol::F64(Some(c)) => aggregate_distances(
+                    c.values_for_doc(doc).map(|v| (v - origin_num).abs()),
+                    *mv_mode,
+                ),
+                _ => None,
             };
+            let Some(dist) = distance else { return Ok(1.0) };
             let d = dist - *offset;
             if d <= 0.0 {
                 return Ok(1.0);
@@ -765,48 +749,24 @@ fn apply_fvf_modifier(
     }
 }
 
-fn aggregate_numeric_distance(vals: &[f64], origin: f64, mode: MultiValueMode) -> f64 {
-    if vals.len() == 1 {
-        return (vals[0] - origin).abs();
-    }
-    match mode {
-        MultiValueMode::Min => vals
-            .iter()
-            .map(|v| (v - origin).abs())
-            .fold(f64::INFINITY, f64::min),
-        MultiValueMode::Max => vals
-            .iter()
-            .map(|v| (v - origin).abs())
-            .fold(f64::NEG_INFINITY, f64::max),
+fn aggregate_distances(
+    mut distances: impl Iterator<Item = f64>,
+    mode: MultiValueMode,
+) -> Option<f64> {
+    let first = distances.next()?;
+    Some(match mode {
+        MultiValueMode::Min => distances.fold(first, f64::min),
+        MultiValueMode::Max => distances.fold(first, f64::max),
+        MultiValueMode::Sum => distances.fold(first, |sum, d| sum + d),
         MultiValueMode::Avg => {
-            vals.iter().map(|v| (v - origin).abs()).sum::<f64>() / (vals.len() as f64)
+            let (sum, n) = distances.fold((first, 1u64), |(sum, n), d| (sum + d, n + 1));
+            sum / n as f64
         }
-        MultiValueMode::Sum => vals.iter().map(|v| (v - origin).abs()).sum::<f64>(),
-    }
+    })
 }
 
 fn abs_i64_diff(a: i64, b: i64) -> f64 {
     (a as i128 - b as i128).unsigned_abs() as f64
-}
-
-fn aggregate_date_distance(vals: &[i64], origin_ns: i64, mode: MultiValueMode) -> f64 {
-    if vals.len() == 1 {
-        return abs_i64_diff(vals[0], origin_ns);
-    }
-    match mode {
-        MultiValueMode::Min => vals
-            .iter()
-            .map(|&v| abs_i64_diff(v, origin_ns))
-            .fold(f64::INFINITY, f64::min),
-        MultiValueMode::Max => vals
-            .iter()
-            .map(|&v| abs_i64_diff(v, origin_ns))
-            .fold(f64::NEG_INFINITY, f64::max),
-        MultiValueMode::Avg => {
-            vals.iter().map(|&v| abs_i64_diff(v, origin_ns)).sum::<f64>() / (vals.len() as f64)
-        }
-        MultiValueMode::Sum => vals.iter().map(|&v| abs_i64_diff(v, origin_ns)).sum::<f64>(),
-    }
 }
 
 fn combine_boost_mode(mode: BoostMode, query_score: f64, func_score: f64) -> f64 {
@@ -1348,5 +1308,23 @@ fn parse_mv_mode(raw: Option<&str>) -> Result<MultiValueMode> {
         Some(other) => Err(AppError::Invalid(format!(
             "unsupported multi_value_mode '{other}'"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_decay_handles_absent_and_multivalued_fields() {
+        use MultiValueMode::*;
+        for (mode, expected) in [(Min, 0.5), (Max, 4.0), (Sum, 6.0), (Avg, 2.0)] {
+            assert_eq!(aggregate_distances(std::iter::empty(), mode), None);
+            assert_eq!(
+                aggregate_distances([1.5, 4.0, 0.5].into_iter(), mode),
+                Some(expected)
+            );
+        }
+        assert_eq!(abs_i64_diff(i64::MIN, i64::MAX), u64::MAX as f64);
     }
 }

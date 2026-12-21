@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::api::{decode_path_segment, AppState};
+use crate::api::{decode_path_segment, SharedState};
 use crate::engine::index::{BulkAction, IndexInfo};
 use crate::engine::writer::RefreshPolicy;
 use crate::engine::CreateIndexRequest;
@@ -28,14 +28,14 @@ fn render_v1_index(info: IndexInfo) -> Value {
     })
 }
 
-pub async fn list_indexes(State(state): State<AppState>) -> Json<Value> {
+pub async fn list_indexes(State(state): State<SharedState>) -> Json<Value> {
     let infos = state.engine.list_index_infos().await;
     let out: Vec<Value> = infos.into_iter().map(render_v1_index).collect();
     Json(Value::Array(out))
 }
 
 pub async fn create_index(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(index): Path<String>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
@@ -49,7 +49,7 @@ pub async fn create_index(
 }
 
 pub async fn get_index(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
     let managed = state.engine.get_index(&index).await?;
@@ -58,7 +58,7 @@ pub async fn get_index(
 }
 
 pub async fn delete_index(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<StatusCode> {
     state.engine.delete_index(&index).await?;
@@ -66,7 +66,7 @@ pub async fn delete_index(
 }
 
 pub async fn create_document(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(index): Path<String>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
@@ -75,7 +75,7 @@ pub async fn create_document(
 }
 
 pub async fn put_document(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path((index, raw_id)): Path<(String, String)>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>)> {
@@ -84,7 +84,7 @@ pub async fn put_document(
 }
 
 async fn write_document(
-    state: AppState,
+    state: SharedState,
     index: String,
     id: String,
     body: Bytes,
@@ -114,20 +114,19 @@ async fn write_document(
 }
 
 pub async fn get_document(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path((index, raw_id)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
     let id = decode_path_segment(&raw_id);
     let managed = state.engine.get_index(&index).await?;
-    let doc = managed
-        .get_document(&id)
-        .await?
-        .ok_or_else(|| AppError::DocumentNotFound(index.clone(), id.clone()))?;
-    Ok(Json(json!({
-        "index": index,
-        "id": id,
-        "source": doc
-    })))
+    let Some(doc) = managed.get_document(&id).await? else {
+        return Err(AppError::DocumentNotFound(index, id));
+    };
+    let mut response = serde_json::Map::with_capacity(3);
+    response.insert("index".into(), Value::String(index));
+    response.insert("id".into(), Value::String(id));
+    response.insert("source".into(), doc);
+    Ok(Json(Value::Object(response)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -139,7 +138,7 @@ struct V1UpdateRequest {
 }
 
 pub async fn update_document(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path((index, raw_id)): Path<(String, String)>,
     body: Bytes,
 ) -> Result<Json<Value>> {
@@ -161,7 +160,7 @@ pub async fn update_document(
 }
 
 pub async fn delete_document(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path((index, raw_id)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
     let id = decode_path_segment(&raw_id);
@@ -184,7 +183,7 @@ struct V1DeleteByQueryRequest {
 }
 
 pub async fn delete_by_query(
-    State(state): State<AppState>,
+    State(state): State<SharedState>,
     Path(index): Path<String>,
     body: Bytes,
 ) -> Result<Json<Value>> {
@@ -221,8 +220,47 @@ struct V1BulkOp {
     document: Option<Value>,
 }
 
-pub async fn bulk(State(state): State<AppState>, body: Bytes) -> Result<Json<Value>> {
+pub async fn bulk(State(state): State<SharedState>, body: Bytes) -> Result<Json<Value>> {
     let started = Instant::now();
+    let grouped = crate::blocking(move || parse_bulk(body)).await?;
+    let results = state
+        .engine
+        .bulk_multi(grouped, RefreshPolicy::WaitFor)
+        .await?;
+    crate::blocking(move || {
+        let mut has_errors = false;
+        let mut items = Vec::with_capacity(results.len());
+        for r in results {
+            if r.error.is_some() {
+                has_errors = true;
+            } else {
+                state
+                    .metrics
+                    .record_index_operation(&r.index, &format!("bulk_{}", r.action));
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("action".into(), Value::String(r.action));
+            obj.insert("index".into(), Value::String(r.index));
+            obj.insert("id".into(), Value::String(r.id));
+            obj.insert("status".into(), json!(r.status));
+            if let Some(res) = r.result {
+                obj.insert("result".into(), Value::String(res));
+            }
+            if let Some(err) = r.error {
+                obj.insert("error".into(), err);
+            }
+            items.push(Value::Object(obj));
+        }
+
+        let mut response =
+            json!({"took_ms": started.elapsed().as_millis() as u64, "errors": has_errors});
+        response["items"] = Value::Array(items);
+        Ok(Json(response))
+    })
+    .await
+}
+
+fn parse_bulk(body: Bytes) -> Result<Vec<(String, Vec<BulkAction>)>> {
     let req: V1BulkRequest = serde_json::from_slice(&body)?;
     let mut grouped: Vec<(String, Vec<BulkAction>)> = Vec::new();
     for (i, op) in req.operations.into_iter().enumerate() {
@@ -285,39 +323,10 @@ pub async fn bulk(State(state): State<AppState>, body: Bytes) -> Result<Json<Val
         grouped.push((op.index, vec![action]));
     }
 
-    let results = state.engine.bulk_multi(grouped, RefreshPolicy::WaitFor).await?;
-    let mut has_errors = false;
-    let mut items = Vec::with_capacity(results.len());
-    for r in results {
-        if r.error.is_some() {
-            has_errors = true;
-        } else {
-            state
-                .metrics
-                .record_index_operation(&r.index, &format!("bulk_{}", r.action));
-        }
-        let mut obj = serde_json::Map::new();
-        obj.insert("action".into(), Value::String(r.action));
-        obj.insert("index".into(), Value::String(r.index));
-        obj.insert("id".into(), Value::String(r.id));
-        obj.insert("status".into(), json!(r.status));
-        if let Some(res) = r.result {
-            obj.insert("result".into(), Value::String(res));
-        }
-        if let Some(err) = r.error {
-            obj.insert("error".into(), err);
-        }
-        items.push(Value::Object(obj));
-    }
-
-    Ok(Json(json!({
-        "took_ms": started.elapsed().as_millis() as u64,
-        "errors": has_errors,
-        "items": items
-    })))
+    Ok(grouped)
 }
 
-pub async fn search(State(state): State<AppState>, body: Bytes) -> Result<Json<Value>> {
+pub async fn search(State(state): State<SharedState>, body: Bytes) -> Result<Json<Value>> {
     let req_val: Value = if body.is_empty() {
         json!({})
     } else {
@@ -336,25 +345,25 @@ pub async fn search(State(state): State<AppState>, body: Bytes) -> Result<Json<V
         })
         .unwrap_or_default();
 
-    let es_resp = state.engine.search_es(&indexes, &req_val).await?;
+    let mut es_resp = state.engine.search_es(&indexes, &req_val).await?;
     state.metrics.record_search(&indexes);
 
     let took_ms = es_resp.get("took").and_then(|v| v.as_u64()).unwrap_or(0);
     let total = es_resp["hits"]["total"]["value"].as_u64().unwrap_or(0);
-    let max_score = es_resp["hits"].get("max_score").cloned();
+    let max_score = es_resp["hits"].get_mut("max_score").map(Value::take);
     let raw_hits = es_resp["hits"]["hits"]
-        .as_array()
-        .cloned()
+        .as_array_mut()
+        .map(std::mem::take)
         .unwrap_or_default();
 
     let mut v1_hits = Vec::with_capacity(raw_hits.len());
-    for h in raw_hits {
+    for mut h in raw_hits {
         let mut item = serde_json::Map::new();
-        if let Some(idx) = h.get("_index") {
-            item.insert("index".into(), idx.clone());
+        if let Some(idx) = h.get_mut("_index") {
+            item.insert("index".into(), idx.take());
         }
-        if let Some(id) = h.get("_id") {
-            item.insert("id".into(), id.clone());
+        if let Some(id) = h.get_mut("_id") {
+            item.insert("id".into(), id.take());
         }
         item.insert(
             "score".into(),
@@ -363,30 +372,30 @@ pub async fn search(State(state): State<AppState>, body: Bytes) -> Result<Json<V
                 .map(|s| json!(s))
                 .unwrap_or_else(|| json!(0.0)),
         );
-        if let Some(src) = h.get("_source") {
-            if !src.as_object().map_or(false, |m| m.is_empty()) {
-                item.insert("source".into(), src.clone());
+        if let Some(src) = h.get_mut("_source") {
+            if !src.as_object().is_some_and(|m| m.is_empty()) {
+                item.insert("source".into(), src.take());
             }
         }
-        if let Some(hl) = h.get("highlight") {
-            item.insert("highlight".into(), hl.clone());
+        if let Some(hl) = h.get_mut("highlight") {
+            item.insert("highlight".into(), hl.take());
         }
-        if let Some(sort) = h.get("sort") {
-            item.insert("sort".into(), sort.clone());
+        if let Some(sort) = h.get_mut("sort") {
+            item.insert("sort".into(), sort.take());
         }
-        if let Some(fields) = h.get("fields").and_then(|v| v.as_object()) {
-            if let Some(first_arr) = fields.values().next().and_then(|v| v.as_array()) {
-                if let Some(first_val) = first_arr.first() {
-                    let s = match first_val {
-                        Value::String(st) => st.clone(),
+        if let Some(fields) = h.get_mut("fields").and_then(Value::as_object_mut) {
+            if let Some(first_arr) = fields.values_mut().next().and_then(Value::as_array_mut) {
+                if let Some(first_val) = first_arr.first_mut() {
+                    let s = match first_val.take() {
+                        Value::String(st) => st,
                         other => other.to_string(),
                     };
                     item.insert("collapse_key".into(), Value::String(s));
                 }
             }
         }
-        if let Some(ih) = h.get("inner_hits") {
-            item.insert("inner_hits".into(), ih.clone());
+        if let Some(ih) = h.get_mut("inner_hits") {
+            item.insert("inner_hits".into(), ih.take());
         }
         v1_hits.push(Value::Object(item));
     }
@@ -400,8 +409,8 @@ pub async fn search(State(state): State<AppState>, body: Bytes) -> Result<Json<V
         }
     }
     out.insert("hits".into(), Value::Array(v1_hits));
-    if let Some(aggs) = es_resp.get("aggregations") {
-        out.insert("aggregations".into(), aggs.clone());
+    if let Some(aggs) = es_resp.get_mut("aggregations") {
+        out.insert("aggregations".into(), aggs.take());
     }
     Ok(Json(Value::Object(out)))
 }
