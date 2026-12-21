@@ -36,7 +36,10 @@ pub async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
     let out = state.metrics.render_prometheus(&infos, active_scrolls);
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
         out,
     )
 }
@@ -132,12 +135,7 @@ pub async fn stats_index(
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
     let names = split_index_names(&index);
-    let resolved = state.engine.resolve_index_names(&names).await?;
-    let mut infos = Vec::with_capacity(resolved.len());
-    for name in resolved {
-        let managed = state.engine.get_index(&name).await?;
-        infos.push(managed.info().await);
-    }
+    let infos = state.engine.index_infos(&names).await?;
     Ok(Json(format_stats(infos)))
 }
 

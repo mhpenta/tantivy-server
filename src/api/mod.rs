@@ -1,3 +1,4 @@
+mod bulk;
 mod cluster;
 mod document;
 mod index;

@@ -2204,3 +2204,184 @@ async fn bulk_actions_through_an_alias_share_the_concrete_index_order() {
     assert_eq!(doc, Some(json!({"a":1, "b":2})));
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn boundary_ambiguous_writes_are_rejected_but_search_fans_out() {
+    use tantivy_server::engine::AliasOp;
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    for index in ["one", "two"] {
+        engine
+            .create_index(index, Default::default())
+            .await
+            .unwrap();
+        engine
+            .update_aliases(vec![AliasOp::Add {
+                index: index.into(),
+                alias: "both".into(),
+            }])
+            .await
+            .unwrap();
+    }
+    let (status, _, _) = send_json(&app, Method::PUT, "/both/_doc/x", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = send_raw(
+        &app,
+        Method::POST,
+        "/_bulk",
+        "{\"index\":{\"_index\":\"both\",\"_id\":\"y\"}}\n{}\n",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["items"][0]["index"]["status"], 400);
+    assert_eq!(
+        body["items"][0]["index"]["error"]["type"],
+        "illegal_argument_exception"
+    );
+    let (status, res, _) = send_json(&app, Method::POST, "/both/_search", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(res["_shards"]["total"], 2);
+    assert_eq!(res["hits"]["total"]["value"], 0);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn boundary_missing_bulk_target_does_not_hide_completed_items() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    engine.create_index("a", Default::default()).await.unwrap();
+    let payload = r#"{"index":{"_index":"a","_id":"x"}}
+{}
+{"create":{"_index":"missing","_id":"y"}}
+{}
+{"index":{"_index":"a","_id":"z"}}
+{}
+"#;
+    let (status, response) = send_raw(&app, Method::POST, "/_bulk", payload).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["errors"], true);
+    let items = &response["items"];
+    assert_eq!(items[0]["index"]["status"], 201);
+    assert_eq!(items[1]["create"]["status"], 404);
+    assert_eq!(
+        items[1]["create"]["error"]["type"],
+        "index_not_found_exception"
+    );
+    assert_eq!(items[2]["index"]["status"], 201);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn boundary_v1_omits_untracked_totals() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    engine.create_index("a", Default::default()).await.unwrap();
+    let (status, _, _) = send_json(&app, Method::PUT, "/a/_doc/x", Some(json!({"a":1}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let query = json!({"indexes":["a"],"track_total_hits":false});
+    let (status, response, _) = send_json(&app, Method::POST, "/v1/search", Some(query)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["hits"][0]["id"], "x");
+    assert!(response.get("total").is_none(), "{response}");
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn v1_bulk_routes_aliases_once_and_preserves_item_results() {
+    use tantivy_server::engine::AliasOp;
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    for name in ["a", "b", "closed"] {
+        engine.create_index(name, Default::default()).await.unwrap();
+    }
+    engine.close_index("closed").await.unwrap();
+    engine
+        .update_aliases(vec![
+            AliasOp::Add {
+                index: "a".into(),
+                alias: "live".into(),
+            },
+            AliasOp::Add {
+                index: "a".into(),
+                alias: "both".into(),
+            },
+            AliasOp::Add {
+                index: "b".into(),
+                alias: "both".into(),
+            },
+        ])
+        .await
+        .unwrap();
+    let body = json!({"operations":[
+        {"action":"create","index":"live","id":"x","document":{"n":1}},
+        {"action":"index","index":"missing","id":"y","document":{}},
+        {"action":"create","index":"b","id":"z","document":{}},
+        {"action":"create","index":"a","id":"x","document":{"n":2}},
+        {"action":"index","index":"closed","id":"w","document":{}},
+        {"action":"delete","index":"both","id":"x"},
+        {"action":"index","index":"live","id":"x","document":{"n":3}}
+    ]});
+    let (status, r, _) = send_json(&app, Method::POST, "/v1/bulk", Some(body)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(r["errors"], true);
+    let items = r["items"].as_array().unwrap();
+    assert_eq!(items.len(), 7);
+    for (item, (index, status)) in items.iter().zip([
+        ("a", 201),
+        ("missing", 404),
+        ("b", 201),
+        ("a", 409),
+        ("closed", 400),
+        ("both", 400),
+        ("a", 200),
+    ]) {
+        assert_eq!(item["index"], index);
+        assert_eq!(item["status"], status, "{item}");
+    }
+    let (status, r, _) = send_json(&app, Method::GET, "/both,a/_count", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(r["count"], 2);
+    assert_eq!(r["_shards"]["total"], 2);
+    let (_, r, _) = send_json(&app, Method::GET, "/a/_doc/x", None).await;
+    assert_eq!(r["_source"]["n"], 3);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn v1_and_es_share_collapsed_hits_and_keep_their_response_formats() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    for (name, id) in [("one", "a"), ("two", "b")] {
+        let mappings =
+            json!({"mappings":{"properties":{"team":{"type":"keyword"},"rank":{"type":"long"}}}});
+        let (status, _, _) =
+            send_json(&app, Method::PUT, &format!("/{name}"), Some(mappings)).await;
+        assert!(status.is_success());
+        let document = json!({"team":"red","rank":1});
+        let (status, _, _) = send_json(
+            &app,
+            Method::PUT,
+            &format!("/{name}/_doc/{id}"),
+            Some(document),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let mut q = json!({"sort":["rank"],"track_total_hits":1,"collapse":{"field":"team","inner_hits":{"name":"members","size":2}}});
+    let (status, es, _) = send_json(&app, Method::POST, "/one,two/_search", Some(q.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    q["indexes"] = json!(["two", "one"]);
+    let (status, v1, _) = send_json(&app, Method::POST, "/v1/search", Some(q)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(es["hits"]["total"], json!({"value":1,"relation":"gte"}));
+    assert_eq!(v1["total"], 1);
+    let es_hit = &es["hits"]["hits"][0];
+    let v1_hit = &v1["hits"][0];
+    assert_eq!(v1_hit["id"], "a");
+    assert_eq!(v1_hit["collapse_key"], "red");
+    assert_eq!(es_hit["fields"]["team"], json!(["red"]));
+    assert_eq!(v1_hit["inner_hits"], es_hit["inner_hits"]);
+    assert_eq!(v1_hit["inner_hits"]["members"]["hits"]["total"]["value"], 2);
+    assert_eq!(v1_hit["sort"], es_hit["sort"]);
+    engine.shutdown().await;
+}

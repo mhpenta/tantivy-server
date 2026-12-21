@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::time::Instant;
 
 use axum::body::Bytes;
@@ -11,8 +10,11 @@ use uuid::Uuid;
 
 use super::json::EsJson;
 use crate::api::{decode_path_segment, SharedState};
-use crate::engine::index::BulkAction;
 use crate::engine::writer::RefreshPolicy;
+use crate::engine::{
+    index::{BulkAction, BulkItemResult},
+    BulkRequest, WriteOutcome,
+};
 use crate::error::{AppError, Result};
 
 #[derive(Debug, Deserialize, Default)]
@@ -28,14 +30,16 @@ pub async fn create_auto_id(
 ) -> Result<(StatusCode, Json<Value>)> {
     let id = Uuid::new_v4().to_string();
     let refresh = RefreshPolicy::from_param(q.refresh.as_deref(), true)?;
-    let managed = state.engine.get_index(&index).await?;
-    managed.put_document(&id, source, false, refresh).await?;
-    state.metrics.record_index_operation(&managed.name, "index");
+    let write = state
+        .engine
+        .write_document(&index, BulkAction::Index { id, source }, refresh)
+        .await?;
+    state.metrics.record_index_operation(&write.index, "index");
     Ok((
         StatusCode::CREATED,
         Json(json!({
-            "_index": managed.name,
-            "_id": id,
+            "_index": write.index,
+            "_id": write.id,
             "result": "created"
         })),
     ))
@@ -49,9 +53,12 @@ pub async fn put_document(
 ) -> Result<(StatusCode, Json<Value>)> {
     let id = decode_path_segment(&raw_id);
     let refresh = RefreshPolicy::from_param(q.refresh.as_deref(), true)?;
-    let managed = state.engine.get_index(&index).await?;
-    let created = managed.put_document(&id, source, false, refresh).await?;
-    state.metrics.record_index_operation(&managed.name, "index");
+    let write = state
+        .engine
+        .write_document(&index, BulkAction::Index { id, source }, refresh)
+        .await?;
+    let created = write.outcome == WriteOutcome::Created;
+    state.metrics.record_index_operation(&write.index, "index");
     let status = if created {
         StatusCode::CREATED
     } else {
@@ -60,8 +67,8 @@ pub async fn put_document(
     Ok((
         status,
         Json(json!({
-            "_index": managed.name,
-            "_id": id,
+            "_index": write.index,
+            "_id": write.id,
             "result": if created { "created" } else { "updated" }
         })),
     ))
@@ -75,16 +82,16 @@ pub async fn create_document(
 ) -> Result<(StatusCode, Json<Value>)> {
     let id = decode_path_segment(&raw_id);
     let refresh = RefreshPolicy::from_param(q.refresh.as_deref(), true)?;
-    let managed = state.engine.get_index(&index).await?;
-    managed.put_document(&id, source, true, refresh).await?;
-    state
-        .metrics
-        .record_index_operation(&managed.name, "create");
+    let write = state
+        .engine
+        .write_document(&index, BulkAction::Create { id, source }, refresh)
+        .await?;
+    state.metrics.record_index_operation(&write.index, "create");
     Ok((
         StatusCode::CREATED,
         Json(json!({
-            "_index": managed.name,
-            "_id": id,
+            "_index": write.index,
+            "_id": write.id,
             "result": "created"
         })),
     ))
@@ -95,11 +102,11 @@ pub async fn get_document(
     Path((index, raw_id)): Path<(String, String)>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let id = decode_path_segment(&raw_id);
-    let managed = state.engine.get_index(&index).await?;
-    let source = managed.get_document(&id).await?;
+    let read = state.engine.get_document(&index, id).await?;
+    let source = read.source;
     let mut response = Map::with_capacity(4);
-    response.insert("_index".into(), Value::String(managed.name.clone()));
-    response.insert("_id".into(), Value::String(id));
+    response.insert("_index".into(), Value::String(read.index));
+    response.insert("_id".into(), Value::String(read.id));
     response.insert("found".into(), Value::Bool(source.is_some()));
     let status = if let Some(doc) = source {
         response.insert("_source".into(), doc);
@@ -117,12 +124,13 @@ pub async fn delete_document(
 ) -> Result<(StatusCode, Json<Value>)> {
     let id = decode_path_segment(&raw_id);
     let refresh = RefreshPolicy::from_param(q.refresh.as_deref(), true)?;
-    let managed = state.engine.get_index(&index).await?;
-    let existed = managed.delete_document(&id, refresh).await?;
+    let write = state
+        .engine
+        .write_document(&index, BulkAction::Delete { id }, refresh)
+        .await?;
+    let existed = write.outcome == WriteOutcome::Deleted;
     if existed {
-        state
-            .metrics
-            .record_index_operation(&managed.name, "delete");
+        state.metrics.record_index_operation(&write.index, "delete");
     }
     let status = if existed {
         StatusCode::OK
@@ -132,8 +140,8 @@ pub async fn delete_document(
     Ok((
         status,
         Json(json!({
-            "_index": managed.name,
-            "_id": id,
+            "_index": write.index,
+            "_id": write.id,
             "result": if existed { "deleted" } else { "not_found" }
         })),
     ))
@@ -154,16 +162,23 @@ pub async fn update_document(
 ) -> Result<Json<Value>> {
     let id = decode_path_segment(&raw_id);
     let refresh = RefreshPolicy::from_param(q.refresh.as_deref(), true)?;
-    let managed = state.engine.get_index(&index).await?;
-    let created = managed
-        .update_document(&id, body.doc, body.doc_as_upsert, refresh)
+    let write = state
+        .engine
+        .write_document(
+            &index,
+            BulkAction::Update {
+                id,
+                doc: body.doc,
+                upsert: body.doc_as_upsert,
+            },
+            refresh,
+        )
         .await?;
-    state
-        .metrics
-        .record_index_operation(&managed.name, "update");
+    let created = write.outcome == WriteOutcome::Created;
+    state.metrics.record_index_operation(&write.index, "update");
     Ok(Json(json!({
-        "_index": managed.name,
-        "_id": id,
+        "_index": write.index,
+        "_id": write.id,
         "result": if created { "created" } else { "updated" }
     })))
 }
@@ -196,14 +211,12 @@ async fn execute_bulk(
     // (guarantees durability by default while letting backfills opt into refresh=false).
     let refresh = RefreshPolicy::from_param(refresh_param, true)?;
 
-    let engine = state.engine.clone();
-    let ParsedBulk { grouped, positions } =
-        crate::blocking(move || parse_bulk(body, default_index, &engine)).await?;
-    let results = state.engine.bulk_multi(grouped, refresh).await?;
+    let request = crate::blocking(move || parse_bulk(body, default_index)).await?;
+    let results = state.engine.bulk(request, refresh).await?;
     crate::blocking(move || {
         let mut has_errors = false;
-        let mut items = vec![Value::Null; positions.len()];
-        for (r, position) in results.into_iter().zip(positions) {
+        let mut items = Vec::with_capacity(results.len());
+        for r in results.into_iter().map(BulkItemResult::from) {
             if r.error.is_some() {
                 has_errors = true;
             } else {
@@ -223,7 +236,7 @@ async fn execute_bulk(
             }
             let mut wrapper = Map::new();
             wrapper.insert(r.action, Value::Object(inner));
-            items[position] = Value::Object(wrapper);
+            items.push(Value::Object(wrapper));
         }
 
         let mut response =
@@ -234,22 +247,7 @@ async fn execute_bulk(
     .await
 }
 
-struct ParsedBulk {
-    grouped: Vec<(String, Vec<BulkAction>)>,
-    positions: Vec<usize>,
-}
-
-#[derive(Default)]
-struct IndexBatch {
-    actions: Vec<BulkAction>,
-    positions: Vec<usize>,
-}
-
-fn parse_bulk(
-    body: Bytes,
-    default_index: Option<String>,
-    engine: &crate::engine::Engine,
-) -> Result<ParsedBulk> {
+fn parse_bulk(body: Bytes, default_index: Option<String>) -> Result<BulkRequest> {
     let text = std::str::from_utf8(&body)
         .map_err(|_| AppError::Invalid("bulk payload must be valid UTF-8".into()))?;
     let mut lines = text
@@ -261,10 +259,7 @@ fn parse_bulk(
         return Err(AppError::Invalid("bulk payload is empty".into()));
     }
 
-    let mut routes = BTreeMap::<String, usize>::new();
-    let mut grouped = Vec::new();
-    let mut position = 0;
-
+    let mut request = BulkRequest::default();
     while let Some((i, line)) = lines.next() {
         let mut meta_val: Value = serde_json::from_str(line)
             .map_err(|e| AppError::Invalid(format!("bulk action line {}: {e}", i + 1)))?;
@@ -285,6 +280,11 @@ fn parse_bulk(
             ))
         })?;
 
+        let id = match spec_obj.get_mut("_id").map(Value::take) {
+            Some(Value::String(id)) => id,
+            _ => Uuid::new_v4().to_string(),
+        };
+
         let idx_name = spec_obj
             .get("_index")
             .and_then(Value::as_str)
@@ -292,26 +292,6 @@ fn parse_bulk(
             .ok_or_else(|| {
                 AppError::Invalid(format!("bulk action line {} missing _index", i + 1))
             })?;
-        // Keep the operations in input order even if a request alternates
-        // between an alias and the concrete name of the same index.
-        let slot = match routes.get(idx_name) {
-            Some(&slot) => slot,
-            None => {
-                let target = engine.bulk_write_target(idx_name);
-                let slot = *routes.entry(target.clone()).or_insert_with(|| {
-                    grouped.push((target, IndexBatch::default()));
-                    grouped.len() - 1
-                });
-                routes.insert(idx_name.to_owned(), slot);
-                slot
-            }
-        };
-        let batch = &mut grouped[slot].1;
-        let id = match spec_obj.get_mut("_id").map(Value::take) {
-            Some(Value::String(id)) => id,
-            _ => Uuid::new_v4().to_string(),
-        };
-
         let action = match action_name.as_str() {
             "delete" => BulkAction::Delete { id },
             "index" | "create" => {
@@ -352,20 +332,9 @@ fn parse_bulk(
                 )))
             }
         };
-        batch.actions.push(action);
-        batch.positions.push(position);
-        position += 1;
+        request.push(idx_name, action);
     }
-
-    let mut positions = Vec::with_capacity(position);
-    let grouped = grouped
-        .into_iter()
-        .map(|(index, batch)| {
-            positions.extend(batch.positions);
-            (index, batch.actions)
-        })
-        .collect();
-    Ok(ParsedBulk { grouped, positions })
+    Ok(request)
 }
 
 #[derive(Deserialize)]
@@ -381,12 +350,15 @@ pub async fn delete_by_query(
 ) -> Result<Json<Value>> {
     let started = Instant::now();
     let refresh = RefreshPolicy::from_param(q.refresh.as_deref(), true)?;
-    let managed = state.engine.get_index(&index).await?;
-    let deleted = managed.delete_by_query(&body.query, refresh).await?;
+    let write = state
+        .engine
+        .delete_by_query(&index, &body.query, refresh)
+        .await?;
+    let deleted = write.deleted;
     if deleted > 0 {
         state
             .metrics
-            .record_index_operation(&managed.name, "delete_by_query");
+            .record_index_operation(&write.index, "delete_by_query");
     }
     Ok(Json(json!({
         "took": started.elapsed().as_millis() as u64,

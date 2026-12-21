@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use super::{SearchResponse, TotalHits};
 use parking_lot::Mutex;
-use serde_json::{json, Value};
 use tantivy::query::Query;
 use tantivy::{DocAddress, Score, Searcher, TERMINATED};
 use uuid::Uuid;
@@ -73,7 +73,7 @@ struct ScrollContext {
 }
 
 impl ScrollContext {
-    fn next_page(&mut self, ttl_override: Option<Duration>) -> Result<Value> {
+    fn next_page(&mut self, ttl_override: Option<Duration>) -> Result<SearchResponse> {
         if self.shards.iter().any(|s| s.lifetime.strong_count() == 0) {
             return Err(AppError::ScrollNotFound);
         }
@@ -223,25 +223,16 @@ impl ScrollContext {
         Ok(self.format_response(started.elapsed().as_millis() as u64, hits))
     }
 
-    fn format_response(&self, took_ms: u64, hits: Vec<SearchHit>) -> Value {
-        let hits_json: Vec<Value> = hits.into_iter().map(|h| h.to_es_json()).collect();
-        let shards = self.shards.len();
-        json!({
-            "_scroll_id": self.id,
-            "took": took_ms,
-            "timed_out": false,
-            "_shards": {
-                "total": shards,
-                "successful": shards,
-                "skipped": 0,
-                "failed": 0
-            },
-            "hits": {
-                "total": { "value": self.total, "relation": "eq" },
-                "max_score": self.max_score,
-                "hits": hits_json
-            }
-        })
+    fn format_response(&self, took_ms: u64, hits: Vec<SearchHit>) -> SearchResponse {
+        SearchResponse {
+            took_ms,
+            hits,
+            targets: self.shards.len(),
+            total: Some(TotalHits::Exact(self.total)),
+            max_score: self.max_score,
+            scroll_id: Some(self.id.clone()),
+            aggregations: None,
+        }
     }
 }
 
@@ -320,7 +311,7 @@ impl ScrollManager {
         &self,
         shards: Vec<PinnedScrollShard>,
         options: ScrollOptions,
-    ) -> Result<Value> {
+    ) -> Result<SearchResponse> {
         Self::validate_ttl(options.ttl)?;
         self.sweep_expired();
 
@@ -370,7 +361,7 @@ impl ScrollManager {
         &self,
         scroll_id: &str,
         ttl_override: Option<Duration>,
-    ) -> Result<Value> {
+    ) -> Result<SearchResponse> {
         if scroll_id.trim().is_empty() {
             return Err(AppError::Invalid("scroll_id is required".into()));
         }
@@ -435,6 +426,7 @@ mod tests {
     use super::*;
     use crate::config::DataConfig;
     use crate::engine::Engine;
+    use serde_json::json;
 
     #[tokio::test]
     async fn tied_pages_across_indexes_resume_without_skips_or_duplicates() {

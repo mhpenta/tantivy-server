@@ -43,11 +43,8 @@ pub async fn get_index(
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
     let names = split_index_names(&index);
-    let resolved = state.engine.resolve_index_names(&names).await?;
     let mut out = Map::new();
-    for name in resolved {
-        let managed = state.engine.get_index(&name).await?;
-        let info = managed.info().await;
+    for info in state.engine.index_infos(&names).await? {
         let mut alias_map = Map::new();
         for a in info.aliases {
             alias_map.insert(a, json!({}));
@@ -75,8 +72,7 @@ pub async fn open_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
-    let managed = state.engine.get_index(&index).await?;
-    managed.open().await?;
+    state.engine.open_index(&index).await?;
     Ok(Json(json!({ "acknowledged": true })))
 }
 
@@ -84,9 +80,7 @@ pub async fn close_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
-    let managed = state.engine.get_index(&index).await?;
-    state.engine.close_scrolls_for_index(&managed.name);
-    managed.close().await?;
+    state.engine.close_index(&index).await?;
     Ok(Json(json!({ "acknowledged": true })))
 }
 
@@ -95,13 +89,9 @@ pub async fn refresh_index(
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
     let names = split_index_names(&index);
-    let resolved = state.engine.resolve_index_names(&names).await?;
-    for name in &resolved {
-        let managed = state.engine.get_index(name).await?;
-        managed.flush().await?;
-    }
+    let refreshed = state.engine.refresh(&names).await?;
     Ok(Json(json!({
-        "_shards": { "total": resolved.len(), "successful": resolved.len(), "failed": 0 }
+        "_shards": { "total": refreshed, "successful": refreshed, "failed": 0 }
     })))
 }
 

@@ -4,15 +4,16 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocSet, IndexWriter, Searcher, Term, TERMINATED};
 
 use super::{RefreshPolicy, Worker, WriterHandle};
-use crate::engine::index::{BulkAction, BulkItemResult, ManagedIndex};
+use crate::engine::index::{BulkAction, ManagedIndex};
 use crate::engine::query::CompiledQuery;
 use crate::engine::schema::CompiledSchema;
 use crate::engine::search::ScoringCollector;
+use crate::engine::{BulkItem, Operation, WriteOutcome as Outcome};
 use crate::error::{AppError, Result};
 
 #[derive(Default)]
@@ -71,15 +72,15 @@ impl PendingDocuments {
             BulkAction::Index { id, source } => {
                 let term = Term::from_field_text(schema.id_field, &id);
                 let existed = self.exists(searcher, &id, &term)?;
-                self.upsert(writer, schema, "index", id, source, existed)
+                self.upsert(writer, schema, Operation::Index, id, source, existed)
             }
             BulkAction::Create { id, source } => {
                 let term = Term::from_field_text(schema.id_field, &id);
                 if self.exists(searcher, &id, &term)? {
                     let error = AppError::DocumentExists(index.to_owned(), id.clone());
-                    return Ok(MutationResult::rejected("create", id, error));
+                    return Ok(MutationResult::rejected(Operation::Create, id, error));
                 }
-                self.upsert(writer, schema, "create", id, source, false)
+                self.upsert(writer, schema, Operation::Create, id, source, false)
             }
             BulkAction::Delete { id } => {
                 let term = Term::from_field_text(schema.id_field, &id);
@@ -91,7 +92,7 @@ impl PendingDocuments {
                     Outcome::Missing
                 };
                 Ok(MutationResult {
-                    kind: "delete",
+                    kind: Operation::Delete,
                     id,
                     outcome: Ok(outcome),
                 })
@@ -100,19 +101,19 @@ impl PendingDocuments {
                 let Some(mut source) = self.source(searcher, schema, &id)? else {
                     if !upsert {
                         let error = AppError::DocumentNotFound(index.to_owned(), id.clone());
-                        return Ok(MutationResult::rejected("update", id, error));
+                        return Ok(MutationResult::rejected(Operation::Update, id, error));
                     }
-                    return self.upsert(writer, schema, "update", id, doc, false);
+                    return self.upsert(writer, schema, Operation::Update, id, doc, false);
                 };
                 let (Some(base), Value::Object(changes)) = (source.as_object_mut(), doc) else {
                     return Ok(MutationResult::rejected(
-                        "update",
+                        Operation::Update,
                         id,
                         AppError::Invalid("update doc must be an object".into()),
                     ));
                 };
                 base.extend(changes);
-                self.upsert(writer, schema, "update", id, source, true)
+                self.upsert(writer, schema, Operation::Update, id, source, true)
             }
         }
     }
@@ -121,7 +122,7 @@ impl PendingDocuments {
         &mut self,
         writer: &IndexWriter,
         schema: &CompiledSchema,
-        kind: &'static str,
+        kind: Operation,
         id: String,
         source: Value,
         existed: bool,
@@ -147,22 +148,14 @@ impl PendingDocuments {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Outcome {
-    Created,
-    Updated,
-    Deleted,
-    Missing,
-}
-
 pub(in crate::engine) struct MutationResult {
-    kind: &'static str,
-    id: String,
-    outcome: Result<Outcome>,
+    pub(in crate::engine) kind: Operation,
+    pub(in crate::engine) id: String,
+    pub(in crate::engine) outcome: Result<Outcome>,
 }
 
 impl MutationResult {
-    fn rejected(kind: &'static str, id: String, err: AppError) -> Self {
+    fn rejected(kind: Operation, id: String, err: AppError) -> Self {
         Self {
             kind,
             id,
@@ -178,36 +171,12 @@ impl MutationResult {
         Ok(self.outcome? == Outcome::Deleted)
     }
 
-    fn bulk(self, index: &str) -> BulkItemResult {
-        let (status, result, error) = match self.outcome {
-            Ok(Outcome::Created) => (201, Some("created"), None),
-            Ok(Outcome::Updated) => (200, Some("updated"), None),
-            Ok(Outcome::Deleted) => (200, Some("deleted"), None),
-            Ok(Outcome::Missing) => (404, Some("not_found"), None),
-            Err(err) => {
-                let (status, ty, reason) = match &err {
-                    AppError::DocumentExists(..) => (
-                        409,
-                        "version_conflict_engine_exception",
-                        "document already exists".to_string(),
-                    ),
-                    AppError::DocumentNotFound(..) => (
-                        404,
-                        "document_missing_exception",
-                        "document missing".to_string(),
-                    ),
-                    _ => (400, "mapper_parsing_exception", err.to_string()),
-                };
-                (status, None, Some(json!({"type":ty,"reason":reason})))
-            }
-        };
-        BulkItemResult {
-            action: self.kind.into(),
-            index: index.into(),
+    fn bulk(self, index: Arc<str>) -> BulkItem {
+        BulkItem {
+            action: self.kind,
+            index,
             id: self.id,
-            status,
-            result: result.map(String::from),
-            error,
+            outcome: self.outcome.map_err(Arc::new),
         }
     }
 }
@@ -260,14 +229,15 @@ impl WriterHandle {
         schema: Arc<CompiledSchema>,
         actions: Vec<BulkAction>,
         refresh: RefreshPolicy,
-    ) -> Result<Vec<BulkItemResult>> {
+    ) -> Result<Vec<BulkItem>> {
         self.submit(refresh, move |worker| {
             let searcher = worker.mutation_view()?;
+            let index: Arc<str> = index.into();
             actions
                 .into_iter()
                 .map(|action| {
                     let item = worker.mutate(&searcher, &schema, &index, action)?;
-                    Ok(item.bulk(&index))
+                    Ok(item.bulk(index.clone()))
                 })
                 .collect()
         })

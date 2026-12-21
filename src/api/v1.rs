@@ -10,9 +10,12 @@ use uuid::Uuid;
 
 use super::json::{AppJson, DefaultJson};
 use crate::api::{decode_path_segment, SharedState};
-use crate::engine::index::{BulkAction, IndexInfo, IndexStatus};
+use crate::engine::index::{BulkAction, BulkItemResult, IndexInfo, IndexStatus};
 use crate::engine::writer::RefreshPolicy;
-use crate::engine::CreateIndexRequest;
+use crate::engine::{
+    search::SearchHit, BulkRequest, CreateIndexRequest, SearchRequest, SearchResponse, TotalHits,
+    WriteOutcome,
+};
 use crate::error::{AppError, Result};
 
 #[derive(Serialize)]
@@ -62,8 +65,7 @@ pub async fn get_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<V1Index>> {
-    let managed = state.engine.get_index(&index).await?;
-    let info = managed.info().await;
+    let info = state.engine.index_info(&index).await?;
     Ok(Json(info.into()))
 }
 
@@ -100,12 +102,19 @@ async fn write_document(
     source: Value,
 ) -> Result<(StatusCode, Json<Value>)> {
     if !source.is_object() {
-        return Err(AppError::Invalid("document body must be a JSON object".into()));
+        return Err(AppError::Invalid(
+            "document body must be a JSON object".into(),
+        ));
     }
-    let managed = state.engine.get_index(&index).await?;
-    let created = managed
-        .put_document(&id, source, false, RefreshPolicy::WaitFor)
+    let write = state
+        .engine
+        .write_document(
+            &index,
+            BulkAction::Index { id, source },
+            RefreshPolicy::WaitFor,
+        )
         .await?;
+    let created = write.outcome == WriteOutcome::Created;
     state.metrics.record_index_operation(&index, "index");
     let (status, result) = if created {
         (StatusCode::CREATED, "created")
@@ -116,7 +125,7 @@ async fn write_document(
         status,
         Json(json!({
             "index": index,
-            "id": id,
+            "id": write.id,
             "result": result
         })),
     ))
@@ -127,8 +136,9 @@ pub async fn get_document(
     Path((index, raw_id)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
     let id = decode_path_segment(&raw_id);
-    let managed = state.engine.get_index(&index).await?;
-    let Some(doc) = managed.get_document(&id).await? else {
+    let read = state.engine.get_document(&index, id).await?;
+    let id = read.id;
+    let Some(doc) = read.source else {
         return Err(AppError::DocumentNotFound(index, id));
     };
     let mut response = serde_json::Map::with_capacity(3);
@@ -155,14 +165,23 @@ pub async fn update_document(
     if !req.doc.is_object() {
         return Err(AppError::Invalid("doc must be a JSON object".into()));
     }
-    let managed = state.engine.get_index(&index).await?;
-    let created = managed
-        .update_document(&id, req.doc, req.upsert, RefreshPolicy::WaitFor)
+    let write = state
+        .engine
+        .write_document(
+            &index,
+            BulkAction::Update {
+                id,
+                doc: req.doc,
+                upsert: req.upsert,
+            },
+            RefreshPolicy::WaitFor,
+        )
         .await?;
+    let created = write.outcome == WriteOutcome::Created;
     state.metrics.record_index_operation(&index, "update");
     Ok(Json(json!({
         "index": index,
-        "id": id,
+        "id": write.id,
         "result": if created { "created" } else { "updated" }
     })))
 }
@@ -172,14 +191,17 @@ pub async fn delete_document(
     Path((index, raw_id)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
     let id = decode_path_segment(&raw_id);
-    let managed = state.engine.get_index(&index).await?;
-    let existed = managed.delete_document(&id, RefreshPolicy::WaitFor).await?;
+    let write = state
+        .engine
+        .write_document(&index, BulkAction::Delete { id }, RefreshPolicy::WaitFor)
+        .await?;
+    let existed = write.outcome == WriteOutcome::Deleted;
     if existed {
         state.metrics.record_index_operation(&index, "delete");
     }
     Ok(Json(json!({
         "index": index,
-        "id": id,
+        "id": write.id,
         "result": if existed { "deleted" } else { "not_found" }
     })))
 }
@@ -196,12 +218,15 @@ pub async fn delete_by_query(
     AppJson(req): AppJson<V1DeleteByQueryRequest>,
 ) -> Result<Json<Value>> {
     let started = Instant::now();
-    let managed = state.engine.get_index(&index).await?;
-    let deleted = managed
-        .delete_by_query(&req.query, RefreshPolicy::WaitFor)
-        .await?;
+    let deleted = state
+        .engine
+        .delete_by_query(&index, &req.query, RefreshPolicy::WaitFor)
+        .await?
+        .deleted;
     if deleted > 0 {
-        state.metrics.record_index_operation(&index, "delete_by_query");
+        state
+            .metrics
+            .record_index_operation(&index, "delete_by_query");
     }
     Ok(Json(json!({
         "took_ms": started.elapsed().as_millis() as u64,
@@ -238,14 +263,11 @@ enum V1BulkAction {
 pub async fn bulk(State(state): State<SharedState>, body: Bytes) -> Result<Json<Value>> {
     let started = Instant::now();
     let grouped = crate::blocking(move || parse_bulk(body)).await?;
-    let results = state
-        .engine
-        .bulk_multi(grouped, RefreshPolicy::WaitFor)
-        .await?;
+    let results = state.engine.bulk(grouped, RefreshPolicy::WaitFor).await?;
     crate::blocking(move || {
         let mut has_errors = false;
         let mut items = Vec::with_capacity(results.len());
-        for r in results {
+        for r in results.into_iter().map(BulkItemResult::from) {
             if r.error.is_some() {
                 has_errors = true;
             } else {
@@ -275,12 +297,14 @@ pub async fn bulk(State(state): State<SharedState>, body: Bytes) -> Result<Json<
     .await
 }
 
-fn parse_bulk(body: Bytes) -> Result<Vec<(String, Vec<BulkAction>)>> {
+fn parse_bulk(body: Bytes) -> Result<BulkRequest> {
     let req: V1BulkRequest = serde_json::from_slice(&body)?;
-    let mut grouped: Vec<(String, Vec<BulkAction>)> = Vec::new();
+    let mut grouped = BulkRequest::default();
     for (i, op) in req.operations.into_iter().enumerate() {
         if op.index.trim().is_empty() {
-            return Err(AppError::Invalid(format!("operation {i}: index is required")));
+            return Err(AppError::Invalid(format!(
+                "operation {i}: index is required"
+            )));
         }
         let action = match op.action {
             V1BulkAction::Index | V1BulkAction::Create => {
@@ -307,15 +331,8 @@ fn parse_bulk(body: Bytes) -> Result<Vec<(String, Vec<BulkAction>)>> {
                 BulkAction::Delete { id: op.id }
             }
         };
-        if let Some(last) = grouped.last_mut() {
-            if last.0 == op.index {
-                last.1.push(action);
-                continue;
-            }
-        }
-        grouped.push((op.index, vec![action]));
+        grouped.push(&op.index, action);
     }
-
     Ok(grouped)
 }
 
@@ -330,54 +347,68 @@ pub(super) struct V1Search {
 #[derive(Serialize)]
 pub(super) struct V1SearchResponse {
     took_ms: u64,
-    total: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    max_score: Option<Value>,
+    total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_score: Option<f64>,
     hits: Vec<V1Hit>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    aggregations: Option<Value>,
+    aggregations: Option<serde_json::Map<String, Value>>,
 }
 
 #[derive(Serialize)]
 struct V1Hit {
-    index: Value,
-    id: Value,
+    index: String,
+    id: String,
     score: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    highlight: Option<Value>,
+    highlight: Option<std::collections::BTreeMap<String, Vec<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    sort: Option<Value>,
+    sort: Option<Vec<Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     collapse_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    inner_hits: Option<Value>,
+    inner_hits: Option<serde_json::Map<String, Value>>,
 }
 
-impl From<Value> for V1Hit {
-    fn from(mut hit: Value) -> Self {
+impl From<SearchHit> for V1Hit {
+    fn from(hit: SearchHit) -> Self {
         let collapse_key = hit
-            .get_mut("fields")
-            .and_then(Value::as_object_mut)
-            .and_then(|fields| fields.values_mut().next())
-            .and_then(|values| values.get_mut(0))
-            .map(|first| match first.take() {
-                Value::String(key) => key,
+            .collapse
+            .and_then(|field| field.key.to_es_field_value())
+            .map(|v| match v {
+                Value::String(s) => s,
                 other => other.to_string(),
             });
         Self {
-            index: hit["_index"].take(),
-            id: hit["_id"].take(),
-            score: hit["_score"].as_f64().unwrap_or(0.0),
+            index: hit.index,
+            id: hit.id,
+            score: hit.score.unwrap_or_default(),
             source: hit
-                .get_mut("_source")
-                .map(Value::take)
+                .source
                 .filter(|v| !v.as_object().is_some_and(|obj| obj.is_empty())),
-            highlight: hit.get_mut("highlight").map(Value::take),
-            sort: hit.get_mut("sort").map(Value::take),
+            highlight: hit.highlight,
+            sort: hit
+                .sort
+                .map(|values| values.into_iter().map(|v| v.to_json()).collect()),
             collapse_key,
-            inner_hits: hit.get_mut("inner_hits").map(Value::take),
+            inner_hits: hit.inner_hits.map(super::search::render_inner_hits),
+        }
+    }
+}
+
+impl From<SearchResponse> for V1SearchResponse {
+    fn from(response: SearchResponse) -> Self {
+        Self {
+            took_ms: response.took_ms,
+            total: response.total.map(|total| match total {
+                TotalHits::Exact(n) | TotalHits::AtLeast(n) => n,
+            }),
+            max_score: response.max_score,
+            hits: response.hits.into_iter().map(V1Hit::from).collect(),
+            aggregations: response.aggregations,
         }
     }
 }
@@ -386,25 +417,8 @@ pub async fn search(
     State(state): State<SharedState>,
     DefaultJson(req): DefaultJson<V1Search>,
 ) -> Result<Json<V1SearchResponse>> {
-    let mut response = state
-        .engine
-        .search_es(&req.indexes, &Value::Object(req.body))
-        .await?;
+    let request = SearchRequest::from_body(Value::Object(req.body))?;
+    let response = state.engine.search(&req.indexes, request).await?;
     state.metrics.record_search(&req.indexes);
-
-    let mut hits = response["hits"].take();
-    let raw = hits["hits"]
-        .as_array_mut()
-        .map(std::mem::take)
-        .unwrap_or_default();
-    Ok(Json(V1SearchResponse {
-        took_ms: response["took"].as_u64().unwrap_or(0),
-        total: hits["total"]["value"].as_u64().unwrap_or(0),
-        max_score: hits
-            .get_mut("max_score")
-            .map(Value::take)
-            .filter(|v| !v.is_null()),
-        hits: raw.into_iter().map(V1Hit::from).collect(),
-        aggregations: response.get_mut("aggregations").map(Value::take),
-    }))
+    Ok(Json(response.into()))
 }

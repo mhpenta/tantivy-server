@@ -30,9 +30,22 @@
 | `src/engine/query/` | ES Query DSL compiler + custom `IntervalsQuery` (`Query`/`Weight`/`Scorer`) |
 | `src/engine/highlight.rs` | Boundary-aware passage fragmenter & formatter |
 | `src/engine/agg.rs` | `terms`, `cardinality`, `range`/`date_range`, and `filter` + `top_hits` aggregations |
-| `src/engine/search.rs` | Multi-field sort, `search_after`, `from`/`size`, Block-Max WAND fast path, `_source` projection, multi-index merge |
-| `src/engine/mod.rs` | Multi-index `Engine`, atomic staged create/delete, persisted aliases, health/readiness |
-| `src/api/` | Axum router, middleware (auth, CORS, gzip, request ID, timeout, body limit), ES endpoints |
+| `src/engine/mod.rs` | Engine construction, shutdown, and readiness |
+| `src/engine/catalog.rs` | Registry, index lifecycle, atomic publication, and persisted aliases |
+| `src/engine/routing.rs` | Single-target resolution, read fan-out, and ordered bulk results |
+| `src/engine/documents.rs` | Document reads and mutations, count, and delete by query |
+| `src/engine/request.rs` and `result.rs` | Typed search options, hits, and total hit counts |
+| `src/engine/coordinator.rs` | Reader pinning, scroll setup, multi-index ordering, and global pagination |
+| `src/engine/search.rs` | Collectors, sort keys, collapse groups, Block-Max WAND, and source projection |
+| `src/api/` | Axum router, middleware, and separate Elasticsearch and V1 response formats |
+
+## Routing and search
+
+HTTP handlers call `Engine` with logical index names. The catalog holds physical indexes and alias memberships in one registry. Routing resolves names under a shared lock, clones the selected handles, and releases the lock before any writer or search runs. An alias spanning multiple indexes can serve a search or count. An operation requiring exactly one target rejects it with HTTP 400. Bulk requests group actions by physical index and return results in input order, including individual routing failures.
+
+The coordinator pins local readers for hits and aggregations. A single index runs its plan directly. For multiple indexes it checks sort compatibility, merges hits, and applies the requested page globally. Collapsed groups include members from all participating readers before `inner_hits` pagination. V1 omits `total` when total tracking is disabled.
+
+For an explicitly sorted multi-index search without a scroll, pass the **entire** `sort` array from the last hit back as `search_after`. The server appends an ascending document ID if the sort does not already include `_id`, then the index name. This distinguishes equal values even if indexes share document IDs. For example, sorting on `rank` may return `[7, "doc42", "east"]`. Start a new page sequence when upgrading from shorter multi-index cursors or changing the set of indexes. Single-index cursors keep their existing shape. Include `_id` in a single-index sort when other keys can tie.
 
 ## Roadmap
 

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{AllQuery, TermQuery};
 use tantivy::schema::{IndexRecordOption, Value as TantivyValue};
@@ -16,15 +16,15 @@ use tokio::sync::{OwnedRwLockWriteGuard, RwLock, RwLockReadGuard};
 use crate::config::WriterConfig;
 use crate::engine::agg::{execute_aggregations, execute_aggregations_with_count, AggContext};
 use crate::engine::fast_field_cache::FastFieldCache;
-use crate::engine::highlight::HighlightRequest;
 use crate::engine::query::function_score::MinScoreQuery;
 use crate::engine::query::{compile_es_query_with_cache, CompiledQuery};
 use crate::engine::schema::{register_analyzers, CompiledSchema, IndexSchemaSpec};
 use crate::engine::search::{
     execute_single_index_hits_timed, run_search_with_executor, CollapseSpec, HitContext,
-    ScoringCollector, SearchContext, SearchHit, SortSpec, SortValue, SourceFilter,
+    ScoringCollector, SearchAfter, SearchContext, SortSpec,
 };
 use crate::engine::writer::{GroupCommitWriter, MutationResult, RefreshPolicy, WriterHandle};
+use crate::engine::{result::SearchResult, SearchRequest};
 use crate::error::{AppError, Result};
 
 pub const META_FILE_NAME: &str = "tantivy_server_meta.json";
@@ -276,21 +276,6 @@ pub struct ManagedIndex {
     in_flight_searches: Arc<AtomicUsize>,
 }
 
-pub(super) struct RawSearch {
-    pub(super) query_val: Option<Value>,
-    pub(super) from: usize,
-    pub(super) size: usize,
-    pub(super) track_total_hits: bool,
-    pub(super) track_scores: bool,
-    pub(super) min_score: Option<f64>,
-    pub(super) sort_raw: Option<Value>,
-    pub(super) search_after_raw: Option<Vec<Value>>,
-    pub(super) source_filter: SourceFilter,
-    pub(super) hl_req: Option<HighlightRequest>,
-    pub(super) collapse_raw: Option<Value>,
-    pub(super) aggs_raw: Option<Map<String, Value>>,
-}
-
 /// Pinned readers allow hits and aggregations to share the same view even
 /// when a commit occurs between searches on different indexes.
 pub(super) struct SearchShard {
@@ -298,15 +283,6 @@ pub(super) struct SearchShard {
     searcher: Searcher,
     index: Index,
     cache: Arc<FastFieldCache>,
-}
-
-#[derive(Default)]
-pub(super) struct SearchResult {
-    pub(super) hits: Vec<SearchHit>,
-    pub(super) total: u64,
-    pub(super) max_score: Option<f64>,
-    pub(super) aggs: Option<Map<String, Value>>,
-    pub(super) sort_specs: Vec<SortSpec>,
 }
 
 impl ManagedIndex {
@@ -585,7 +561,11 @@ impl ManagedIndex {
         Ok(Some(parsed))
     }
 
-    async fn mutate(&self, action: BulkAction, refresh: RefreshPolicy) -> Result<MutationResult> {
+    pub(super) async fn mutate(
+        &self,
+        action: BulkAction,
+        refresh: RefreshPolicy,
+    ) -> Result<MutationResult> {
         self.clone_writer()
             .await?
             .mutate(self.name.clone(), Arc::clone(&self.schema), action, refresh)
@@ -633,11 +613,11 @@ impl ManagedIndex {
         .created()
     }
 
-    pub async fn bulk(
+    pub(crate) async fn bulk_items(
         &self,
         actions: Vec<BulkAction>,
         refresh: RefreshPolicy,
-    ) -> Result<Vec<BulkItemResult>> {
+    ) -> Result<Vec<super::BulkItem>> {
         self.clone_writer()
             .await?
             .bulk(
@@ -721,8 +701,8 @@ impl ManagedIndex {
 }
 
 impl SearchShard {
-    fn compile(&self, request: &RawSearch) -> Result<CompiledQuery> {
-        let mut compiled = match &request.query_val {
+    fn compile(&self, request: &SearchRequest) -> Result<CompiledQuery> {
+        let mut compiled = match &request.query {
             Some(q) => compile_es_query_with_cache(
                 q,
                 &self.managed.schema,
@@ -758,28 +738,132 @@ impl SearchShard {
         }
     }
 
-    pub(super) fn search_raw(
-        &self,
-        request: &RawSearch,
-        force_scoring_for_filter: bool,
-        multi: bool,
-    ) -> Result<(SearchResult, CompiledQuery)> {
-        let t_total = Instant::now();
+    pub(super) fn plan<'a>(
+        &'a self,
+        request: &'a SearchRequest,
+        scoring: bool,
+        scope: SearchScope,
+    ) -> Result<ShardPlan<'a>> {
+        let started = Instant::now();
         let compiled = self.compile(request)?;
-        let searcher = &self.searcher;
         let schema = &self.managed.schema;
-        let fast_field_cache = &self.cache;
-        let index_name = &self.managed.name;
-        let track_total_hits = request.track_total_hits;
-        let track_scores = request.track_scores;
-        let (from, size) = if multi {
+        let has_explicit_sort = request.sort.is_some();
+        let mut sort_specs = match &request.sort {
+            Some(s) => SortSpec::parse_es_sort(s, schema)?,
+            None => vec![SortSpec::Score { desc: true }],
+        };
+
+        let global_cursor = scope == SearchScope::Distributed && has_explicit_sort;
+        if global_cursor
+            && !sort_specs
+                .iter()
+                .any(|spec| matches!(spec, SortSpec::Id { .. }))
+        {
+            sort_specs.push(SortSpec::Id { desc: false });
+        }
+
+        let search_after = request
+            .search_after
+            .as_deref()
+            .map(|values| {
+                SearchAfter::parse(
+                    values,
+                    &sort_specs,
+                    global_cursor.then_some(&self.managed.name),
+                )
+            })
+            .transpose()?;
+
+        let collapse_spec = match &request.collapse {
+            Some(c) if !c.is_null() => Some(CollapseSpec::from_es(c, request.size, schema)?),
+            _ => None,
+        };
+
+        Ok(ShardPlan {
+            shard: self,
+            request,
+            scoring,
+            scope,
+            compiled,
+            sort_specs,
+            search_after,
+            collapse: collapse_spec,
+            compile_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SearchScope {
+    Single,
+    Distributed,
+}
+
+pub(super) struct ShardPlan<'a> {
+    shard: &'a SearchShard,
+    request: &'a SearchRequest,
+    scoring: bool,
+    scope: SearchScope,
+    pub(super) compiled: CompiledQuery,
+    pub(super) sort_specs: Vec<SortSpec>,
+    search_after: Option<SearchAfter>,
+    pub(super) collapse: Option<CollapseSpec>,
+    compile_ms: u64,
+}
+
+impl ShardPlan<'_> {
+    pub(super) fn agg_context(&self) -> AggContext<'_> {
+        self.shard.agg_context(&self.compiled, self.scoring)
+    }
+
+    pub(super) fn context(&self) -> SearchContext<'_> {
+        let request = self.request;
+        let (from, size) = if self.scope == SearchScope::Distributed && self.collapse.is_none() {
             (0, request.from + request.size)
         } else {
             (request.from, request.size)
         };
-        let aggs_owned = request.aggs_raw.as_ref().filter(|_| !multi);
-        let agg_ctx = self.agg_context(&compiled, force_scoring_for_filter);
-        let (_guard, active_searches) = InFlightGuard::enter(&self.managed.in_flight_searches);
+        SearchContext {
+            hit: HitContext {
+                searcher: &self.shard.searcher,
+                schema: &self.shard.managed.schema,
+                index_name: &self.shard.managed.name,
+                source_filter: &request.source_filter,
+                hl_req: request.highlight.as_ref(),
+                hl_spec: Some(&self.compiled.highlight),
+            },
+            query: &*self.compiled.query,
+            from,
+            size,
+            track_total_hits: request.track_total_hits.enabled(),
+            track_scores: request.track_scores,
+            force_scoring_for_filter: self.scoring,
+            sort_specs: &self.sort_specs,
+            has_explicit_sort: request.sort.is_some(),
+            search_after: self.search_after.as_ref(),
+            collapse: self.collapse.as_ref(),
+            fast_field_cache: Some(&self.shard.cache),
+        }
+    }
+
+    pub(super) fn execute(&self) -> Result<SearchResult> {
+        let t_total = Instant::now();
+        let shard = self.shard;
+        let request = self.request;
+        let compiled = &self.compiled;
+        let compile_ms = self.compile_ms;
+        let has_explicit_sort = request.sort.is_some();
+        let ctx = self.context();
+        let searcher = &shard.searcher;
+        let fast_field_cache = &shard.cache;
+        let index_name = &shard.managed.name;
+        let track_total_hits = request.track_total_hits.enabled();
+        let aggs_owned = request
+            .aggregations
+            .as_ref()
+            .filter(|_| self.scope == SearchScope::Single);
+        let agg_ctx = self.agg_context();
+        let (_guard, active_searches) = InFlightGuard::enter(&shard.managed.in_flight_searches);
         let num_segments = searcher.segment_readers().len();
         // Use the multi-thread segment executor when concurrency is low so a single
         // query fans out across CPU cores; fall back to single-thread per-query execution
@@ -791,47 +875,17 @@ impl SearchShard {
         };
         let parallel_segments = exec_opt.is_some();
 
-        let has_explicit_sort = request.sort_raw.is_some();
-        let sort_specs = match &request.sort_raw {
-            Some(s) => SortSpec::parse_es_sort(s, schema)?,
-            None => vec![SortSpec::Score { desc: true }],
-        };
-
-        let search_after: Option<Vec<SortValue>> = match &request.search_after_raw {
-            Some(arr) => {
-                if arr.len() != sort_specs.len() {
-                    return Err(AppError::Invalid(format!(
-                        "search_after length ({}) must match sort length ({})",
-                        arr.len(),
-                        sort_specs.len()
-                    )));
-                }
-                let mut parsed = Vec::with_capacity(arr.len());
-                for (val, spec) in arr.iter().zip(sort_specs.iter()) {
-                    parsed.push(SortValue::from_json(val, spec)?);
-                }
-                Some(parsed)
-            }
-            None => None,
-        };
-
-        let collapse_spec = match &request.collapse_raw {
-            Some(c) if !c.is_null() => Some(CollapseSpec::from_es(c, size, schema)?),
-            _ => None,
-        };
-        let compile_ms = t_total.elapsed().as_millis() as u64;
-
         // Fast single-pass path for aggregation-only queries (`size: 0` + `aggs` without
         // `collapse`): avoid scanning the index twice (once for `Count`, once for `aggs`).
         if let Some(aggs_map) =
-            aggs_owned.filter(|aggs| size == 0 && collapse_spec.is_none() && !aggs.is_empty())
+            aggs_owned.filter(|aggs| ctx.size == 0 && self.collapse.is_none() && !aggs.is_empty())
         {
             let t_aggs = Instant::now();
             let (aggs, total) =
                 execute_aggregations_with_count(aggs_map, &[agg_ctx], track_total_hits)?;
             let aggs_ms = t_aggs.elapsed().as_millis() as u64;
             compiled.check_runtime_error()?;
-            let total_ms = t_total.elapsed().as_millis() as u64;
+            let total_ms = compile_ms + t_total.elapsed().as_millis() as u64;
             if total_ms >= slow_query_threshold_ms() {
                 tracing::warn!(
                     index = %index_name,
@@ -847,49 +901,22 @@ impl SearchShard {
                     parallel_segments = false,
                     track_total_hits,
                     has_sort = has_explicit_sort,
-                    has_highlight = request.hl_req.is_some(),
+                    has_highlight = request.highlight.is_some(),
                     has_aggs = true,
                     ff_cache_hits = fast_field_cache.hit_count(),
                     ff_cache_misses = fast_field_cache.miss_count(),
                     "slow search query"
                 );
             }
-            return Ok((
-                SearchResult {
-                    total,
-                    aggs: Some(aggs),
-                    sort_specs,
-                    ..Default::default()
-                },
-                compiled,
-            ));
+            return Ok(SearchResult {
+                total,
+                aggs: Some(aggs),
+                ..Default::default()
+            });
         }
 
-        let (hits, total, max_score, hit_timings) = execute_single_index_hits_timed(
-            SearchContext {
-                hit: HitContext {
-                    searcher,
-                    schema,
-                    index_name,
-                    source_filter: &request.source_filter,
-                    hl_req: request.hl_req.as_ref(),
-                    hl_spec: Some(&compiled.highlight),
-                },
-                query: &*compiled.query,
-                from,
-                size,
-                track_total_hits,
-                track_scores,
-                force_scoring_for_filter,
-                sort_specs: &sort_specs,
-                has_explicit_sort,
-                search_after: search_after.as_deref(),
-                collapse: collapse_spec.as_ref(),
-                fast_field_cache: Some(fast_field_cache),
-            },
-            exec_opt.as_ref(),
-        )?;
-
+        let (hits, total, max_score, hit_timings) =
+            execute_single_index_hits_timed(ctx, exec_opt.as_ref())?;
         compiled.check_runtime_error()?;
 
         let t_aggs = Instant::now();
@@ -901,7 +928,7 @@ impl SearchShard {
 
         compiled.check_runtime_error()?;
 
-        let total_ms = t_total.elapsed().as_millis() as u64;
+        let total_ms = compile_ms + t_total.elapsed().as_millis() as u64;
         if total_ms >= slow_query_threshold_ms() {
             tracing::warn!(
                 index = %index_name,
@@ -917,7 +944,7 @@ impl SearchShard {
                 parallel_segments,
                 track_total_hits,
                 has_sort = has_explicit_sort,
-                has_highlight = request.hl_req.is_some(),
+                has_highlight = request.highlight.is_some(),
                 has_aggs = aggs_owned.as_ref().is_some_and(|a| !a.is_empty()),
                 ff_cache_hits = fast_field_cache.hit_count(),
                 ff_cache_misses = fast_field_cache.miss_count(),
@@ -925,16 +952,12 @@ impl SearchShard {
             );
         }
 
-        Ok((
-            SearchResult {
-                hits,
-                total,
-                max_score,
-                aggs,
-                sort_specs,
-            },
-            compiled,
-        ))
+        Ok(SearchResult {
+            hits,
+            total,
+            max_score,
+            aggs,
+        })
     }
 }
 

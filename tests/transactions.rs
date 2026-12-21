@@ -30,7 +30,8 @@ async fn fixture() -> (TempDir, Engine) {
             "a": {"type": "long"},
             "b": {"type": "long"},
             "tag": {"type": "keyword", "doc_values": false},
-            "date": {"type": "date"}
+            "date": {"type": "date"},
+            "team": {"type":"keyword"}
         });
         let request = CreateIndexRequest {
             mappings: Some(json!({"properties": properties})),
@@ -363,5 +364,196 @@ async fn aggregation_routing_is_independent_of_mapping_order() {
             Err(AppError::Invalid(_))
         ));
     }
+    e.shutdown().await;
+}
+
+async fn populate_teams(e: &Engine) {
+    for (name, id, rank) in [("one", "x", 1), ("two", "x", 3), ("two", "y", 2)] {
+        e.get_index(name)
+            .await
+            .unwrap()
+            .put_document(
+                id,
+                json!({"a":9,"b":rank,"team":"red"}),
+                true,
+                RefreshPolicy::WaitFor,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn boundary_collapse_merges_all_members_before_paging() {
+    let (_dir, e) = fixture().await;
+    populate_teams(&e).await;
+    let q = json!({
+        "size":1, "sort":[{"b":"asc"}],
+        "collapse":{"field":"team","inner_hits":{"name":"members","from":1,"size":1,"sort":[{"b":"desc"}]}}
+    });
+    let r = e
+        .search_es(&["one".into(), "two".into()], &q)
+        .await
+        .unwrap();
+    let head = &r["hits"]["hits"][0];
+    assert_eq!(head["_index"], "one");
+    let members = &head["inner_hits"]["members"]["hits"];
+    assert_eq!(members["total"]["value"], 3);
+    assert_eq!(members["hits"][0]["_id"], "y");
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn boundary_cursor_preserves_ties_including_duplicate_ids_across_indexes() {
+    let (_dir, e) = fixture().await;
+    populate_teams(&e).await;
+    let mut q = json!({"size":1, "sort":[{"a":"desc"}]});
+    let mut ids = Vec::new();
+    for names in [
+        ["two", "one"],
+        ["one", "two"],
+        ["two", "one"],
+        ["one", "two"],
+    ] {
+        let r = e.search_es(&names.map(String::from), &q).await.unwrap();
+        let Some(hit) = r["hits"]["hits"].get(0) else {
+            break;
+        };
+        ids.push((hit["_index"].clone(), hit["_id"].clone()));
+        q["search_after"] = hit["sort"].clone();
+    }
+    assert_eq!(
+        ids,
+        vec![
+            (json!("one"), json!("x")),
+            (json!("two"), json!("x")),
+            (json!("two"), json!("y"))
+        ]
+    );
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn boundary_numeric_sort_and_cursor_agree_across_index_mappings() {
+    let (_dir, e) = fixture().await;
+    e.create_index(
+        "dec",
+        CreateIndexRequest {
+            mappings: Some(json!({"properties":{"a":{"type":"double"}}})),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    for (name, id, value) in [
+        ("one", "a", json!(9)),
+        ("dec", "b", json!(1.25)),
+        ("one", "c", json!(1)),
+        ("one", "d", json!(9007199254740993i64)),
+        ("dec", "e", json!(9007199254740992.0)),
+    ] {
+        e.get_index(name)
+            .await
+            .unwrap()
+            .put_document(id, json!({"a":value}), true, RefreshPolicy::WaitFor)
+            .await
+            .unwrap();
+    }
+    for names in [["one", "dec"], ["dec", "one"]] {
+        let names = names.map(String::from);
+        let mut q = json!({"size":1,"sort":[{"a":"asc"}]});
+        for expected in ["c", "b", "a", "e", "d"] {
+            let r = e.search_es(&names, &q).await.unwrap();
+            let hit = &r["hits"]["hits"][0];
+            assert_eq!(hit["_id"], expected, "{r}");
+            q["search_after"] = hit["sort"].clone();
+        }
+    }
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn incompatible_sorts_fail_for_search_scroll_and_top_hits() {
+    let (_dir, e) = fixture().await;
+    e.create_index(
+        "other",
+        CreateIndexRequest {
+            mappings: Some(json!({"properties":{"a":{"type":"keyword"}}})),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let names = ["one".into(), "other".into()];
+    let sorted = json!({"sort":[{"a":"asc"}]});
+    let top_hits = json!({"size":0,"aggs":{"page":{"top_hits":sorted}}});
+    for (body, scroll) in [(&sorted, None), (&sorted, Some("1m")), (&top_hits, None)] {
+        let error = e
+            .search_es_with_scroll(&names, body, scroll)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error,AppError::Invalid(ref message) if message.contains("incompatible sort")),
+            "{error}"
+        );
+    }
+    assert_eq!(e.active_scroll_count(), 0);
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn cursor_uses_the_insertion_point_when_an_id_is_absent_from_a_segment() {
+    let (_dir, e) = fixture().await;
+    for (name, ids) in [("one", ["c", "a", "e"]), ("two", ["d", "b", "f"])] {
+        let actions = ids
+            .into_iter()
+            .map(|id| BulkAction::Index {
+                id: id.into(),
+                source: json!({"a":1,"team":"red"}),
+            })
+            .collect();
+        e.get_index(name)
+            .await
+            .unwrap()
+            .bulk(actions, RefreshPolicy::WaitFor)
+            .await
+            .unwrap();
+    }
+    let names = ["two".to_owned(), "one".to_owned()];
+    for sort in [
+        json!(["a"]),
+        json!(["a", "_id"]),
+        json!([{"_score":"desc"}]),
+    ] {
+        let mut q = json!({"size":1,"sort":sort});
+        for id in ["a", "b", "c", "d", "e", "f"] {
+            let page = e.search_es(&names, &q).await.unwrap();
+            let hit = &page["hits"]["hits"][0];
+            assert_eq!(hit["_id"], id, "{page}");
+            assert_eq!(hit["sort"].as_array().unwrap().len(), 3);
+            q["search_after"] = hit["sort"].clone();
+        }
+        let last = e.search_es(&names, &q).await.unwrap();
+        assert_eq!(last["hits"]["hits"], json!([]));
+    }
+    let r = e
+        .search_es(
+            &names,
+            &json!({"sort":["a"],"collapse":{"field":"team","inner_hits":{"name":"all","size":6}}}),
+        )
+        .await
+        .unwrap();
+    let hit = &r["hits"]["hits"][0];
+    assert_eq!(hit["sort"], json!([1, "a", "one"]));
+    assert_eq!(hit["inner_hits"]["all"]["hits"]["total"]["value"], 6);
+    let r = e
+        .search_es(&names[..1], &json!({"sort":["a"]}))
+        .await
+        .unwrap();
+    assert_eq!(r["hits"]["hits"][0]["sort"], json!([1]));
+    let old = e
+        .search_es(&names, &json!({"sort":["a"],"search_after":[1]}))
+        .await;
+    assert!(matches!(old, Err(AppError::Invalid(_))));
     e.shutdown().await;
 }

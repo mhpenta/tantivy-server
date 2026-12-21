@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -7,6 +7,7 @@ use chrono::{DateTime as ChronoDateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tantivy::collector::{Collector, Count, SegmentCollector, TopDocs};
+use tantivy::columnar::{Cardinality, StrColumn, TermOrdHit};
 use tantivy::query::{EnableScoring, Query};
 use tantivy::schema::Value as TantivyValue;
 use tantivy::{
@@ -110,17 +111,16 @@ impl SortValue {
                 .map(SortValue::I64)
                 .ok_or_else(|| AppError::Invalid("search_after _doc must be integer".into())),
             SortSpec::Field { kind, .. } => match kind {
-                FieldKind::I64 | FieldKind::Date | FieldKind::Bool => v
+                // The cursor may have come from an index with a different
+                // numeric mapping. Preserve its original precision.
+                FieldKind::I64 | FieldKind::F64 => v
                     .as_i64()
-                    .or_else(|| v.as_f64().map(|f| f as i64))
-                    .map(SortValue::I64)
-                    .ok_or_else(|| {
-                        AppError::Invalid("search_after numeric/date value must be integer".into())
-                    }),
-                FieldKind::F64 => v
-                    .as_f64()
-                    .map(SortValue::F64)
-                    .ok_or_else(|| AppError::Invalid("search_after float must be numeric".into())),
+                    .map(Self::I64)
+                    .or_else(|| v.as_f64().map(Self::F64))
+                    .ok_or_else(|| AppError::Invalid("search_after value must be numeric".into())),
+                FieldKind::Date | FieldKind::Bool => v.as_i64().map(Self::I64).ok_or_else(|| {
+                    AppError::Invalid("search_after value must be an integer".into())
+                }),
                 FieldKind::Keyword | FieldKind::Text => v
                     .as_str()
                     .map(|s| SortValue::Str(s.to_string()))
@@ -143,6 +143,10 @@ impl SortValue {
             (a, b) => {
                 let ord = match (a, b) {
                     (SortValue::F64(x), SortValue::F64(y)) => x.total_cmp(y),
+                    (SortValue::I64(x), SortValue::F64(y)) => compare_integer_float(*x, *y),
+                    (SortValue::F64(x), SortValue::I64(y)) => {
+                        compare_integer_float(*y, *x).reverse()
+                    }
                     (SortValue::I64(x), SortValue::I64(y)) => x.cmp(y),
                     (SortValue::Str(x), SortValue::Str(y)) => x.cmp(y),
                     _ => Ordering::Equal,
@@ -157,7 +161,38 @@ impl SortValue {
     }
 }
 
+// Casting both operands to f64 would equate adjacent integers above 2^53.
+fn compare_integer_float(integer: i64, float: f64) -> Ordering {
+    if float >= -(i64::MIN as f64) {
+        return Ordering::Less;
+    }
+    if float < i64::MIN as f64 {
+        return Ordering::Greater;
+    }
+    integer
+        .cmp(&(float as i64))
+        .then_with(|| (integer as f64).total_cmp(&float))
+}
+
 impl SortSpec {
+    pub(super) fn check_compatible(left: &[Self], right: &[Self]) -> Result<()> {
+        for (a, b) in left.iter().zip(right) {
+            if let (Self::Field { kind: x, name, .. }, Self::Field { kind: y, .. }) = (a, b) {
+                if x != y
+                    && !matches!(
+                        (x, y),
+                        (FieldKind::I64, FieldKind::F64) | (FieldKind::F64, FieldKind::I64)
+                    )
+                {
+                    return Err(AppError::Invalid(format!(
+                        "incompatible sort mappings for '{name}'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_desc(&self) -> bool {
         match self {
             SortSpec::Score { desc }
@@ -645,6 +680,19 @@ impl CollapseKey {
 }
 
 #[derive(Debug, Clone)]
+pub struct CollapsedField {
+    pub name: String,
+    pub key: CollapseKey,
+}
+
+#[derive(Debug, Clone)]
+pub struct InnerHits {
+    pub total: u64,
+    pub max_score: Option<f64>,
+    pub hits: Vec<SearchHit>,
+}
+
+#[derive(Debug, Clone)]
 pub struct SearchHit {
     pub index: String,
     pub id: String,
@@ -652,42 +700,8 @@ pub struct SearchHit {
     pub source: Option<Value>,
     pub sort: Option<Vec<SortValue>>,
     pub highlight: Option<BTreeMap<String, Vec<String>>>,
-    pub fields: Option<Map<String, Value>>,
-    pub inner_hits: Option<Map<String, Value>>,
-}
-
-impl SearchHit {
-    pub fn to_es_json(self) -> Value {
-        let mut obj = Map::new();
-        obj.insert("_index".into(), Value::String(self.index));
-        obj.insert("_id".into(), Value::String(self.id));
-        obj.insert(
-            "_score".into(),
-            self.score.map(|s| json!(s)).unwrap_or(Value::Null),
-        );
-        if let Some(src) = self.source {
-            obj.insert("_source".into(), src);
-        }
-        if let Some(fields) = self.fields {
-            obj.insert("fields".into(), Value::Object(fields));
-        }
-        if let Some(hl) = self.highlight {
-            obj.insert(
-                "highlight".into(),
-                serde_json::to_value(hl).unwrap_or(Value::Null),
-            );
-        }
-        if let Some(sort) = self.sort {
-            obj.insert(
-                "sort".into(),
-                Value::Array(sort.into_iter().map(|s| s.to_json()).collect()),
-            );
-        }
-        if let Some(ih) = self.inner_hits {
-            obj.insert("inner_hits".into(), Value::Object(ih));
-        }
-        Value::Object(obj)
-    }
+    pub collapse: Option<CollapsedField>,
+    pub inner_hits: Option<BTreeMap<String, InnerHits>>,
 }
 
 /// Per-phase execution timings captured during single-index hit execution.
@@ -728,6 +742,46 @@ pub(super) struct HitContext<'a> {
     pub(super) hl_spec: Option<&'a HighlightSpec>,
 }
 
+/// Local cursor bound. For equal local keys, only indexes ordered after
+/// the cursor's index may emit the matching document.
+#[derive(Clone)]
+pub(super) struct SearchAfter {
+    pub(super) keys: Arc<[SortValue]>,
+    pub(super) include_equal: bool,
+}
+
+impl SearchAfter {
+    pub(super) fn parse(values: &[Value], specs: &[SortSpec], index: Option<&str>) -> Result<Self> {
+        let expected = specs.len() + usize::from(index.is_some());
+        if values.len() != expected {
+            return Err(AppError::Invalid(format!(
+                "search_after requires {expected} values including any tie-breakers"
+            )));
+        }
+        let include_equal = if let Some(index) = index {
+            let cursor_index = values[specs.len()]
+                .as_str()
+                .ok_or_else(|| AppError::Invalid("search_after index must be a string".into()))?;
+            index > cursor_index
+        } else {
+            false
+        };
+        let keys = values
+            .iter()
+            .zip(specs)
+            .map(|(value, spec)| SortValue::from_json(value, spec))
+            .collect::<Result<Arc<[_]>>>()?;
+        Ok(Self {
+            keys,
+            include_equal,
+        })
+    }
+
+    fn accepts(&self, order: Ordering) -> bool {
+        order.is_gt() || (self.include_equal && order.is_eq())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct SearchContext<'a> {
     pub(super) hit: HitContext<'a>,
@@ -739,7 +793,7 @@ pub(super) struct SearchContext<'a> {
     pub(super) force_scoring_for_filter: bool,
     pub(super) sort_specs: &'a [SortSpec],
     pub(super) has_explicit_sort: bool,
-    pub(super) search_after: Option<&'a [SortValue]>,
+    pub(super) search_after: Option<&'a SearchAfter>,
     pub(super) collapse: Option<&'a CollapseSpec>,
     pub(super) fast_field_cache: Option<&'a Arc<FastFieldCache>>,
 }
@@ -772,7 +826,7 @@ pub(super) fn execute_single_index_hits_timed(
     } = ctx;
     if let Some(col_spec) = collapse {
         let t0 = Instant::now();
-        let (hits, total, max_score) = execute_collapsed_single_index(ctx, col_spec)?;
+        let (hits, total, max_score) = execute_collapsed(&[ctx], col_spec)?;
         let timings = HitPhaseTimings {
             search_ms: t0.elapsed().as_millis() as u64,
             hydrate_ms: 0,
@@ -871,7 +925,7 @@ pub(super) fn execute_single_index_hits_timed(
     let collector = SortedTopDocsCollector {
         limit,
         sort_specs: Arc::from(sort_specs),
-        search_after: search_after.map(Arc::from),
+        search_after: search_after.cloned(),
         expose_score,
         compute_score,
         fast_field_cache: fast_field_cache.cloned(),
@@ -911,28 +965,40 @@ pub(super) fn execute_single_index_hits_timed(
     ))
 }
 
-fn execute_collapsed_single_index(
-    ctx: SearchContext<'_>,
+#[derive(Clone, Copy)]
+struct GroupMember {
+    shard: usize,
+    addr: DocAddress,
+    score: Score,
+}
+
+impl GroupMember {
+    fn key(&self) -> (usize, DocAddress) {
+        (self.shard, self.addr)
+    }
+}
+
+struct GroupState {
+    head: GroupMember,
+    head_keys: Vec<SortValue>,
+    members: Vec<GroupMember>,
+}
+
+/// Collect members across all pinned readers before choosing group heads or
+/// paging inner hits. A group outside one reader's local top K can still win.
+pub(super) fn execute_collapsed(
+    contexts: &[SearchContext<'_>],
     collapse: &CollapseSpec,
 ) -> Result<(Vec<SearchHit>, u64, Option<f64>)> {
-    let HitContext {
-        searcher,
-        schema,
-        index_name,
-        hl_spec,
-        ..
-    } = ctx.hit;
     let SearchContext {
-        query,
         from,
         size,
         track_scores,
         force_scoring_for_filter,
         sort_specs,
         has_explicit_sort,
-        fast_field_cache,
         ..
-    } = ctx;
+    } = contexts[0];
     let any_inner_needs_score = collapse
         .inner_hits
         .iter()
@@ -943,127 +1009,134 @@ fn execute_collapsed_single_index(
             .any(|s| matches!(s, SortSpec::Score { .. }));
     let compute_score = expose_score || force_scoring_for_filter || any_inner_needs_score;
 
-    let weight = if compute_score {
-        query.weight(tantivy::query::EnableScoring::enabled_from_searcher(
-            searcher,
-        ))?
-    } else {
-        query.weight(tantivy::query::EnableScoring::disabled_from_searcher(
-            searcher,
-        ))?
-    };
-
-    struct GroupState {
-        head_addr: DocAddress,
-        head_score: Score,
-        head_keys: Vec<SortValue>,
-        members: Vec<(DocAddress, Score)>,
-    }
-
     let collect_members = !collapse.inner_hits.is_empty();
     let mut groups: HashMap<CollapseKey, GroupState> = HashMap::new();
     let mut total_matches = 0u64;
     let mut max_score: Option<f64> = None;
-    let cache_ref = fast_field_cache.map(|c| c.as_ref());
+    for (shard, ctx) in contexts.iter().enumerate() {
+        let searcher = ctx.hit.searcher;
+        let cache_ref = ctx.fast_field_cache.map(Arc::as_ref);
+        let weight = ctx.query.weight(if compute_score {
+            EnableScoring::enabled_from_searcher(searcher)
+        } else {
+            EnableScoring::disabled_from_searcher(searcher)
+        })?;
+        for (seg_ord, seg_reader) in searcher.segment_readers().iter().enumerate() {
+            let alive = seg_reader.alive_bitset();
+            let mut scorer = weight.scorer(seg_reader, 1.0)?;
+            let mut doc = scorer.doc();
+            if doc == tantivy::TERMINATED {
+                continue;
+            }
+            let mut readers: Option<(SegmentOrder, SegmentCollapseReader)> = None;
+            let mut local_groups = HashMap::new();
 
-    for (seg_ord, seg_reader) in searcher.segment_readers().iter().enumerate() {
-        let alive = seg_reader.alive_bitset();
-        let mut scorer = weight.scorer(seg_reader, 1.0)?;
-        let mut doc = scorer.doc();
-        if doc == tantivy::TERMINATED {
-            continue;
-        }
-        let mut readers: Option<(SegmentSortReaders, SegmentCollapseReader)> = None;
-
-        while doc != tantivy::TERMINATED {
-            if alive.is_none_or(|b| b.is_alive(doc)) {
-                let (sort_readers, col_reader) = match readers.as_ref() {
-                    Some(pair) => pair,
-                    None => readers.insert((
-                        SegmentSortReaders::open_cached(seg_reader, sort_specs, cache_ref)?,
-                        SegmentCollapseReader::open_cached(
-                            seg_reader,
-                            &collapse.field,
-                            collapse.kind,
-                            cache_ref,
-                        )?,
-                    )),
-                };
-                total_matches += 1;
-                let score = if compute_score { scorer.score() } else { 0.0 };
-                if expose_score {
-                    let s64 = score as f64;
-                    max_score = Some(max_score.map_or(s64, |m| m.max(s64)));
-                }
-                let addr = DocAddress::new(seg_ord as u32, doc);
-                let keys = sort_readers.extract_keys(doc, score)?;
-                let ckey = col_reader.extract_key(doc)?;
-
-                match groups.get_mut(&ckey) {
-                    Some(g) => {
-                        let cmp = cmp_sort_keys(&keys, &g.head_keys, sort_specs)
-                            .then_with(|| addr.cmp(&g.head_addr));
-                        if cmp == Ordering::Less {
-                            g.head_addr = addr;
-                            g.head_score = score;
-                            g.head_keys = keys;
-                        }
-                        if collect_members {
-                            g.members.push((addr, score));
-                        }
+            while doc != tantivy::TERMINATED {
+                if alive.is_none_or(|b| b.is_alive(doc)) {
+                    let (sort_readers, col_reader) = match readers.as_ref() {
+                        Some(pair) => pair,
+                        None => readers.insert((
+                            SegmentOrder::open(seg_reader, ctx.sort_specs, cache_ref, None)?,
+                            SegmentCollapseReader::open_cached(
+                                seg_reader,
+                                &collapse.field,
+                                collapse.kind,
+                                cache_ref,
+                            )?,
+                        )),
+                    };
+                    total_matches += 1;
+                    let score = if compute_score { scorer.score() } else { 0.0 };
+                    if expose_score {
+                        let s64 = score as f64;
+                        max_score = Some(max_score.map_or(s64, |m| m.max(s64)));
                     }
-                    None => {
-                        let members = if collect_members {
-                            vec![(addr, score)]
-                        } else {
-                            Vec::new()
-                        };
-                        groups.insert(
-                            ckey,
-                            GroupState {
-                                head_addr: addr,
-                                head_score: score,
-                                head_keys: keys,
-                                members,
-                            },
-                        );
+                    let addr = DocAddress::new(seg_ord as u32, doc);
+                    let keys = sort_readers.keys.extract_keys(doc, score)?;
+                    let ckey = col_reader.extract_key(doc)?;
+
+                    let member = GroupMember { shard, addr, score };
+                    let target = if sort_readers.ids.is_some() {
+                        &mut local_groups
+                    } else {
+                        &mut groups
+                    };
+                    let group = match target.entry(ckey) {
+                        Entry::Vacant(entry) => entry.insert(GroupState {
+                            head: member,
+                            head_keys: keys,
+                            members: Vec::new(),
+                        }),
+                        Entry::Occupied(entry) => {
+                            let group = entry.into_mut();
+                            if cmp_sort_keys(&keys, &group.head_keys, sort_specs)
+                                .then_with(|| sort_readers.cmp_id(doc, group.head.addr.doc_id))
+                                .then_with(|| member.key().cmp(&group.head.key()))
+                                .is_lt()
+                            {
+                                group.head = member;
+                                group.head_keys = keys;
+                            }
+                            group
+                        }
+                    };
+                    if collect_members {
+                        group.members.push(member);
+                    }
+                }
+                doc = scorer.advance();
+            }
+            if let Some((SegmentOrder { ids: Some(ids), .. }, _)) = readers {
+                for (key, mut local) in local_groups {
+                    local
+                        .head_keys
+                        .push(SegmentOrder::id_key(&ids, local.head.addr.doc_id)?);
+                    match groups.entry(key) {
+                        Entry::Vacant(e) => {
+                            e.insert(local);
+                        }
+                        Entry::Occupied(mut e) => {
+                            let global = e.get_mut();
+                            if cmp_sort_keys(&local.head_keys, &global.head_keys, sort_specs)
+                                .is_lt()
+                            {
+                                global.head = local.head;
+                                global.head_keys = local.head_keys;
+                            }
+                            global.members.append(&mut local.members);
+                        }
                     }
                 }
             }
-            doc = scorer.advance();
         }
     }
-
     if size == 0 {
         return Ok((Vec::new(), total_matches, max_score));
     }
 
-    let mut ordered: Vec<(CollapseKey, GroupState)> = groups.into_iter().collect();
+    let mut ordered: Vec<_> = groups
+        .into_iter()
+        .filter(|(_, g)| {
+            contexts[g.head.shard].search_after.is_none_or(|after| {
+                after.accepts(cmp_sort_keys(&g.head_keys, &after.keys, sort_specs))
+            })
+        })
+        .collect();
     ordered.sort_by(|a, b| {
         cmp_sort_keys(&a.1.head_keys, &b.1.head_keys, sort_specs)
-            .then_with(|| a.1.head_addr.cmp(&b.1.head_addr))
+            .then_with(|| a.1.head.key().cmp(&b.1.head.key()))
     });
 
     let mut hits = Vec::with_capacity(size.min(ordered.len()));
     for (ckey, group) in ordered.into_iter().skip(from).take(size) {
-        let fields_map = ckey.to_es_field_value().map(|v| {
-            let mut m = Map::new();
-            m.insert(collapse.field.clone(), Value::Array(vec![v]));
-            m
-        });
-
+        let field = CollapsedField {
+            name: collapse.field.clone(),
+            key: ckey,
+        };
         let inner_hits_map = if !collapse.inner_hits.is_empty() {
-            let mut ih_out = Map::new();
-            for ih in &collapse.inner_hits {
-                let ih_val = build_inner_hits_for_group(
-                    searcher,
-                    schema,
-                    index_name,
-                    &group.members,
-                    ih,
-                    hl_spec,
-                    cache_ref,
-                )?;
+            let mut ih_out = BTreeMap::new();
+            for (i, ih) in collapse.inner_hits.iter().enumerate() {
+                let ih_val = build_inner_hits_for_group(contexts, &group.members, i, ih)?;
                 ih_out.insert(ih.name.clone(), ih_val);
             }
             Some(ih_out)
@@ -1072,7 +1145,7 @@ fn execute_collapsed_single_index(
         };
 
         let hit_score = if expose_score {
-            Some(group.head_score as f64)
+            Some(group.head.score as f64)
         } else {
             None
         };
@@ -1083,11 +1156,11 @@ fn execute_collapsed_single_index(
         };
 
         hits.push(hydrate_hit(
-            ctx.hit,
-            group.head_addr,
+            contexts[group.head.shard].hit,
+            group.head.addr,
             hit_score,
             sort_out,
-            fields_map,
+            Some(field),
             inner_hits_map,
         )?);
     }
@@ -1096,46 +1169,46 @@ fn execute_collapsed_single_index(
 }
 
 fn build_inner_hits_for_group(
-    searcher: &Searcher,
-    schema: &CompiledSchema,
-    index_name: &str,
-    members: &[(DocAddress, Score)],
+    contexts: &[SearchContext<'_>],
+    members: &[GroupMember],
+    inner_index: usize,
     ih: &InnerHitsSpec,
-    hl_spec: Option<&HighlightSpec>,
-    fast_field_cache: Option<&FastFieldCache>,
-) -> Result<Value> {
+) -> Result<InnerHits> {
     let expose_score = ih.sort.iter().any(|s| matches!(s, SortSpec::Score { .. }));
     let total = members.len() as u64;
     let mut max_score: Option<f64> = None;
 
-    // Open segment sort readers lazily per segment ordinal.
-    let seg_readers = searcher.segment_readers();
-    let mut cached_sort_readers: Vec<Option<SegmentSortReaders>> =
-        (0..seg_readers.len()).map(|_| None).collect();
-
-    let mut ranked: Vec<(DocAddress, Score, Vec<SortValue>)> = Vec::with_capacity(members.len());
-    for &(addr, score) in members {
+    let mut readers = HashMap::new();
+    let mut ranked = Vec::with_capacity(members.len());
+    for &member in members {
+        let GroupMember { shard, addr, score } = member;
+        let ctx = contexts[shard];
         if expose_score {
             let s64 = score as f64;
             max_score = Some(max_score.map_or(s64, |m| m.max(s64)));
         }
-        let seg_idx = addr.segment_ord as usize;
-        let readers = match &mut cached_sort_readers[seg_idx] {
-            Some(r) => r,
-            slot => slot.insert(SegmentSortReaders::open_cached(
-                &seg_readers[seg_idx],
-                &ih.sort,
-                fast_field_cache,
-            )?),
+        let reader = match readers.entry((shard, addr.segment_ord)) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let sort = ctx
+                    .collapse
+                    .map(|c| &c.inner_hits[inner_index].sort)
+                    .unwrap_or(&ih.sort);
+                e.insert(SegmentSortReaders::open_cached(
+                    ctx.hit.searcher.segment_reader(addr.segment_ord),
+                    sort,
+                    ctx.fast_field_cache.map(Arc::as_ref),
+                )?)
+            }
         };
-        let keys = readers.extract_keys(addr.doc_id, score)?;
-        ranked.push((addr, score, keys));
+        ranked.push((member, reader.extract_keys(addr.doc_id, score)?));
     }
-
-    ranked.sort_by(|a, b| cmp_sort_keys(&a.2, &b.2, &ih.sort).then_with(|| a.0.cmp(&b.0)));
-
-    let mut hits_json = Vec::with_capacity(ih.size.min(ranked.len()));
-    for (addr, score, keys) in ranked.into_iter().skip(ih.from).take(ih.size) {
+    ranked.sort_by(|a, b| {
+        cmp_sort_keys(&a.1, &b.1, &ih.sort).then_with(|| a.0.key().cmp(&b.0.key()))
+    });
+    let mut hits = Vec::with_capacity(ih.size.min(ranked.len()));
+    for (member, keys) in ranked.into_iter().skip(ih.from).take(ih.size) {
+        let GroupMember { shard, addr, score } = member;
         let hit_score = if expose_score {
             Some(score as f64)
         } else {
@@ -1148,12 +1221,9 @@ fn build_inner_hits_for_group(
         };
         let h = hydrate_hit(
             HitContext {
-                searcher,
-                schema,
-                index_name,
                 source_filter: &ih.source_filter,
                 hl_req: ih.highlight.as_ref(),
-                hl_spec,
+                ..contexts[shard].hit
             },
             addr,
             hit_score,
@@ -1161,16 +1231,13 @@ fn build_inner_hits_for_group(
             None,
             None,
         )?;
-        hits_json.push(h.to_es_json());
+        hits.push(h);
     }
-
-    Ok(json!({
-        "hits": {
-            "total": { "value": total, "relation": "eq" },
-            "max_score": max_score,
-            "hits": hits_json
-        }
-    }))
+    Ok(InnerHits {
+        total,
+        max_score,
+        hits,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1200,6 +1267,16 @@ impl SortKeys {
                 a.cmp_with_order(&other[0], spec.is_desc(), spec.missing())
             }
             SortKeys::Multi(a) => cmp_sort_keys(a, other, specs),
+        }
+    }
+
+    fn push(&mut self, value: SortValue) {
+        match self {
+            Self::Single(first) => {
+                let first = std::mem::replace(first, SortValue::Missing);
+                *self = Self::Multi(vec![first, value]);
+            }
+            Self::Multi(keys) => keys.push(value),
         }
     }
 
@@ -1315,7 +1392,7 @@ impl<T> TopKHeap<T> {
 struct SortedTopDocsCollector {
     limit: usize,
     sort_specs: Arc<[SortSpec]>,
-    search_after: Option<Arc<[SortValue]>>,
+    search_after: Option<SearchAfter>,
     expose_score: bool,
     compute_score: bool,
     fast_field_cache: Option<Arc<FastFieldCache>>,
@@ -1328,19 +1405,111 @@ struct SortedSegmentFruit {
     error: Option<TantivyError>,
 }
 
+// A trailing ascending _id breaks ties. Within one segment the dictionary
+// ordinals have the same ordering as the IDs. Decode only the winners before
+// merging segments, where ordinals from different dictionaries cannot mix.
+struct SegmentOrder {
+    keys: SegmentSortReaders,
+    ids: Option<StrColumn>,
+    after_id: Option<TermOrdHit>,
+}
+
+impl SegmentOrder {
+    fn open(
+        segment: &SegmentReader,
+        specs: &[SortSpec],
+        cache: Option<&FastFieldCache>,
+        after: Option<&SearchAfter>,
+    ) -> tantivy::Result<Self> {
+        let mut keys = SegmentSortReaders::open_cached(segment, specs, cache)?;
+        let ids = match (specs, keys.cols.last()) {
+            ([_, .., SortSpec::Id { desc: false }], Some(SegmentSortCol::Str(Some(ids))))
+                if ids.ords().get_cardinality() == Cardinality::Full =>
+            {
+                Some(ids.clone())
+            }
+            _ => None,
+        };
+        if ids.is_some() {
+            keys.cols.pop();
+        }
+        let after_id = match (&ids, after.and_then(|bound| bound.keys.last())) {
+            (Some(ids), Some(SortValue::Str(id))) => Some(ids.dictionary().term_ord_or_next(id)?),
+            _ => None,
+        };
+        Ok(Self {
+            keys,
+            ids,
+            after_id,
+        })
+    }
+
+    #[inline]
+    fn cmp_id(&self, a: DocId, b: DocId) -> Ordering {
+        let Some(ids) = &self.ids else {
+            return Ordering::Equal;
+        };
+        let ords = &ids.ords().values;
+        ords.get_val(a).cmp(&ords.get_val(b))
+    }
+
+    #[inline]
+    fn cmp_after_id(&self, doc: DocId) -> Ordering {
+        let Some(ids) = &self.ids else {
+            return Ordering::Equal;
+        };
+        let ord = ids.ords().values.get_val(doc);
+        match &self.after_id {
+            Some(TermOrdHit::Exact(id)) => ord.cmp(id),
+            // An absent cursor ID sorts just before its insertion point.
+            Some(TermOrdHit::Next(id)) if ord >= *id => Ordering::Greater,
+            _ => Ordering::Less,
+        }
+    }
+
+    fn id_key(ids: &StrColumn, doc: DocId) -> std::io::Result<SortValue> {
+        decode_ordinal(ids, ids.ords().values.get_val(doc)).map(SortValue::Str)
+    }
+
+    #[inline]
+    fn collect(
+        &self,
+        heap: &mut TopKHeap<SortCandidate>,
+        specs: &[SortSpec],
+        after: Option<&SearchAfter>,
+        addr: DocAddress,
+        score: Score,
+    ) -> std::io::Result<()> {
+        let keys = self.keys.extract_sort_keys(addr.doc_id, score)?;
+        if let Some(after) = after {
+            let order = keys
+                .cmp_slice(&after.keys, specs)
+                .then_with(|| self.cmp_after_id(addr.doc_id));
+            if !after.accepts(order) {
+                return Ok(());
+            }
+        }
+        heap.push_with(SortCandidate { addr, score, keys }, |a, b| {
+            a.keys
+                .cmp_with(&b.keys, specs)
+                .then_with(|| self.cmp_id(a.addr.doc_id, b.addr.doc_id))
+                .then_with(|| a.addr.cmp(&b.addr))
+        });
+        Ok(())
+    }
+}
+
 struct LazySortReaders {
     reader: SegmentReader,
     cache: Option<Arc<FastFieldCache>>,
-    readers: std::cell::OnceCell<tantivy::Result<SegmentSortReaders>>,
+    readers: std::cell::OnceCell<tantivy::Result<SegmentOrder>>,
 }
 
 impl LazySortReaders {
-    fn get(&self, specs: &[SortSpec]) -> Option<&SegmentSortReaders> {
+    fn get(&self, specs: &[SortSpec], after: Option<&SearchAfter>) -> Option<&SegmentOrder> {
         // Surface the original error in harvest even when no keys were collected.
         self.readers
-            .get_or_init(|| {
-                SegmentSortReaders::open_cached(&self.reader, specs, self.cache.as_deref())
-            })
+            .get_or_init(|| SegmentOrder::open(&self.reader, specs, self.cache.as_deref(), after))
             .as_ref()
             .ok()
     }
@@ -1349,7 +1518,7 @@ impl LazySortReaders {
 struct SortedTopDocsSegmentCollector {
     segment_ord: SegmentOrdinal,
     sort_specs: Arc<[SortSpec]>,
-    search_after: Option<Arc<[SortValue]>>,
+    search_after: Option<SearchAfter>,
     expose_score: bool,
     readers: LazySortReaders,
     error: Option<TantivyError>,
@@ -1446,29 +1615,13 @@ impl SegmentCollector for SortedTopDocsSegmentCollector {
             let s64 = score as f64;
             self.max_score = Some(self.max_score.map_or(s64, |m| m.max(s64)));
         }
-        let Some(readers) = self.readers.get(&self.sort_specs) else {
-            return;
-        };
-        let keys = match readers.extract_sort_keys(doc, score) {
-            Ok(keys) => keys,
-            Err(err) => {
+        let after = self.search_after.as_ref();
+        if let Some(order) = self.readers.get(&self.sort_specs, after) {
+            let addr = DocAddress::new(self.segment_ord, doc);
+            if let Err(err) = order.collect(&mut self.heap, &self.sort_specs, after, addr, score) {
                 self.error = Some(err.into());
-                return;
-            }
-        };
-        if let Some(after) = &self.search_after {
-            if keys.cmp_slice(after, &self.sort_specs) != Ordering::Greater {
-                return;
             }
         }
-        let specs = &self.sort_specs;
-        let cand = SortCandidate {
-            addr: DocAddress::new(self.segment_ord, doc),
-            score,
-            keys,
-        };
-        self.heap
-            .push_with(cand, |a, b| cmp_sort_candidate(a, b, specs));
     }
 
     fn collect_block(&mut self, docs: &[DocId]) {
@@ -1479,43 +1632,42 @@ impl SegmentCollector for SortedTopDocsSegmentCollector {
         if self.expose_score {
             self.max_score = Some(self.max_score.map_or(0.0, |m| m.max(0.0)));
         }
-        let Some(readers) = self.readers.get(&self.sort_specs) else {
+        let after = self.search_after.as_ref();
+        let Some(order) = self.readers.get(&self.sort_specs, after) else {
             return;
         };
-        let specs = &self.sort_specs;
-        let after = self.search_after.as_deref();
-        let seg_ord = self.segment_ord;
         for &doc in docs {
-            let keys = match readers.extract_sort_keys(doc, 0.0) {
-                Ok(keys) => keys,
-                Err(err) => {
-                    self.error = Some(err.into());
-                    return;
-                }
-            };
-            if let Some(after_slice) = after {
-                if keys.cmp_slice(after_slice, specs) != Ordering::Greater {
-                    continue;
-                }
+            let addr = DocAddress::new(self.segment_ord, doc);
+            if let Err(err) = order.collect(&mut self.heap, &self.sort_specs, after, addr, 0.0) {
+                self.error = Some(err.into());
+                return;
             }
-            let cand = SortCandidate {
-                addr: DocAddress::new(seg_ord, doc),
-                score: 0.0,
-                keys,
-            };
-            self.heap
-                .push_with(cand, |a, b| cmp_sort_candidate(a, b, specs));
         }
     }
 
     fn harvest(self) -> Self::Fruit {
+        let mut candidates = self.heap.into_vec();
+        let mut error = self.error;
+        match self.readers.readers.into_inner() {
+            Some(Err(err)) => error = Some(err),
+            Some(Ok(SegmentOrder { ids: Some(ids), .. })) => {
+                for candidate in &mut candidates {
+                    match SegmentOrder::id_key(&ids, candidate.addr.doc_id) {
+                        Ok(id) => candidate.keys.push(id),
+                        Err(err) => {
+                            error = Some(err.into());
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
         SortedSegmentFruit {
-            candidates: self.heap.into_vec(),
+            candidates,
             total_matches: self.total_matches,
             max_score: self.max_score,
-            error: self
-                .error
-                .or_else(|| self.readers.readers.into_inner().and_then(|r| r.err())),
+            error,
         }
     }
 }
@@ -1658,6 +1810,10 @@ impl SegmentSortReaders {
         Ok(match col {
             SegmentSortCol::Score => SortValue::F64(score as f64),
             SegmentSortCol::Doc => SortValue::I64(doc as i64),
+            // Full columns have exactly one row per document.
+            SegmentSortCol::I64(Some(c)) if c.get_cardinality() == Cardinality::Full => {
+                SortValue::I64(c.values.get_val(doc))
+            }
             SegmentSortCol::I64(Some(c)) => c
                 .first(doc)
                 .map(SortValue::I64)
@@ -1705,8 +1861,8 @@ pub(super) fn hydrate_hit(
     addr: DocAddress,
     score: Option<f64>,
     sort: Option<Vec<SortValue>>,
-    fields: Option<Map<String, Value>>,
-    inner_hits: Option<Map<String, Value>>,
+    collapse: Option<CollapsedField>,
+    inner_hits: Option<BTreeMap<String, InnerHits>>,
 ) -> Result<SearchHit> {
     let HitContext {
         searcher,
@@ -1756,7 +1912,7 @@ pub(super) fn hydrate_hit(
         source: filtered_source,
         sort,
         highlight,
-        fields,
+        collapse,
         inner_hits,
     })
 }
@@ -1956,7 +2112,10 @@ mod tests {
         assert_eq!(top6, vec![100, 101, 102, 200, 201, 202]);
 
         // 5. search_after pagination across segments.
-        let after = [SortValue::I64(200)];
+        let after = SearchAfter {
+            keys: vec![SortValue::I64(200)].into(),
+            include_equal: false,
+        };
         let (after_hits, after_total, _) = execute_single_index_hits(SearchContext {
             query: &AllQuery,
             size: 4,

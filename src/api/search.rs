@@ -5,7 +5,11 @@ use serde_json::{json, Map, Value};
 
 use super::json::DefaultJson;
 use crate::api::{split_index_names, SharedState};
-use crate::engine::schema::parse_es_duration;
+use crate::engine::{
+    schema::parse_es_duration,
+    search::{InnerHits, SearchHit},
+    Engine, SearchRequest, SearchResponse, TotalHits,
+};
 use crate::error::{AppError, Result};
 
 #[derive(Debug, Deserialize, Default)]
@@ -32,13 +36,10 @@ pub async fn search_all(
     Query(params): Query<SearchQueryParams>,
     DefaultJson(body): DefaultJson<Map<String, Value>>,
 ) -> Result<Json<Value>> {
-    let (req, scroll) = merge_search_body(params, body)?;
-    let resp = state
-        .engine
-        .search_es_with_scroll(&[], &req, scroll.as_deref())
-        .await?;
+    let req = merge_search_body(params, body)?;
+    let resp = state.engine.search(&[], req).await?;
     state.metrics.record_search(&[]);
-    Ok(Json(resp))
+    Ok(Json(render_es(resp)))
 }
 
 pub async fn search_index(
@@ -48,13 +49,10 @@ pub async fn search_index(
     DefaultJson(body): DefaultJson<Map<String, Value>>,
 ) -> Result<Json<Value>> {
     let names = split_index_names(&index);
-    let (req, scroll) = merge_search_body(params, body)?;
-    let resp = state
-        .engine
-        .search_es_with_scroll(&names, &req, scroll.as_deref())
-        .await?;
+    let req = merge_search_body(params, body)?;
+    let resp = state.engine.search(&names, req).await?;
     state.metrics.record_search(&names);
-    Ok(Json(resp))
+    Ok(Json(render_es(resp)))
 }
 
 #[derive(Deserialize)]
@@ -81,9 +79,9 @@ pub async fn continue_scroll(
         .map(parse_es_duration)
         .transpose()?
         .or(ttl);
-    let resp = state.engine.continue_scroll(id, ttl).await?;
+    let resp = state.engine.scroll_page(id, ttl).await?;
     state.metrics.record_search(&[]);
-    Ok(Json(resp))
+    Ok(Json(render_es(resp)))
 }
 
 #[derive(Deserialize)]
@@ -176,17 +174,13 @@ async fn execute_count(
     names: &[String],
     body: CountRequest,
 ) -> Result<Json<Value>> {
-    let resolved = state.engine.resolve_index_names(names).await?;
-    let mut total = 0u64;
-    for name in &resolved {
-        let managed = state.engine.get_index(name).await?;
-        total += managed.count(body.query.as_ref()).await?;
-    }
+    let result = state.engine.count(names, body.query.as_ref()).await?;
+    let total = result.count;
     Ok(Json(json!({
         "count": total,
         "_shards": {
-            "total": resolved.len(),
-            "successful": resolved.len(),
+            "total": result.targets,
+            "successful": result.targets,
             "skipped": 0,
             "failed": 0
         }
@@ -196,12 +190,9 @@ async fn execute_count(
 fn merge_search_body(
     params: SearchQueryParams,
     mut obj: Map<String, Value>,
-) -> Result<(Value, Option<String>)> {
+) -> Result<SearchRequest> {
     if let Some(q) = params.q {
-        obj.insert(
-            "query".into(),
-            json!({ "query_string": { "query": q } }),
-        );
+        obj.insert("query".into(), json!({ "query_string": { "query": q } }));
     }
     if let Some(from) = params.from {
         obj.insert("from".into(), json!(from));
@@ -248,5 +239,133 @@ fn merge_search_body(
     if let Some(t) = params.timeout {
         obj.insert("timeout".into(), Value::String(t));
     }
-    Ok((Value::Object(obj), params.scroll))
+    let mut request = SearchRequest::from_body(Value::Object(obj))?;
+    request.scroll_ttl = params
+        .scroll
+        .as_deref()
+        .map(parse_es_duration)
+        .transpose()?;
+    Ok(request)
+}
+
+impl SearchHit {
+    pub fn to_es_json(self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("_index".into(), Value::String(self.index));
+        obj.insert("_id".into(), Value::String(self.id));
+        obj.insert(
+            "_score".into(),
+            self.score.map(|s| json!(s)).unwrap_or(Value::Null),
+        );
+        if let Some(src) = self.source {
+            obj.insert("_source".into(), src);
+        }
+        if let Some(field) = self.collapse {
+            if let Some(value) = field.key.to_es_field_value() {
+                let mut fields = Map::new();
+                fields.insert(field.name, Value::Array(vec![value]));
+                obj.insert("fields".into(), Value::Object(fields));
+            }
+        }
+        if let Some(hl) = self.highlight {
+            obj.insert(
+                "highlight".into(),
+                serde_json::to_value(hl).unwrap_or(Value::Null),
+            );
+        }
+        if let Some(sort) = self.sort {
+            obj.insert(
+                "sort".into(),
+                Value::Array(sort.into_iter().map(|s| s.to_json()).collect()),
+            );
+        }
+        if let Some(ih) = self.inner_hits {
+            obj.insert("inner_hits".into(), Value::Object(render_inner_hits(ih)));
+        }
+        Value::Object(obj)
+    }
+}
+
+// Both APIs expose the Elasticsearch layout for nested hits.
+pub(super) fn render_inner_hits(
+    groups: std::collections::BTreeMap<String, InnerHits>,
+) -> Map<String, Value> {
+    groups.into_iter().map(|(name, group)| {
+        let mut page = json!({"hits":{"total":{"value":group.total,"relation":"eq"},"max_score":group.max_score}});
+        page["hits"]["hits"] = Value::Array(group.hits.into_iter().map(SearchHit::to_es_json).collect());
+        (name, page)
+    }).collect()
+}
+
+fn render_es(response: SearchResponse) -> Value {
+    let SearchResponse {
+        hits,
+        total,
+        max_score,
+        aggregations: aggs,
+        scroll_id,
+        took_ms,
+        targets: shards,
+    } = response;
+    let hits_json: Vec<Value> = hits.into_iter().map(|h| h.to_es_json()).collect();
+    let mut hits_obj = Map::new();
+    if let Some(total) = total {
+        let (val, rel) = match total {
+            TotalHits::Exact(n) => (n, "eq"),
+            TotalHits::AtLeast(n) => (n, "gte"),
+        };
+        hits_obj.insert("total".into(), json!({ "value": val, "relation": rel }));
+    }
+    hits_obj.insert(
+        "max_score".into(),
+        max_score.map(|s| json!(s)).unwrap_or(Value::Null),
+    );
+    hits_obj.insert("hits".into(), Value::Array(hits_json));
+
+    let mut resp = Map::new();
+    if let Some(id) = scroll_id {
+        resp.insert("_scroll_id".into(), Value::String(id));
+    }
+    resp.insert("took".into(), json!(took_ms));
+    resp.insert("timed_out".into(), json!(false));
+    resp.insert(
+        "_shards".into(),
+        json!({
+            "total": shards,
+            "successful": shards,
+            "skipped": 0,
+            "failed": 0
+        }),
+    );
+    resp.insert("hits".into(), Value::Object(hits_obj));
+    if let Some(a) = aggs {
+        resp.insert("aggregations".into(), Value::Object(a));
+    }
+    Value::Object(resp)
+}
+
+// Existing library clients can still request the Elasticsearch wire format.
+impl Engine {
+    pub async fn search_es(&self, names: &[String], body: &Value) -> Result<Value> {
+        self.search_es_with_scroll(names, body, None).await
+    }
+
+    pub async fn search_es_with_scroll(
+        &self,
+        names: &[String],
+        body: &Value,
+        scroll: Option<&str>,
+    ) -> Result<Value> {
+        let mut request = SearchRequest::from_body(body.clone())?;
+        request.scroll_ttl = scroll.map(parse_es_duration).transpose()?;
+        self.search(names, request).await.map(render_es)
+    }
+
+    pub async fn continue_scroll(
+        &self,
+        id: &str,
+        ttl: Option<std::time::Duration>,
+    ) -> Result<Value> {
+        self.scroll_page(id, ttl).await.map(render_es)
+    }
 }

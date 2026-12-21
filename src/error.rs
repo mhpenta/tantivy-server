@@ -10,6 +10,9 @@ pub enum AppError {
     #[error("{0}")]
     Invalid(String),
 
+    #[error("alias '{0}' must target exactly one index")]
+    AmbiguousAlias(String),
+
     #[error("no such index [{0}]")]
     IndexNotFound(String),
 
@@ -99,6 +102,12 @@ impl AppError {
     pub fn status_and_type(&self) -> (StatusCode, &'static str, Option<String>, bool) {
         match self {
             AppError::Invalid(_) => (StatusCode::BAD_REQUEST, "parsing_exception", None, false),
+            AppError::AmbiguousAlias(_) => (
+                StatusCode::BAD_REQUEST,
+                "illegal_argument_exception",
+                None,
+                false,
+            ),
             AppError::IndexNotFound(idx) => (
                 StatusCode::NOT_FOUND,
                 "index_not_found_exception",

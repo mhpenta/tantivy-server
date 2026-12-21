@@ -345,6 +345,15 @@ fn execute_custom_agg(
             ..
         } in shards
         {
+            let local;
+            let specs = match th.get("sort") {
+                Some(sort) if !std::ptr::eq(schema, shards[0].schema) => {
+                    local = SortSpec::parse_es_sort(sort, schema)?;
+                    SortSpec::check_compatible(&sort_specs, &local)?;
+                    &local
+                }
+                _ => &sort_specs,
+            };
             let (part, n, score) = execute_single_index_hits(SearchContext {
                 hit: HitContext {
                     searcher,
@@ -360,7 +369,7 @@ fn execute_custom_agg(
                 track_total_hits: true,
                 track_scores: false,
                 force_scoring_for_filter: force_scoring,
-                sort_specs: &sort_specs,
+                sort_specs: specs,
                 has_explicit_sort,
                 search_after: None,
                 collapse: None,

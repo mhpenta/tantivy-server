@@ -49,10 +49,10 @@ async fn setup() -> (tempfile::TempDir, Arc<Engine>, Arc<BackupManager>) {
 #[tokio::test]
 async fn filtered_alias_lookup_can_complete_ahead_of_a_queued_writer() {
     let (_dir, engine, _) = setup().await;
-    let gate = engine.indexes.write().await;
+    let gate = engine.catalog.registry.write().await;
     let names = ["idx".to_owned()];
     let mut get = Box::pin(engine.get_aliases(Some(&names), None));
-    let mut writer = Box::pin(engine.indexes.write());
+    let mut writer = Box::pin(engine.catalog.registry.write());
     assert!(poll!(&mut get).is_pending());
     assert!(poll!(&mut writer).is_pending());
     drop(gate);
@@ -98,7 +98,7 @@ async fn lifecycle_is_consistent_when_info_queues_or_close_is_cancelled() {
 #[tokio::test]
 async fn shutdown_drains_snapshots_and_prevents_new_operations() {
     let (dir, engine, manager) = setup().await;
-    let gate = engine.indexes.write().await;
+    let gate = engine.catalog.registry.write().await;
     manager
         .start_snapshot("snap", Default::default())
         .await
@@ -163,8 +163,7 @@ async fn dropped_restore_request_finishes_install_and_releases_admission() {
     })
     .await
     .unwrap();
-    assert!(engine.indexes.try_write().is_ok());
-    assert!(engine.aliases.try_write().is_ok());
+    assert!(engine.catalog.registry.try_write().is_ok());
     restore.abort();
     assert!(restore.await.unwrap_err().is_cancelled());
     assert!(matches!(
@@ -222,6 +221,7 @@ async fn failed_install_preserves_previous_index_and_cleans_staging() {
                 tokio::task::yield_now().await;
             }
             let staged = engine
+                .catalog
                 .root_dir
                 .read_dir()
                 .unwrap()
@@ -255,7 +255,7 @@ async fn failed_install_preserves_previous_index_and_cleans_staging() {
 async fn restart_recovers_the_original_between_restore_renames() {
     for prefix in [".rollback-", ".deleting-rollback-"] {
         let (_dir, engine, _) = setup().await;
-        let root = &engine.root_dir;
+        let root = &engine.catalog.root_dir;
         let label = "with-hyphens";
         engine
             .create_index(label, Default::default())
@@ -278,7 +278,8 @@ async fn restart_recovers_the_original_between_restore_renames() {
         let rollback = root.join(format!("{prefix}{label}-{}", uuid::Uuid::new_v4()));
         fs::rename(&idx.dir, &rollback).unwrap();
 
-        let reopened = Engine::open(engine.data_cfg.clone(), engine.writer_cfg.clone()).unwrap();
+        let reopened =
+            Engine::open(engine.data_cfg.clone(), engine.catalog.writer_cfg.clone()).unwrap();
         let recovered = reopened.get_index("live").await.unwrap();
         assert_eq!(recovered.dir, idx.dir);
         assert!(recovered.get_document("doc").await.unwrap().is_some());
@@ -290,7 +291,7 @@ async fn restart_recovers_the_original_between_restore_renames() {
 #[tokio::test]
 async fn restart_keeps_installed_index_and_ignores_rollback_named_tombstones() {
     let (_dir, engine, _) = setup().await;
-    let root = &engine.root_dir;
+    let root = &engine.catalog.root_dir;
     let stale = root.join(format!(".rollback-idx-{}", uuid::Uuid::new_v4()));
     engine.snapshot_copy("idx", &stale).await.unwrap();
     let idx = engine.get_index("idx").await.unwrap();
@@ -305,7 +306,8 @@ async fn restart_keeps_installed_index_and_ignores_rollback_named_tombstones() {
     let tombstone = root.join(format!(".deleting-rollback-gone-{}", uuid::Uuid::new_v4()));
     fs::rename(root.join("rollback-gone"), &tombstone).unwrap();
 
-    let reopened = Engine::open(engine.data_cfg.clone(), engine.writer_cfg.clone()).unwrap();
+    let reopened =
+        Engine::open(engine.data_cfg.clone(), engine.catalog.writer_cfg.clone()).unwrap();
     let current = reopened.get_index("idx").await.unwrap();
     assert!(current.get_document("new").await.unwrap().is_some());
     assert_eq!(reopened.list_index_infos().await.len(), 1);
@@ -316,13 +318,13 @@ async fn restart_keeps_installed_index_and_ignores_rollback_named_tombstones() {
 #[tokio::test]
 async fn restart_preserves_fallback_for_unreadable_closed_install() {
     let (_dir, engine, _) = setup().await;
-    let root = &engine.root_dir;
+    let root = &engine.catalog.root_dir;
     let fallback = root.join(format!(".deleting-rollback-idx-{}", uuid::Uuid::new_v4()));
     engine.snapshot_copy("idx", &fallback).await.unwrap();
     let idx = engine.get_index("idx").await.unwrap();
     idx.close().await.unwrap();
     fs::remove_file(idx.dir.join("meta.json")).unwrap();
-    assert!(Engine::open(engine.data_cfg.clone(), engine.writer_cfg.clone()).is_err());
+    assert!(Engine::open(engine.data_cfg.clone(), engine.catalog.writer_cfg.clone()).is_err());
     assert!(fallback.join("meta.json").is_file());
 }
 
@@ -376,8 +378,7 @@ async fn pending_delete_and_alias_changes_leave_other_indexes_available() {
     assert!(poll!(&mut delete).is_pending());
     assert!(poll!(&mut get).is_pending());
     assert!(poll!(&mut update).is_pending());
-    assert!(engine.indexes.try_write().is_ok());
-    assert!(engine.aliases.try_write().is_ok());
+    assert!(engine.catalog.registry.try_write().is_ok());
     timeout(LIMIT, engine.search_es(&["other".into()], &json!({})))
         .await
         .unwrap()
