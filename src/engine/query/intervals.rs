@@ -320,8 +320,8 @@ impl IntervalsScorer {
 
             // Intersect all leaves at `candidate`.
             let mut aligned = true;
-            for i in 0..k {
-                let d = self.leaves[i].seek(candidate);
+            for leaf in &mut self.leaves {
+                let d = leaf.seek(candidate);
                 match d.cmp(&candidate) {
                     Ordering::Equal => {}
                     Ordering::Greater => {

@@ -477,7 +477,7 @@ pub(super) fn range(
     let ranges = collector.ranges;
 
     let mut out_buckets = Vec::with_capacity(ranges.len());
-    for (r, doc_count) in ranges.into_iter().zip(counts.into_iter()) {
+    for (r, doc_count) in ranges.into_iter().zip(counts) {
         let mut b = Map::new();
         b.insert("key".into(), Value::String(r.key));
         if let Some(f) = r.from_ms {
