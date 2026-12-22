@@ -20,12 +20,12 @@ use crate::engine::agg::{
 };
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::query::function_score::MinScoreQuery;
-use crate::engine::query::{compile_es_query_with_cache, CompiledQuery};
+use crate::engine::query::{compile_es_query_with_cache, compile_query, CompiledQuery};
 use crate::engine::schema::{register_analyzers, CompiledSchema, IndexSchemaSpec};
 use crate::engine::scroll::PinnedScrollShard;
 use crate::engine::search::{
-    execute_single_index_hits, run_search_with_executor, CollapseSpec, HitContext, HitResult,
-    ScoringCollector, SearchAfter, SearchContext, SortSpec,
+    annotate_hits, execute_single_index_hits, run_search_with_executor, CollapseSpec, HitContext,
+    HitResult, ScoringCollector, SearchAfter, SearchContext, SortSpec,
 };
 use crate::engine::writer::{GroupCommitWriter, MutationResult, RefreshPolicy, WriterHandle};
 use crate::engine::{result::SearchResult, SearchRequest};
@@ -531,6 +531,29 @@ impl ManagedIndex {
             .map_err(|_| AppError::IndexClosed(self.name.clone()))
     }
 
+    pub(super) async fn query_index(&self) -> Result<Index> {
+        Ok(self.read_handle().await?.index.clone())
+    }
+
+    pub(crate) async fn analysis(
+        &self,
+        field: Option<&str>,
+        analyzer: Option<&str>,
+        normalizer: Option<&str>,
+    ) -> Result<super::analysis::Analysis> {
+        let state = self.state.read().await;
+        if state.lifecycle.handle().is_none() {
+            return Err(AppError::IndexClosed(self.name.clone()));
+        }
+        super::analysis::Analysis::mapped(
+            &self.schema,
+            &state.meta.settings,
+            field,
+            analyzer,
+            normalizer,
+        )
+    }
+
     async fn clone_writer(&self) -> Result<WriterHandle> {
         Ok(self.read_handle().await?.writer.handle.clone())
     }
@@ -782,14 +805,14 @@ struct QueryPlan {
 impl PinnedReader {
     fn plan(&self, schema: &CompiledSchema, request: &SearchRequest) -> Result<QueryPlan> {
         let mut compiled = match &request.query {
-            Some(q) => {
-                compile_es_query_with_cache(q, schema, &self.index, Some(Arc::clone(&self.cache)))?
-            }
-            None => CompiledQuery {
-                query: Box::new(AllQuery),
-                highlight: Default::default(),
-                runtime_error: Default::default(),
-            },
+            Some(q) => compile_query(
+                q,
+                schema,
+                &self.index,
+                Some(&self.cache),
+                request.size > 0 || request.aggregations.is_some(),
+            )?,
+            None => CompiledQuery::match_all(),
         };
         if let Some(ms) = request.min_score {
             compiled.query = Box::new(MinScoreQuery::new(compiled.query, ms));
@@ -902,7 +925,7 @@ impl ShardPlan<'_> {
             schema: &self.shard.managed.schema,
             index: &self.shard.reader.index,
             index_name: &self.shard.managed.name,
-            hl_spec: Some(&self.compiled.highlight),
+            compiled: Some(&self.compiled),
             force_scoring: self.scoring,
             fast_field_cache: Some(&self.shard.reader.cache),
             executor,
@@ -937,6 +960,15 @@ impl ShardPlan<'_> {
             collapse: self.collapse.as_ref(),
             fast_field_cache: Some(&self.shard.reader.cache),
         }
+    }
+
+    pub(super) fn annotate_hits(&self, result: &mut SearchResult) -> Result<()> {
+        annotate_hits(
+            &self.compiled,
+            &self.shard.reader.searcher,
+            &self.shard.managed.name,
+            &mut result.hits,
+        )
     }
 
     pub(super) fn execute(&self) -> Result<SearchResult> {

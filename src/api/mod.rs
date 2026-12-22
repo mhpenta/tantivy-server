@@ -1,5 +1,6 @@
 mod bulk;
 mod cluster;
+mod diagnostics;
 mod document;
 mod index;
 mod json;
@@ -100,6 +101,30 @@ pub fn build_router(state: AppState) -> Router {
             delete(search::clear_scroll_by_id),
         )
         .route("/_count", get(search::count_all).post(search::count_all))
+        .route(
+            "/_field_caps",
+            get(diagnostics::field_caps).post(diagnostics::field_caps),
+        )
+        .route(
+            "/{index}/_field_caps",
+            get(diagnostics::field_caps).post(diagnostics::field_caps),
+        )
+        .route(
+            "/_analyze",
+            get(diagnostics::analyze).post(diagnostics::analyze),
+        )
+        .route(
+            "/{index}/_analyze",
+            get(diagnostics::analyze).post(diagnostics::analyze),
+        )
+        .route(
+            "/_validate/query",
+            get(diagnostics::validate).post(diagnostics::validate),
+        )
+        .route(
+            "/{index}/_validate/query",
+            get(diagnostics::validate).post(diagnostics::validate),
+        )
         // Snapshot list / trigger / status (restore is exempt from timeout below)
         .route("/_snapshot", get(snapshot::list_snapshots))
         .route("/_snapshot/{snapshot}", post(snapshot::create_snapshot))

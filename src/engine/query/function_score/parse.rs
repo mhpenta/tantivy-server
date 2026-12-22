@@ -46,6 +46,7 @@ impl<'a> TryFrom<&'a Value> for FunctionScoreInput<'a> {
             let present = (!value.is_null()).then_some(value);
             match key.as_str() {
                 "query" => options.query = present,
+                "_name" => {}
                 "score_mode" => options.score_mode = value.as_str(),
                 "boost_mode" => options.boost_mode = value.as_str(),
                 "boost" => options.boost = present,
@@ -287,14 +288,14 @@ fn compile_fvf(scope: &str, raw: &Value, schema: &CompiledSchema) -> Result<Scor
 
     let spec = schema
         .field_spec(field)
-        .ok_or_else(|| AppError::Invalid(format!("{scope}: field '{field}' is not mapped")))?;
+        .ok_or_else(|| AppError::QueryShard(format!("{scope}: field '{field}' is not mapped")))?;
     if !matches!(spec.kind, FieldKind::I64 | FieldKind::F64) {
-        return Err(AppError::Invalid(format!(
+        return Err(AppError::QueryShard(format!(
             "{scope}: field '{field}' must be mapped as numeric"
         )));
     }
     if !spec.fast {
-        return Err(AppError::Invalid(format!(
+        return Err(AppError::QueryShard(format!(
             "{scope}: field '{field}' has doc_values disabled"
         )));
     }

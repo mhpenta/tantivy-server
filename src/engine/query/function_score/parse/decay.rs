@@ -160,14 +160,14 @@ pub(super) fn compile_decay(
     let params = DecayInput::parse(raw, &path)?;
     let spec = schema
         .field_spec(field)
-        .ok_or_else(|| AppError::Invalid(format!("{scope}: field '{field}' is not mapped")))?;
+        .ok_or_else(|| AppError::QueryShard(format!("{scope}: field '{field}' is not mapped")))?;
     if !matches!(spec.kind, FieldKind::I64 | FieldKind::F64 | FieldKind::Date) {
-        return Err(AppError::Invalid(format!(
+        return Err(AppError::QueryShard(format!(
             "{scope}: field '{field}' must be mapped as numeric or date"
         )));
     }
     if !spec.fast {
-        return Err(AppError::Invalid(format!(
+        return Err(AppError::QueryShard(format!(
             "{scope}: field '{field}' has doc_values disabled"
         )));
     }

@@ -145,10 +145,6 @@ fn invalid_score_options_keep_their_error_paths_and_precedence() -> Result<()> {
             "function_score.exp.rank.decay must be in (0, 1)",
         ),
         (
-            json!({"exp":{"uncached":{}}}),
-            "function_score.exp: field 'uncached' has doc_values disabled",
-        ),
-        (
             json!({"functions":[{"gauss":{"filed":{"scale":null}}}]}),
             "function_score.functions[0].gauss.filed.scale is required",
         ),
@@ -159,6 +155,14 @@ fn invalid_score_options_keep_their_error_paths_and_precedence() -> Result<()> {
         };
         assert_eq!(reason, message, "{options}");
     }
+    let disabled = json!({"function_score":{"exp":{"uncached":{}}}});
+    let Err(AppError::QueryShard(reason)) = compile_es_query(&disabled, &schema, &index) else {
+        panic!("expected a mapping error for {disabled}")
+    };
+    assert_eq!(
+        reason,
+        "function_score.exp: field 'uncached' has doc_values disabled"
+    );
     Ok(())
 }
 

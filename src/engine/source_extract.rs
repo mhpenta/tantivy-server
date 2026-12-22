@@ -21,15 +21,28 @@ pub(crate) enum JsonLeaf<'a> {
     Str(&'a str),
 }
 
-impl JsonLeaf<'_> {
+impl<'a> JsonLeaf<'a> {
+    /// Use the same scalar coercions for indexing a parsed document and
+    /// streaming its stored source during candidate checks.
+    pub(crate) fn from_value(value: &'a serde_json::Value) -> Option<Self> {
+        use serde_json::Value;
+        match value {
+            Value::Bool(b) => Some(Self::Bool(*b)),
+            Value::String(s) => Some(Self::Str(s)),
+            Value::Number(n) => n
+                .as_i64()
+                .map(Self::I64)
+                .or_else(|| n.as_u64().map(Self::U64))
+                .or_else(|| n.as_f64().map(Self::F64)),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub(crate) fn as_i64(self) -> Option<i64> {
         match self {
             Self::I64(n) => Some(n),
-            Self::U64(n) => i64::try_from(n).ok().or_else(|| {
-                let f = n as f64;
-                (f.is_finite() && f.fract() == 0.0).then_some(f as i64)
-            }),
+            Self::U64(n) => Some(n.min(i64::MAX as u64) as i64),
             Self::F64(f) => (f.is_finite() && f.fract() == 0.0).then_some(f as i64),
             Self::Str(s) => s.trim().parse::<i64>().ok(),
             Self::Bool(_) => None,

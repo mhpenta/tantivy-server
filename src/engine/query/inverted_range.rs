@@ -44,7 +44,7 @@ use tantivy::{
 };
 
 use super::RuntimeQueryError;
-use crate::engine::schema::{datetime_from_millis_clamped, parse_date_str};
+use crate::engine::schema::{parse_date_leaf, DateValue, DayBoundary};
 use crate::engine::source_extract::{visit_source_path, JsonLeaf};
 
 /// Maximum distinct terms in a segment to handle via direct posting lists instead
@@ -101,32 +101,25 @@ impl InvertedRangeBounds {
         )
     }
 
-    #[inline]
-    fn matches_leaf(&self, leaf: JsonLeaf<'_>) -> bool {
-        match self {
-            Self::I64 { lower, upper } => {
-                let Some(v) = leaf.as_i64() else {
-                    return false;
-                };
+    /// None means the indexed value cannot be recovered from this source.
+    fn matches_leaf(&self, leaf: JsonLeaf<'_>) -> Option<bool> {
+        Some(match self {
+            Self::I64 { lower, upper } => leaf.as_i64().is_some_and(|v| {
                 in_u64_bounds(v.to_u64(), lower.map(i64::to_u64), upper.map(i64::to_u64))
-            }
-            Self::F64 { lower, upper } => {
-                let Some(v) = leaf.as_f64() else {
-                    return false;
-                };
+            }),
+            Self::F64 { lower, upper } => leaf.as_f64().is_some_and(|v| {
                 in_u64_bounds(v.to_u64(), lower.map(f64::to_u64), upper.map(f64::to_u64))
-            }
-            Self::Date { lower, upper } => {
-                let Some(dt) = leaf_as_indexed_date(leaf) else {
-                    return false;
-                };
-                in_u64_bounds(
-                    dt.to_u64(),
+            }),
+            Self::Date { lower, upper } => match parse_date_leaf(leaf, DayBoundary::Start) {
+                Some(DateValue::Now) => return None,
+                Some(DateValue::Fixed(dt)) => in_u64_bounds(
+                    dt.truncate(DATE_TIME_PRECISION_INDEXED).to_u64(),
                     lower.map(DateTime::to_u64),
                     upper.map(DateTime::to_u64),
-                )
-            }
-        }
+                ),
+                None => false,
+            },
+        })
     }
 }
 
@@ -143,19 +136,6 @@ fn in_u64_bounds(val: u64, lower: Bound<u64>, upper: Bound<u64>) -> bool {
         Bound::Unbounded => true,
     };
     low_ok && high_ok
-}
-
-#[inline]
-fn leaf_as_indexed_date(leaf: JsonLeaf<'_>) -> Option<DateTime> {
-    let dt = match leaf {
-        JsonLeaf::I64(ms) => datetime_from_millis_clamped(ms),
-        JsonLeaf::U64(ms) => datetime_from_millis_clamped(ms.min(i64::MAX as u64) as i64),
-        JsonLeaf::F64(ms) if ms.is_finite() => datetime_from_millis_clamped(ms as i64),
-        JsonLeaf::Str(s) if !s.trim().is_empty() => parse_date_str(s, false)?,
-        _ => return None,
-    };
-    // Tantivy truncates indexed date terms to `DATE_TIME_PRECISION_INDEXED` (seconds).
-    Some(dt.truncate(DATE_TIME_PRECISION_INDEXED))
 }
 
 #[derive(Clone)]
@@ -432,7 +412,11 @@ struct SourceRangeChecker {
 }
 
 impl SourceRangeChecker {
-    fn doc_matches(&self, store: &StoreReader, doc_id: DocId) -> std::result::Result<bool, String> {
+    fn doc_matches(
+        &self,
+        store: &StoreReader,
+        doc_id: DocId,
+    ) -> std::result::Result<Option<bool>, String> {
         let doc: TantivyDocument = store
             .get(doc_id)
             .map_err(|err| format!("failed to read stored document {doc_id}: {err}"))?;
@@ -440,10 +424,14 @@ impl SourceRangeChecker {
             .get_first(self.source_field)
             .and_then(|v| v.as_str())
             .ok_or_else(|| format!("missing stored source for document {doc_id}"))?;
-        let mut matched = false;
+        let mut matched = Some(false);
         visit_source_path(raw, &self.source_path, &mut |leaf| {
-            if !matched && self.bounds.matches_leaf(leaf) {
-                matched = true;
+            if matched != Some(true) {
+                // Any definite match suffices even if another value was relative.
+                match self.bounds.matches_leaf(leaf) {
+                    Some(false) => (),
+                    other => matched = other,
+                }
             }
         })
         .map_err(|err| format!("invalid stored source JSON for document {doc_id}: {err}"))?;
@@ -676,28 +664,29 @@ impl DocSet for CandidateInvertedRangeDocSet {
                 return SeekDangerResult::SeekLowerBound(ed);
             }
         }
-        if self.store_checks >= CANDIDATE_STORE_CROSSOVER {
-            let Some(bs) = self.materialize() else {
-                return SeekDangerResult::SeekLowerBound(TERMINATED);
-            };
-            let res = bs.seek_danger(target);
-            if res == SeekDangerResult::Found {
-                self.current_doc = target;
-            }
-            return res;
-        }
-        self.store_checks += 1;
-        match self.checker.doc_matches(&self.store, target) {
-            Ok(true) => {
-                self.current_doc = target;
-                SeekDangerResult::Found
-            }
-            Ok(false) => SeekDangerResult::SeekLowerBound(target + 1),
-            Err(msg) => {
-                self.fail(msg);
-                SeekDangerResult::SeekLowerBound(TERMINATED)
+        if self.store_checks < CANDIDATE_STORE_CROSSOVER {
+            self.store_checks += 1;
+            match self.checker.doc_matches(&self.store, target) {
+                Ok(Some(true)) => {
+                    self.current_doc = target;
+                    return SeekDangerResult::Found;
+                }
+                Ok(Some(false)) => return SeekDangerResult::SeekLowerBound(target + 1),
+                Ok(None) => {} // Only the postings know the original value of `now`.
+                Err(msg) => {
+                    self.fail(msg);
+                    return SeekDangerResult::SeekLowerBound(TERMINATED);
+                }
             }
         }
+        let Some(bs) = self.materialize() else {
+            return SeekDangerResult::SeekLowerBound(TERMINATED);
+        };
+        let res = bs.seek_danger(target);
+        if res == SeekDangerResult::Found {
+            self.current_doc = target;
+        }
+        res
     }
 
     #[inline]
@@ -729,6 +718,111 @@ mod tests {
     use crate::engine::query::compile_es_query;
     use crate::engine::schema::CompiledSchema;
     use crate::error::AppError;
+
+    #[test]
+    fn broad_float_ranges_preserve_a_value_at_the_inclusive_bound() {
+        let mapping = json!({"properties":{
+            "price":{"type":"double","doc_values":false}, "tag":{"type":"keyword"}
+        }});
+        let schema = CompiledSchema::from_es_definition(None, Some(&mapping)).unwrap();
+        let index = Index::create_in_ram(schema.tantivy_schema.clone());
+        let mut writer = index.writer_with_num_threads(1, 20_000_000).unwrap();
+        for i in 1..=64 {
+            writer
+                .add_document(
+                    schema
+                        .build_document(&i.to_string(), &json!({"price":i}))
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+        // Without float_roundtrip, serializing this parsed value and reading
+        // it from stored JSON loses one ULP, moving it below its own bound.
+        let price: serde_json::Value = serde_json::from_str("1200000000000000412e-19").unwrap();
+        writer
+            .add_document(
+                schema
+                    .build_document("exact", &json!({"price":price, "tag":"target"}))
+                    .unwrap(),
+            )
+            .unwrap();
+        writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        let range = json!({"range":{"price":{"gte":price}}});
+        let standalone = compile_es_query(&range, &schema, &index).unwrap();
+        assert!(collect_ids(&searcher, &schema, &*standalone.query).contains("exact"));
+        let filtered = compile_es_query(
+            &json!({"bool":{"filter":[{"term":{"tag":"target"}},range]}}),
+            &schema,
+            &index,
+        )
+        .unwrap();
+        assert_eq!(
+            collect_ids(&searcher, &schema, &*filtered.query),
+            BTreeSet::from(["exact".into()])
+        );
+        filtered.check_runtime_error().unwrap();
+    }
+
+    #[test]
+    fn broad_date_ranges_use_index_time_for_stored_now() {
+        let mapping = json!({"properties":{
+            "day":{"type":"date","doc_values":false}, "tag":{"type":"keyword"}
+        }});
+        let schema = CompiledSchema::from_es_definition(None, Some(&mapping)).unwrap();
+        let index = Index::create_in_ram(schema.tantivy_schema.clone());
+        let mut writer = index.writer_with_num_threads(1, 20_000_000).unwrap();
+        for i in 0..64 {
+            writer
+                .add_document(
+                    schema
+                        .build_document(&i.to_string(), &json!({"day":i * 1000}))
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+        // Simulate two past indexing times without sleeping or relying on the wall clock.
+        for (id, seconds) in [("early", 70), ("late", 90)] {
+            let mut doc = TantivyDocument::new();
+            doc.add_text(schema.id_field, id);
+            doc.add_text(schema.source_field, r#"{"day":[" NoW "],"tag":"target"}"#);
+            doc.add_text(schema.exists_field, "day");
+            doc.add_text(schema.field_handle("tag").unwrap(), "target");
+            doc.add_date(
+                schema.field_handle("day").unwrap(),
+                DateTime::from_timestamp_secs(seconds),
+            );
+            writer.add_document(doc).unwrap();
+        }
+        writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+        let range = json!({"range":{"day":{"lte":80_000,"_name":"by_cutoff"}}});
+        let standalone =
+            crate::engine::query::compile_query(&range, &schema, &index, None, true).unwrap();
+        let ids = collect_ids(&searcher, &schema, &*standalone.query);
+        assert_eq!(ids.len(), 65);
+        assert!(ids.contains("early") && !ids.contains("late"));
+        let filtered = compile_es_query(
+            &json!({"bool":{"filter":[{"term":{"tag":"target"}},range]}}),
+            &schema,
+            &index,
+        )
+        .unwrap();
+        assert_eq!(
+            collect_ids(&searcher, &schema, &*filtered.query),
+            BTreeSet::from(["early".into()])
+        );
+        filtered.check_runtime_error().unwrap();
+        let early = tantivy::DocAddress::new(0, 64);
+        let late = tantivy::DocAddress::new(0, 65);
+        let names = standalone
+            .matched_queries(&searcher, [late, early, early].into_iter())
+            .unwrap();
+        assert!(names[0].is_empty());
+        assert_eq!(names[1], [Arc::<str>::from("by_cutoff")]);
+        assert_eq!(names[2], names[1]);
+    }
 
     fn collect_ids(
         searcher: &tantivy::Searcher,

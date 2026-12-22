@@ -17,7 +17,7 @@ use tantivy::{Executor, Index, Searcher};
 
 use self::options::FieldAggregation;
 use crate::engine::fast_field_cache::FastFieldCache;
-use crate::engine::query::{compile_es_query_with_cache, CompiledQuery, HighlightSpec};
+use crate::engine::query::{compile_es_query_with_cache, CompiledQuery};
 use crate::engine::schema::CompiledSchema;
 use crate::engine::search::{run_search_with_executor, ScoringCollector};
 use crate::error::{AppError, Result};
@@ -29,7 +29,7 @@ pub(super) struct AggContext<'a> {
     pub(super) schema: &'a CompiledSchema,
     pub(super) index: &'a Index,
     pub(super) index_name: &'a str,
-    pub(super) hl_spec: Option<&'a HighlightSpec>,
+    pub(super) compiled: Option<&'a CompiledQuery>,
     pub(super) force_scoring: bool,
     pub(super) fast_field_cache: Option<&'a Arc<FastFieldCache>>,
     pub(super) executor: Option<&'a Executor>,

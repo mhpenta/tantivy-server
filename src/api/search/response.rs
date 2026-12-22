@@ -114,6 +114,8 @@ struct Hit {
     id: String,
     #[serde(rename = "_score")]
     score: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    matched_queries: Vec<std::sync::Arc<str>>,
     #[serde(rename = "_source", skip_serializing_if = "Option::is_none")]
     source: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -132,6 +134,7 @@ impl From<SearchHit> for Hit {
             index: hit.index,
             id: hit.id,
             score: hit.score,
+            matched_queries: hit.matched_queries,
             source: hit.source,
             fields: hit.collapse.and_then(|field| {
                 let value = field.key.into_es_field_value()?;
@@ -187,6 +190,8 @@ mod tests {
     #[test]
     fn collapsed_pages_and_inner_hits_match_library() {
         let child = SearchHit {
+            addr: tantivy::DocAddress::new(0, 1),
+            matched_queries: vec!["child".into()],
             index: "reports".into(),
             id: "b".into(),
             score: None,
@@ -218,6 +223,8 @@ mod tests {
                     hits: vec![child.clone()],
                 };
                 let hit = SearchHit {
+                    addr: tantivy::DocAddress::new(0, 0),
+                    matched_queries: vec![],
                     index: "reports".into(),
                     id: "a".into(),
                     score: Some(2.5),

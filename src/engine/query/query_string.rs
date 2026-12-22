@@ -3,18 +3,17 @@ use std::ops::Bound;
 
 use serde_json::Value;
 use tantivy::query::{
-    AllQuery, BooleanQuery, DisjunctionMaxQuery, EmptyQuery, FuzzyTermQuery, Occur, Query,
-    TermQuery,
+    AllQuery, DisjunctionMaxQuery, EmptyQuery, FuzzyTermQuery, Occur, Query, TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{Index, Score, Term};
 
 use crate::engine::highlight::wildcard_matches;
-use crate::engine::query::min_should_match::MinShouldMatchQuery;
+use crate::engine::query::boolean::at_least;
 use crate::engine::query::options::{
     Operator, PatternInput, PatternKind, PatternOptions, QueryStringOptions,
 };
-use crate::engine::query::range::compile_qs_range;
+use crate::engine::query::range::{self, DateBounds};
 use crate::engine::query::{
     apply_boost, build_exact_term, compile_exists, compile_pattern, parse_min_should_match,
     phrase_query, ClauseMode, CompileContext, HighlightSpec,
@@ -160,7 +159,7 @@ enum QsToken {
 /// grouping parentheses (including `field:(...)`), quoted phrases with optional `~slop`,
 /// trailing prefixes and general wildcards (`*`, `?`) with mapped normalization, field
 /// prefixes (`field:value`), range queries (`[a TO b]` / `{a TO b}`), fuzziness (`~1`/`~2`),
-/// and boosts (`^2.0`). Invalid syntax returns `AppError::Invalid` (HTTP 400 `parsing_exception`)
+/// and boosts (`^2.0`). Invalid syntax returns `AppError::QueryShard` (HTTP 400 `parsing_exception`)
 /// instead of silently dropping tokens.
 pub(super) fn compile_query_string(
     options: QueryStringOptions<'_>,
@@ -193,7 +192,11 @@ pub(super) fn compile_query_string(
     }
 
     // Always lex and parse strictly even if default_fields is empty so syntax errors still 400.
-    let tokens = lex_qs(raw_query, options.phrase_slop)?;
+    let syntax_error = |err| match err {
+        AppError::Invalid(message) => AppError::QueryShard(message),
+        other => other,
+    };
+    let tokens = lex_qs(raw_query, options.phrase_slop).map_err(syntax_error)?;
     if tokens.is_empty() {
         return Ok(Box::new(EmptyQuery));
     }
@@ -208,9 +211,11 @@ pub(super) fn compile_query_string(
         mode,
         hl,
     };
-    let parsed = parser.parse_group(&default_fields, 0, false)?;
+    let parsed = parser
+        .parse_group(&default_fields, 0, false)
+        .map_err(syntax_error)?;
     if parser.pos < parser.tokens.len() {
-        return Err(AppError::Invalid(format!(
+        return Err(AppError::QueryShard(format!(
             "query_string syntax error: unexpected token {:?}",
             parser.tokens[parser.pos]
         )));
@@ -631,7 +636,7 @@ impl<'a> QsParser<'a> {
         tokens: Vec<(usize, String)>,
         negated: bool,
         boost: Option<Score>,
-        clauses: &mut Vec<(Occur, Box<dyn Query>)>,
+        clauses: &mut Vec<(Occur, Operand)>,
     ) {
         let occur = self.default_occur();
         let mode = if negated {
@@ -643,7 +648,7 @@ impl<'a> QsParser<'a> {
         for (_, word) in &tokens {
             let term = Term::from_field_text(field.handle, word);
             let query = Box::new(TermQuery::new(term, mode.record_option()));
-            clauses.push((occur, apply_boost(query, boost)));
+            clauses.push((occur, Operand::Query(apply_boost(query, boost))));
         }
         if mode == ClauseMode::Scoring && !tokens.is_empty() {
             self.hl.add_terms(
@@ -689,7 +694,7 @@ impl<'a> QsParser<'a> {
                         let analyzer = field.spec.analyzer.unwrap_or_default().as_str();
                         let tokens = analyze_terms(self.index, analyzer, &words);
                         if first && tokens.len() == 1 {
-                            group.first_boosts = Some(Vec::new());
+                            group.unwrap_first = true;
                         }
                         self.append_terms(
                             field,
@@ -854,7 +859,8 @@ impl<'a> QsParser<'a> {
             }
             QsToken::Exists { boost } => {
                 let q = across_fields(&target_fields.targets, |field| {
-                    compile_exists(&field.spec.index_path, self.schema).map(Some)
+                    compile_exists(&field.spec.index_path, self.schema)
+                        .map(|q| Some(Operand::Query(q)))
                 })?;
                 Ok(q.map(|q| q.boosted(*boost)))
             }
@@ -873,7 +879,7 @@ impl<'a> QsParser<'a> {
             } => {
                 let q = across_fields(target_fields.indexed()?, |field| {
                     self.compile_range(field, *lower_incl, *upper_incl, lower, upper)
-                        .map(Some)
+                        .map(|q| Some(Operand::Query(q)))
                 })?;
                 Ok(q.map(|q| q.boosted(*boost)))
             }
@@ -892,7 +898,8 @@ impl<'a> QsParser<'a> {
                 let targets = target_fields.indexed()?;
                 let q = across_fields(targets, |field| {
                     if *has_unescaped_wildcard {
-                        self.compile_pattern(field, text, negated).map(Some)
+                        self.compile_pattern(field, text, negated)
+                            .map(|q| Some(Operand::Query(q)))
                     } else {
                         self.compile_literal(field, text, None, *fuzziness, negated)
                     }
@@ -936,7 +943,7 @@ impl<'a> QsParser<'a> {
         slop: Option<u32>,
         fuzziness: Option<u8>,
         negated: bool,
-    ) -> Result<Option<Box<dyn Query>>> {
+    ) -> Result<Option<Operand>> {
         let spec = field.spec;
         let name = &spec.index_path;
         let mode = if negated {
@@ -947,7 +954,7 @@ impl<'a> QsParser<'a> {
         if spec.kind != FieldKind::Text {
             let val = Value::String(text.to_owned());
             let Some(term) = build_exact_term(self.schema, name, &val)? else {
-                return Ok(Some(Box::new(EmptyQuery)));
+                return Ok(Some(Operand::Query(Box::new(EmptyQuery))));
             };
             if mode == ClauseMode::Scoring {
                 self.hl.add_term(name, text.to_lowercase());
@@ -958,12 +965,14 @@ impl<'a> QsParser<'a> {
                         "fuzziness requires text or keyword field, got '{name}'"
                     )));
                 }
-                return Ok(Some(Box::new(FuzzyTermQuery::new(term, dist, true))));
+                return Ok(Some(Operand::Query(Box::new(FuzzyTermQuery::new(
+                    term, dist, true,
+                )))));
             }
-            return Ok(Some(Box::new(TermQuery::new(
+            return Ok(Some(Operand::Query(Box::new(TermQuery::new(
                 term,
                 IndexRecordOption::Basic,
-            ))));
+            )))));
         }
         let analyzer = spec.analyzer.unwrap_or_default().as_str();
         let mut tokens = analyze_terms(self.index, analyzer, text);
@@ -973,7 +982,7 @@ impl<'a> QsParser<'a> {
         if let Some(slop) = slop {
             if tokens.len() > 1 && !spec.positions {
                 if field.lenient {
-                    return Ok(Some(Box::new(EmptyQuery)));
+                    return Ok(Some(Operand::Query(Box::new(EmptyQuery))));
                 }
                 return Err(AppError::Invalid(format!(
                     "query_string phrase requires indexed positions on '{name}', use match instead"
@@ -983,7 +992,7 @@ impl<'a> QsParser<'a> {
             if mode == ClauseMode::Scoring {
                 self.hl.add_analyzed_phrase(name, tokens, slop, false);
             }
-            return Ok(Some(query));
+            return Ok(Some(Operand::Query(query)));
         }
         if tokens.len() == 1 {
             let (_, word) = tokens.pop().unwrap();
@@ -991,10 +1000,10 @@ impl<'a> QsParser<'a> {
             if mode == ClauseMode::Scoring {
                 self.hl.add_term(name, word);
             }
-            return Ok(Some(match fuzziness {
+            return Ok(Some(Operand::Query(match fuzziness {
                 Some(dist @ 1..=2) => Box::new(FuzzyTermQuery::new(term, dist, true)),
                 _ => Box::new(TermQuery::new(term, mode.record_option())),
-            }));
+            })));
         }
         if matches!(fuzziness, Some(1..=2)) {
             return Err(AppError::Invalid(
@@ -1003,7 +1012,7 @@ impl<'a> QsParser<'a> {
         }
         let mut clauses = Vec::with_capacity(tokens.len());
         self.append_terms(field, tokens, negated, None, &mut clauses);
-        Ok(Some(Box::new(BooleanQuery::new(clauses))))
+        Ok(Some(Operand::boolean(clauses)))
     }
 
     fn compile_range(
@@ -1026,131 +1035,113 @@ impl<'a> QsParser<'a> {
             Some(v) if upper_incl => Bound::Included(v),
             Some(v) => Bound::Excluded(v),
         };
-        compile_qs_range(field.spec, field.handle, lower_bound, upper_bound, self.ctx)
+        range::compile_resolved(
+            field.spec,
+            Some(field.handle),
+            lower_bound,
+            upper_bound,
+            DateBounds::QueryString,
+            self.ctx,
+        )
     }
 }
 
-// Keep boosts outside the candidate root until the parser knows whether it
-// is a Boolean query. Elasticsearch applies the threshold inside those boosts.
-struct Operand {
-    query: Box<dyn Query>,
-    boosts: Vec<Score>,
+// Keep a possible Boolean root unbuilt until analysis and grouping have
+// determined which optional clauses the request's threshold applies to.
+enum Operand {
+    Query(Box<dyn Query>),
+    Boolean {
+        clauses: Vec<(Occur, Box<dyn Query>)>,
+        boosts: Vec<Score>,
+    },
 }
 
 impl Operand {
-    fn new(query: Box<dyn Query>) -> Self {
-        Self {
-            query,
+    fn boolean(clauses: Vec<(Occur, Operand)>) -> Self {
+        Self::Boolean {
+            clauses: clauses
+                .into_iter()
+                .map(|(occur, child)| (occur, child.into_query()))
+                .collect(),
             boosts: Vec::new(),
         }
     }
 
     fn boosted(mut self, boost: Option<Score>) -> Self {
-        if let Some(boost) = boost {
-            if self.query.is::<BooleanQuery>() {
-                self.boosts.push(boost);
-            } else {
-                self.query = apply_boost(self.query, Some(boost));
+        match self {
+            Self::Query(q) => Self::Query(apply_boost(q, boost)),
+            Self::Boolean { ref mut boosts, .. } => {
+                boosts.extend(boost);
+                self
             }
         }
-        self
+    }
+
+    fn finish(self, minimum: Option<&Value>) -> Result<Box<dyn Query>> {
+        let count = match (&self, minimum) {
+            (Self::Boolean { clauses, .. }, Some(raw)) => {
+                let optional = clauses.iter().filter(|(o, _)| *o == Occur::Should).count();
+                let count = parse_min_should_match(Some(raw), optional, false)?;
+                if count > optional {
+                    return Ok(Box::new(EmptyQuery));
+                }
+                count
+            }
+            _ => 0,
+        };
+        Ok(self.build(count))
     }
 
     fn into_query(self) -> Box<dyn Query> {
-        self.boosts
-            .into_iter()
-            .fold(self.query, |q, b| apply_boost(q, Some(b)))
+        self.build(0)
     }
 
-    fn finish(mut self, minimum: Option<&Value>) -> Result<Box<dyn Query>> {
-        if let (Some(raw), Some(group)) = (minimum, self.query.downcast_mut::<BooleanQuery>()) {
-            let optional = group
-                .clauses()
-                .iter()
-                .filter(|(o, _)| *o == Occur::Should)
-                .count();
-            let count = parse_min_should_match(Some(raw), optional, false)?;
-            if count > optional {
-                return Ok(Box::new(EmptyQuery));
-            }
-            if count >= 2 && count < optional {
-                let mut should_queries = Vec::with_capacity(optional);
-                let mut other_clauses = Vec::new();
-                for (occur, sub) in group.clauses() {
-                    if *occur == Occur::Should {
-                        should_queries.push(sub.box_clone());
-                    } else {
-                        other_clauses.push((*occur, sub.box_clone()));
-                    }
-                }
-                let quorum: Box<dyn Query> =
-                    Box::new(MinShouldMatchQuery::new(should_queries, count));
-                self.query = if other_clauses.is_empty() {
-                    quorum
-                } else {
-                    other_clauses.push((Occur::Must, quorum));
-                    Box::new(BooleanQuery::new(other_clauses))
-                };
-            } else if count > 0 {
-                group.set_minimum_number_should_match(count);
+    fn build(self, minimum: usize) -> Box<dyn Query> {
+        match self {
+            Self::Query(query) => query,
+            Self::Boolean { clauses, boosts } => {
+                // A prohibited clause alone must not reduce the default from one.
+                let required = clauses.iter().any(|(o, _)| *o == Occur::Must);
+                let query = at_least(clauses, minimum.max(usize::from(!required)));
+                boosts
+                    .into_iter()
+                    .fold(query, |q, b| apply_boost(q, Some(b)))
             }
         }
-        Ok(self.into_query())
     }
 }
 
 #[derive(Default)]
 struct Group {
-    clauses: Vec<(Occur, Box<dyn Query>)>,
-    // Lucene unwraps the first unmodified query if no other clause survives.
-    // A removed first operand or an explicit modifier keeps the Boolean root.
-    first_boosts: Option<Vec<Score>>,
+    clauses: Vec<(Occur, Operand)>,
+    // An explicit modifier or a removed first operand keeps the Boolean root.
+    unwrap_first: bool,
 }
 
 impl Group {
     fn push(&mut self, occur: Occur, operand: Operand, first_unmodified: bool) {
-        let query = if first_unmodified {
-            self.first_boosts = Some(operand.boosts);
-            operand.query
-        } else {
-            operand.into_query()
-        };
-        self.clauses.push((occur, query));
+        self.unwrap_first |= first_unmodified;
+        self.clauses.push((occur, operand));
     }
 
     fn finish(mut self) -> Option<Operand> {
         if self.clauses.is_empty() {
             return None;
         }
-        if let Some(boosts) = self.first_boosts {
-            if self.clauses.len() == 1 {
-                return Some(Operand {
-                    query: self.clauses.pop().unwrap().1,
-                    boosts,
-                });
-            }
-            if !boosts.is_empty() {
-                let first = &mut self.clauses[0].1;
-                let query = std::mem::replace(first, Box::new(EmptyQuery));
-                *first = Operand { query, boosts }.into_query();
-            }
+        if self.unwrap_first && self.clauses.len() == 1 {
+            return self.clauses.pop().map(|(_, operand)| operand);
         }
-        let required = self.clauses.iter().any(|(o, _)| *o == Occur::Must);
-        let optional = self.clauses.iter().any(|(o, _)| *o == Occur::Should);
-        if !required && !optional {
-            self.clauses.push((Occur::Must, Box::new(AllQuery)));
+        if self.clauses.iter().all(|(o, _)| *o == Occur::MustNot) {
+            self.clauses
+                .push((Occur::Must, Operand::Query(Box::new(AllQuery))));
         }
-        // Tantivy defaults to zero if a prohibited clause is present.
-        let minimum = usize::from(!required && optional);
-        Some(Operand::new(Box::new(
-            BooleanQuery::with_minimum_required_clauses(self.clauses, minimum),
-        )))
+        Some(Operand::boolean(self.clauses))
     }
 }
 
 fn across_fields(
     fields: &[Target],
-    mut compile: impl FnMut(&Target) -> Result<Option<Box<dyn Query>>>,
+    mut compile: impl FnMut(&Target) -> Result<Option<Operand>>,
 ) -> Result<Option<Operand>> {
     let mut subs = Vec::new();
     let mut first = None;
@@ -1158,19 +1149,19 @@ fn across_fields(
     for field in fields {
         match compile(field) {
             Ok(Some(q)) if first.is_none() && subs.is_empty() => {
-                first = Some(Operand::new(q).boosted(field.boost));
+                first = Some(q.boosted(field.boost));
             }
             Ok(Some(q)) => {
                 if let Some(one) = first.take() {
                     subs.reserve(fields.len());
                     subs.push(one.into_query());
                 }
-                subs.push(apply_boost(q, field.boost));
+                subs.push(apply_boost(q.into_query(), field.boost));
             }
             Ok(None) => removed = true,
             // The all-fields selector also covers dates, booleans and numbers.
             // A literal can be inapplicable to some of those fields.
-            Err(AppError::Invalid(_))
+            Err(AppError::Invalid(_) | AppError::QueryShard(_))
                 if field.lenient
                     && !matches!(field.spec.kind, FieldKind::Text | FieldKind::Keyword) =>
             {
@@ -1185,9 +1176,11 @@ fn across_fields(
         return Ok(Some(one));
     }
     if subs.is_empty() {
-        return Ok((!removed).then(|| Operand::new(Box::new(EmptyQuery))));
+        return Ok((!removed).then(|| Operand::Query(Box::new(EmptyQuery))));
     }
-    Ok(Some(Operand::new(Box::new(DisjunctionMaxQuery::new(subs)))))
+    Ok(Some(Operand::Query(Box::new(DisjunctionMaxQuery::new(
+        subs,
+    )))))
 }
 
 #[cfg(test)]

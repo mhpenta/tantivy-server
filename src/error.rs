@@ -10,6 +10,16 @@ pub enum AppError {
     #[error("{0}")]
     Invalid(String),
 
+    /// A well-formed query that cannot be compiled against this mapping.
+    #[error("{0}")]
+    QueryShard(String),
+
+    #[error("{0}")]
+    IllegalArgument(String),
+
+    #[error("{0}")]
+    RequestValidation(String),
+
     #[error("alias '{0}' must target exactly one index")]
     AmbiguousAlias(String),
 
@@ -136,8 +146,14 @@ impl AppError {
 
     pub(crate) fn info(&self) -> ErrorInfo<'_> {
         match self {
-            AppError::Invalid(_) => ErrorInfo::new(StatusCode::BAD_REQUEST, "parsing_exception"),
-            AppError::AmbiguousAlias(_) => {
+            AppError::Invalid(_) | AppError::QueryShard(_) => {
+                ErrorInfo::new(StatusCode::BAD_REQUEST, "parsing_exception")
+            }
+            AppError::RequestValidation(_) => ErrorInfo::new(
+                StatusCode::BAD_REQUEST,
+                "action_request_validation_exception",
+            ),
+            AppError::IllegalArgument(_) | AppError::AmbiguousAlias(_) => {
                 ErrorInfo::new(StatusCode::BAD_REQUEST, "illegal_argument_exception")
             }
             AppError::IndexNotFound(idx) => {

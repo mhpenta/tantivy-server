@@ -15,6 +15,8 @@ use tantivy_server::metrics::Metrics;
 
 #[path = "es_compat/deletions.rs"]
 mod deletions;
+#[path = "es_compat/diagnostics.rs"]
+mod diagnostics;
 #[path = "es_compat/documents.rs"]
 mod documents;
 #[path = "es_compat/search.rs"]

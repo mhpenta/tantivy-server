@@ -17,7 +17,7 @@ use tantivy::{
 
 use crate::engine::fast_field_cache::{decode_ordinal, FastFieldCache};
 use crate::engine::highlight::HighlightRequest;
-use crate::engine::query::HighlightSpec;
+use crate::engine::query::{CompiledQuery, HighlightSpec};
 use crate::engine::schema::{CompiledSchema, FieldKind, FIELD_ID};
 use crate::error::{AppError, Result};
 
@@ -582,6 +582,8 @@ pub struct InnerHits {
 
 #[derive(Debug, Clone)]
 pub struct SearchHit {
+    pub(crate) addr: DocAddress,
+    pub matched_queries: Vec<Arc<str>>,
     pub index: String,
     pub id: String,
     pub score: Option<f64>,
@@ -590,6 +592,37 @@ pub struct SearchHit {
     pub highlight: Option<BTreeMap<String, Vec<String>>>,
     pub collapse: Option<CollapsedField>,
     pub inner_hits: Option<BTreeMap<String, InnerHits>>,
+}
+
+/// Shard-local addresses are meaningful only on the pinned searcher. Collect
+/// destinations from the final page, including any collapsed inner hits.
+pub(super) fn annotate_hits(
+    compiled: &CompiledQuery,
+    searcher: &Searcher,
+    index: &str,
+    hits: &mut [SearchHit],
+) -> Result<()> {
+    if !compiled.has_names() || hits.is_empty() {
+        return Ok(());
+    }
+    let mut page = Vec::new();
+    for hit in hits {
+        if hit.index == index {
+            page.push((hit.addr, &mut hit.matched_queries));
+        }
+        if let Some(groups) = &mut hit.inner_hits {
+            for child in groups.values_mut().flat_map(|group| &mut group.hits) {
+                if child.index == index {
+                    page.push((child.addr, &mut child.matched_queries));
+                }
+            }
+        }
+    }
+    let names = compiled.matched_queries(searcher, page.iter().map(|(addr, _)| *addr))?;
+    for ((_, destination), matched) in page.into_iter().zip(names) {
+        *destination = matched;
+    }
+    Ok(())
 }
 
 /// Per-phase execution timings captured during single-index hit execution.
@@ -1798,6 +1831,8 @@ pub(super) fn hydrate_hit(
     };
 
     Ok(SearchHit {
+        addr,
+        matched_queries: Vec::new(),
         index: index_name.to_string(),
         id,
         score,

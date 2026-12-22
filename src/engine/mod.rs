@@ -1,8 +1,10 @@
 pub mod agg;
+pub(crate) mod analysis;
 mod catalog;
 mod coordinator;
 mod documents;
 pub mod fast_field_cache;
+mod field_caps;
 pub mod highlight;
 pub mod index;
 pub mod query;
@@ -15,6 +17,7 @@ pub mod search;
 pub(crate) mod source_extract;
 pub mod tokenizer;
 pub mod tz;
+mod validate;
 pub mod writer;
 
 pub(crate) use catalog::AliasOptions;

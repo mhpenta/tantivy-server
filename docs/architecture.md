@@ -44,6 +44,43 @@ The schema stores `_id` as an exact, sortable string and `_source` as JSON. A mu
 
 The query compiler resolves fields against each index's schema. The custom `intervals` query uses token positions for ordered phrases and proximity matches. Highlighting reads the original text before source filtering, so a response can include a highlighted passage while omitting the full text from `_source`.
 
+### Query diagnostics
+
+Use GET or POST for all three read-only endpoints. Each accepts an index name or alias. Field capabilities and validation also accept comma-separated targets and work across all indexes when the target is omitted. Index resolution follows the same rules as search.
+
+1. **Discover fields.** `GET /reports/_field_caps?fields=title,body,form*,cik` returns concrete index names and capabilities grouped by field and declared type. A capability is true when every index with that field type supports it. For mixed results, `non_searchable_indices` and `non_aggregatable_indices` identify the exceptions. Alternatively, POST `{"fields":["title","body","form*","cik"]}`. To list user fields use `?fields=*&filters=-metadata`. The only advertised metadata fields are `_id` and `_source`. With `include_unmapped=true`, fields present in some targets also list the indexes missing them. Runtime mappings and `index_filter` are unsupported.
+2. **Check tokens.** POST `{"field":"body","text":"10-Q OpenAI’s 1.25GW"}` to `/reports/_analyze`. The standard and verbatim analyzers produce `10`, `q`, `openai’s` and `1.25gw`. Offsets count UTF-16 units in the input. A string array represents successive values. Index-scoped analysis uses Tantivy’s one-position gap for text fields, explicit analyzers and the index default. For `["A","B"]`, the token positions are 0 and 2, so a phrase search for `a b` needs slop 1. Elasticsearch 8.13 defaults to a gap of 100 here. Global analysis, keyword fields and normalizers use a zero gap. The response is limited to 10,000 tokens. To test a named analyzer, supply `analyzer` instead of `field`. An explicit analyzer takes precedence. The unscoped `/_analyze` accepts built-in analyzers. A field or named lowercase normalizer requires one index. Unmapped fields use the default analyzer. Numeric, Boolean and date fields return HTTP 400. The endpoint uses the server's indexing pipelines, including their long-token and English stemming behavior. Token types distinguish keywords, numbers and other words. Custom pipelines in the request and detailed analysis stages are unsupported.
+3. **Validate before searching.** POST the query envelope below to `/reports/_validate/query?explain=true`. The server compiles it against each target and returns `valid` without collecting hits, opening scorers or checking document-dependent errors. A malformed clause returns HTTP 200 with `valid: false` and, when requested, an `error`. This also applies when no index resolves, in which case a well-formed query returns HTTP 404. Mapping and query-string syntax errors appear in per-index `explanations`. Successful explanations summarize the compiled query with up to 16 terms. They can differ from Lucene's query text. Each index represents one shard. `all_shards=true` includes shard IDs. A bodyless request accepts `q` and otherwise validates match-all. Query rewriting and search options such as `size` are unsupported.
+
+Capabilities follow the mapping. Use `searchable` to rule out display-only fields. Fields with only doc values support a narrower set of queries, including presence and numeric ranges. Use `aggregatable` to check for mapped doc values. The server can also run some terms and cardinality aggregations on indexed keywords with `doc_values: false` using an internal column. On the fast aggregation path, cardinality is exact through 40,000 distinct values and uses a HyperLogLog estimate above that threshold.
+
+### Named queries
+
+POST this same body to `/reports/_search` to find passages matching at least two conditions.
+
+```json
+{
+  "query": {
+    "bool": {
+      "_name": "two_conditions",
+      "filter": {"term": {"form.keyword": {"value": "10-Q", "_name": "quarterly"}}},
+      "should": [
+        {"match": {"body": {"query": "financing", "_name": "financing"}}},
+        {"match": {"body": {"query": "warrants", "_name": "warrants"}}},
+        {"match": {"body": {"query": "capacity", "_name": "capacity"}}}
+      ],
+      "minimum_should_match": 2
+    }
+  }
+}
+```
+
+Give each clause a unique string `_name`. Put it inside the field options for `term`, `match`, phrase, range, prefix, wildcard and intervals queries. For `terms`, `exists`, `ids`, `multi_match`, `query_string`, `bool` and other compound queries, put it alongside the clause options. Duplicate names can overwrite one another.
+
+A hit matching financing and capacity in a quarterly filing includes `"matched_queries":["capacity","financing","quarterly","two_conditions"]`. The array is omitted when no names match. Each name is checked independently, including names in filters, `post_filter` and nested Boolean clauses. A child can match even if its enclosing group fails. A match does not imply a contribution to the score. A named `post_filter` annotates matching `top_hits` without filtering the aggregation. Omit `include_named_queries_score` or pass `false` in the URL. The JSON body rejects this parameter. Per-clause scores are unsupported.
+
+The compiler retains copies of named clauses for hit retrieval. After pagination the server groups returned document addresses by index and segment, then seeks each named query against the same pinned readers. This preserves the original hit order, scores and highlights. Searches without names skip this step.
+
 ### Query options and compatibility
 
 Existing searches can return different hits or scores after this change. Check saved queries and delete-by-query filters that supply field selectors, minimum matches, phrase slop or case-insensitive terms. Unsupported options on `query_string`, `match` and `term` can now return HTTP 400 with a `parsing_exception`.
@@ -59,7 +96,7 @@ Existing searches can return different hits or scores after this change. Check s
 - Query-string patterns, `prefix` and `wildcard` use the field's character normalization without tokenization, stemming or stop-word removal. Raw keywords and text with the `keyword` analyzer preserve case. Lowercasing analyzers and normalizers fold case. Structured patterns also support ASCII `case_insensitive`. Prefix values are literal. Escape a literal `*` or `?` in wildcard patterns with a backslash.
 - Structured `prefix` and `wildcard` queries target one named field. Empty or whitespace-only field names return HTTP 400. To search all eligible fields for terms beginning with `openai`, use `{"query_string":{"fields":["*"],"query":"openai*"}}`. To select every document, use `{"match_all":{}}`.
 - Structured patterns accept a string shorthand or an object with a string `value`. A `wildcard` object can use `wildcard` as an alias for `value`. Elasticsearch 8.13 uses the last alias supplied. This server rejects requests containing both keys, even with identical values, so key order cannot change which documents a request selects.
-- Both pattern objects accept a Boolean `case_insensitive`, a finite nonnegative numeric `boost` and a string `_name` for metadata. Unknown options and unsupported settings such as `rewrite` return HTTP 400. Search, count and both delete-by-query routes validate these inputs before field lookup, including inside optional and prohibited clauses.
+- Both pattern objects accept a Boolean `case_insensitive`, a finite nonnegative numeric `boost` and a string `_name` for matching hits. Unknown options and unsupported settings such as `rewrite` return HTTP 400. Search, count and both delete-by-query routes validate these inputs before field lookup, including inside optional and prohibited clauses.
 - `match.operator` accepts `and` and `or` without regard to case. Use mapped analyzers or supported built-in analyzers for `match`. Fuzzy matching accepts `0`, `1`, `2` or `AUTO` on text and keyword fields. Custom fuzzy expansion limits and nonzero fixed prefixes are unsupported. For client compatibility, `match` still accepts `slop` and `max_expansions` without fuzziness. These have no effect on ordinary matches.
 - Query-string analyzer overrides and slash-delimited regular expressions are unsupported. Use explicit alternatives or wildcards for patterns. Quote or escape a slash-delimited literal. Slashes inside terms such as `10-Q/A` remain literal.
 
@@ -85,7 +122,11 @@ Use explicit `OR` between alternatives when a threshold should count each one se
 
 Search, count and delete-by-query share range validation. Choose one lower bound (`gt`, `gte` or `from`) and one upper bound (`lt`, `lte` or `to`). Either side may be omitted. The Elasticsearch 8.13 legacy bounds `from` and `to` include their endpoints by default. Boolean `include_lower` and `include_upper` require the corresponding legacy endpoint. For example, `{"from":1,"include_lower":false,"to":3}` is equivalent to `{"gt":1,"lte":3}`. Date-only endpoints use UTC day boundaries for both spellings.
 
-Bounds must be numbers or strings valid for the mapped type. Omit an endpoint to leave it open. An empty range `{}` tests field presence. A finite nonnegative numeric `boost` adjusts the score. A string `_name` is accepted as metadata. The server does not emit named-query matches.
+An exclusive structured date bound excludes the entire UTC day. Query strings use the start of the day for lower bounds and the end of the day for upper bounds, even for exclusive endpoints. A filing at noon on January 1 matches `day:{2024-01-01 TO *}` but falls outside `{"range":{"day":{"gt":"2024-01-01"}}}`.
+
+Bounds must be numbers or strings valid for the mapped type. Omit an endpoint to leave it open. An empty range `{}` tests field presence. A finite nonnegative numeric `boost` adjusts the score. A string `_name` labels the range in matching hits.
+
+For broad numeric or date ranges without doc values, a selective query can check individual candidates against stored `_source`. This uses the same scalar conversions as indexing. When a stored date contains `"now"`, only the index records the original instant. The scorer switches to the segment’s indexed terms to resolve that case.
 
 Unknown options, unsupported `format`, `time_zone` or `relation`, null bounds and conflicting endpoints return HTTP 400. This is stricter than the Elasticsearch 8.13 parser, which can interpret null as an open endpoint and resolve conflicting options in input order. HTTP query objects reject repeated keys before JSON decoding can overwrite a bound. These checks also apply inside Boolean clauses. Invalid ranges fail before the writer receives a delete request. Unmapped fields still undergo option and value-shape validation. Valid ranges on unmapped or fully disabled fields match nothing.
 
@@ -119,6 +160,7 @@ The Rust constant `RARITY_EXPONENT` in `src/engine/highlight.rs` defaults to `1.
 | `src/engine/writer/mutations.rs` | Document preconditions, pending writes, partial updates, and deletions |
 | `src/engine/index.rs` | Index lifecycle, metadata, reader handles, and per-index search plans |
 | `src/engine/query/` | ES Query DSL compiler + custom `IntervalsQuery` (`Query`/`Weight`/`Scorer`) |
+| `src/engine/field_caps.rs`, `analysis.rs` and `validate.rs` | Field capabilities, token positions and per-index query validation |
 | `src/engine/highlight.rs` | Boundary-aware passage fragmenter & formatter |
 | `src/engine/agg.rs` | `terms`, `cardinality`, `range`/`date_range`, and `filter` + `top_hits` aggregations |
 | `src/engine/mod.rs` | Engine construction, shutdown, and readiness |

@@ -182,6 +182,30 @@ fn unquoted_text_is_boolean_and_explicit_operators_set_clause_boundaries() -> Re
 }
 
 #[test]
+fn partial_quorums_preserve_scores_boosts_and_required_clauses() -> Result<()> {
+    let f = prose()?;
+    let boolean = json!({"bool":{"minimum_should_match":2,"boost":2,"should":[
+        {"match":{"body":"10"}},{"match":{"body":"q"}},{"match":{"body":"bond"}}
+    ]}});
+    f.check(boolean.clone(), &[0, 2, 4])?;
+    let expected = f.hits(&boolean)?;
+    for query in [
+        json!({"match":{"body":{"query":"10 q bond","minimum_should_match":2,"boost":2}}}),
+        json!({"query_string":{"query":"body:(10 OR q OR bond)^2","minimum_should_match":2}}),
+        json!({"query_string":{"query":"10 q bond","fields":["body^2"],"minimum_should_match":"75%"}}),
+    ] {
+        assert_eq!(f.hits(&query)?, expected, "{query}");
+    }
+    f.check(
+        json!({"query_string":{
+            "query":"+10 q bond alone -new","default_field":"body","minimum_should_match":2
+        }}),
+        &[4],
+    )?;
+    Ok(())
+}
+
+#[test]
 fn minimum_counts_optional_clauses_at_the_root_after_parsing() -> Result<()> {
     let f = prose()?;
     let either = vec![0, 1, 2, 4];

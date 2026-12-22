@@ -19,7 +19,8 @@ futures-util = "0.3"
 tower = { version = "0.5", features = ["util", "timeout"] }
 tower-http = { version = "0.6", features = ["catch-panic", "cors", "compression-gzip", "decompression-gzip", "limit", "timeout", "trace"] }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+# Stored _source must round-trip the exact f64 used to build range postings.
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
 thiserror = "2"
 tracing = "0.1"

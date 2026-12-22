@@ -7,6 +7,7 @@ use tantivy::query::{AllQuery, EmptyQuery, Query};
 use super::boolean::BoolOptions;
 use super::function_score::compile_function_score;
 use super::intervals::IntervalOptions;
+use super::named::query_name;
 use super::options::{
     self, MatchInput, MultiMatchOptions, NestedOptions, Operator, PatternKind, PhraseOptions,
     QueryStringOptions, TermOptions, TermsOptions,
@@ -43,6 +44,7 @@ pub(super) fn compile(
     // without changing the scoring mode or conjunction context.
     let mut current = raw;
     let mut nested = false;
+    let mut wrapper_names = Vec::new();
     let (name, value) = loop {
         let obj = current
             .as_object()
@@ -62,18 +64,42 @@ pub(super) fn compile(
         if name != "nested" {
             break (name.as_str(), value);
         }
+        if let Some(label) = query_name("nested", value)? {
+            wrapper_names.push(label);
+        }
         current = NestedOptions::try_from(value)?.query;
         nested = true;
     };
 
+    let label = query_name(name, value)?;
     let CompileContext { schema, index, .. } = ctx;
     let mode = clause.mode;
     // Derive the priority from the parsed options while we have them. Only
     // direct children of must and filter are sorted by this priority.
     let mut priority = Priority::Normal;
     let query: Box<dyn Query> = match name {
-        "match_all" => apply_boost(Box::new(AllQuery), options::boost(value)),
-        "match_none" => Box::new(EmptyQuery),
+        "match_all" | "match_none" => {
+            let options = value
+                .as_object()
+                .ok_or_else(|| AppError::Invalid(format!("{name} requires an object")))?;
+            if let Some(key) = options
+                .keys()
+                .find(|k| !matches!(k.as_str(), "boost" | "_name"))
+            {
+                return Err(AppError::Invalid(format!(
+                    "unsupported {name} option '{key}'"
+                )));
+            }
+            let boost = options
+                .get("boost")
+                .map(|v| options::boost_value(v, name))
+                .transpose()?;
+            if name == "match_all" {
+                apply_boost(Box::new(AllQuery), boost)
+            } else {
+                Box::new(EmptyQuery)
+            }
+        }
         "bool" => BoolOptions::try_from(value)?.compile(mode, hl, ctx)?,
         "term" => {
             priority = Priority::Exact;
@@ -136,6 +162,11 @@ pub(super) fn compile(
             )))
         }
     };
+    if let Some(names) = ctx.names {
+        for label in label.into_iter().chain(wrapper_names) {
+            names.borrow_mut().insert(label.into(), query.box_clone());
+        }
+    }
     // Only an immediate child of a boolean group can change its priority.
     if nested {
         priority = Priority::Normal;

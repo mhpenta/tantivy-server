@@ -8,7 +8,8 @@ use crate::engine::highlight::HighlightRequest;
 use crate::engine::request::or_default;
 use crate::engine::schema::CompiledSchema;
 use crate::engine::search::{
-    cmp_sort_keys, execute_single_index_hits, HitContext, SearchContext, SortSpec, SourceFilter,
+    annotate_hits, cmp_sort_keys, execute_single_index_hits, HitContext, SearchContext, SortSpec,
+    SourceFilter,
 };
 use crate::error::Result;
 
@@ -76,7 +77,7 @@ pub(super) fn execute(
         searcher,
         schema,
         index_name,
-        hl_spec,
+        compiled,
         query,
         force_scoring,
         fast_field_cache,
@@ -100,7 +101,7 @@ pub(super) fn execute(
                     index_name,
                     source_filter: &source_filter,
                     hl_req: highlight.as_ref(),
-                    hl_spec,
+                    hl_spec: compiled.map(|q| &q.highlight),
                 },
                 query,
                 from: 0,
@@ -132,6 +133,18 @@ pub(super) fn execute(
                 .total_cmp(&a.score.unwrap_or_default())
                 .then_with(|| a.id.cmp(&b.id)),
         });
+    }
+    let start = from.min(hits.len());
+    let end = window.min(hits.len());
+    for shard in shards {
+        if let Some(compiled) = shard.compiled {
+            annotate_hits(
+                compiled,
+                shard.searcher,
+                shard.index_name,
+                &mut hits[start..end],
+            )?;
+        }
     }
     let hits_json: Vec<Value> = hits
         .into_iter()

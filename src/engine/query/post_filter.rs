@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -18,17 +19,20 @@ impl CompiledQuery {
         cache: &Arc<FastFieldCache>,
     ) -> Result<Self> {
         // Share deferred errors with the main query, but never highlight filter terms.
+        let names = RefCell::new(self.names);
         let filter = compile_clause(
             raw,
             ClauseMode::Filter.standalone(),
             &mut HighlightSpec::default(),
             CompileContext {
+                names: Some(&names),
                 schema,
                 index,
                 runtime_error: &self.runtime_error,
                 fast_field_cache: Some(cache),
             },
         )?;
+        self.names = names.into_inner();
         self.query = Box::new(BooleanQuery::intersection(vec![
             self.query,
             Box::new(ConstScoreQuery::new(filter, 0.0)),

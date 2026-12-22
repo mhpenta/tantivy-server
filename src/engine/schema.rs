@@ -13,6 +13,7 @@ use tantivy::tokenizer::{
 };
 use tantivy::{DateTime, Index, TantivyDocument};
 
+use crate::engine::source_extract::JsonLeaf;
 use crate::engine::tokenizer::Uax29Tokenizer;
 use crate::error::{AppError, Result};
 
@@ -471,23 +472,11 @@ fn value_as_text(val: &Value) -> Option<Cow<'_, str>> {
 }
 
 pub fn value_as_i64(val: &Value) -> Option<i64> {
-    match val {
-        Value::Number(n) => n.as_i64().or_else(|| {
-            n.as_f64()
-                .filter(|f| f.is_finite() && f.fract() == 0.0)
-                .map(|f| f as i64)
-        }),
-        Value::String(s) => s.trim().parse::<i64>().ok(),
-        _ => None,
-    }
+    JsonLeaf::from_value(val)?.as_i64()
 }
 
 pub fn value_as_f64(val: &Value) -> Option<f64> {
-    match val {
-        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
-        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
-        _ => None,
-    }
+    JsonLeaf::from_value(val)?.as_f64()
 }
 
 /// Safely convert epoch milliseconds into a Tantivy `DateTime` without i64 nanosecond wraparound.
@@ -539,30 +528,48 @@ pub fn parse_date_value(val: &Value, end_of_day: bool) -> Option<DateTime> {
 }
 
 pub fn parse_date_str(raw: &str, end_of_day: bool) -> Option<DateTime> {
-    parse_date_str_at(raw, DayBoundary::from_end_of_day(end_of_day))
+    parse_date_leaf(JsonLeaf::Str(raw), DayBoundary::from_end_of_day(end_of_day))
+        .map(DateValue::resolve)
 }
 
 pub(super) fn parse_date_at(val: &Value, boundary: DayBoundary) -> Option<DateTime> {
-    match val {
-        Value::Number(n) => {
-            let ms = n
-                .as_i64()
-                .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))?;
-            Some(datetime_from_millis_clamped(ms))
+    parse_date_leaf(JsonLeaf::from_value(val)?, boundary).map(DateValue::resolve)
+}
+
+/// Resolving `now` is valid at ingestion or when parsing a query bound.
+/// A stored source containing it cannot reconstruct the indexed instant.
+pub(super) enum DateValue {
+    Fixed(DateTime),
+    Now,
+}
+
+impl DateValue {
+    fn resolve(self) -> DateTime {
+        match self {
+            Self::Fixed(dt) => dt,
+            Self::Now => datetime_from_millis_clamped(Utc::now().timestamp_millis()),
         }
-        Value::String(s) => parse_date_str_at(s, boundary),
-        _ => None,
     }
 }
 
-fn parse_date_str_at(raw: &str, boundary: DayBoundary) -> Option<DateTime> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if s.eq_ignore_ascii_case("now") {
-        return Some(datetime_from_millis_clamped(Utc::now().timestamp_millis()));
-    }
+pub(super) fn parse_date_leaf(leaf: JsonLeaf<'_>, boundary: DayBoundary) -> Option<DateValue> {
+    let ms = match leaf {
+        JsonLeaf::I64(ms) => ms,
+        JsonLeaf::U64(ms) => ms.min(i64::MAX as u64) as i64,
+        JsonLeaf::F64(ms) if ms.is_finite() => ms as i64,
+        JsonLeaf::Str(s) => {
+            let s = s.trim();
+            if s.eq_ignore_ascii_case("now") {
+                return Some(DateValue::Now);
+            }
+            return parse_fixed_date(s, boundary).map(DateValue::Fixed);
+        }
+        _ => return None,
+    };
+    Some(DateValue::Fixed(datetime_from_millis_clamped(ms)))
+}
+
+fn parse_fixed_date(s: &str, boundary: DayBoundary) -> Option<DateTime> {
     if let Ok(dt) = ChronoDateTime::parse_from_rfc3339(s) {
         return Some(datetime_from_millis_clamped(dt.timestamp_millis()));
     }
@@ -655,7 +662,7 @@ fn analysis_section(settings: Option<&Value>) -> Option<&Value> {
         .or_else(|| s.get("index").and_then(|idx| idx.get("analysis")))
 }
 
-fn extract_lowercase_normalizers(settings: Option<&Value>) -> Result<HashSet<String>> {
+pub(super) fn extract_lowercase_normalizers(settings: Option<&Value>) -> Result<HashSet<String>> {
     let mut names = HashSet::new();
     names.insert("lowercase".to_string());
 
@@ -679,7 +686,7 @@ fn extract_lowercase_normalizers(settings: Option<&Value>) -> Result<HashSet<Str
     Ok(names)
 }
 
-fn extract_custom_analyzers(settings: Option<&Value>) -> BTreeMap<String, Analyzer> {
+pub(super) fn extract_custom_analyzers(settings: Option<&Value>) -> BTreeMap<String, Analyzer> {
     let mut map = BTreeMap::new();
     let Some(analyzers) = analysis_section(settings)
         .and_then(|a| a.get("analyzer"))
@@ -978,36 +985,35 @@ pub fn normalize_analyzer_name(name: &str) -> Result<Analyzer> {
 
 /// Register all supported built-in analyzers on a Tantivy `Index`.
 pub fn register_analyzers(index: &Index) {
-    let reg = index.tokenizers();
+    for kind in [
+        Analyzer::Verbatim,
+        Analyzer::Standard,
+        Analyzer::English,
+        Analyzer::KeywordLowercase,
+    ] {
+        index.tokenizers().register(kind.as_str(), kind.build());
+    }
+}
 
-    // `verbatim`: UAX #29 word segmentation + lowercase (preserves stop words & inflections).
-    let verbatim = TextAnalyzer::builder(Uax29Tokenizer)
-        .filter(RemoveLongFilter::limit(256))
-        .filter(LowerCaser)
-        .build();
-    reg.register(Analyzer::Verbatim.as_str(), verbatim);
-
-    // `standard`: matches Elasticsearch standard analyzer (UAX #29 + lowercase).
-    let standard = TextAnalyzer::builder(Uax29Tokenizer)
-        .filter(RemoveLongFilter::limit(256))
-        .filter(LowerCaser)
-        .build();
-    reg.register(Analyzer::Standard.as_str(), standard);
-
-    // `english`: UAX #29 + lowercase + English stop words + Snowball stemmer.
-    let english = TextAnalyzer::builder(Uax29Tokenizer)
-        .filter(RemoveLongFilter::limit(256))
-        .filter(LowerCaser)
-        .filter(StopWordFilter::new(Language::English).expect("english stop words"))
-        .filter(Stemmer::new(Language::English))
-        .build();
-    reg.register(Analyzer::English.as_str(), english);
-
-    // `keyword_lowercase`: full string preserved as one lowercased token.
-    let kw_lower = TextAnalyzer::builder(RawTokenizer::default())
-        .filter(LowerCaser)
-        .build();
-    reg.register(Analyzer::KeywordLowercase.as_str(), kw_lower);
+impl Analyzer {
+    pub(super) fn build(self) -> TextAnalyzer {
+        match self {
+            Self::Standard | Self::Verbatim => TextAnalyzer::builder(Uax29Tokenizer)
+                .filter(RemoveLongFilter::limit(256))
+                .filter(LowerCaser)
+                .build(),
+            Self::English => TextAnalyzer::builder(Uax29Tokenizer)
+                .filter(RemoveLongFilter::limit(256))
+                .filter(LowerCaser)
+                .filter(StopWordFilter::new(Language::English).expect("english stop words"))
+                .filter(Stemmer::new(Language::English))
+                .build(),
+            Self::Raw => TextAnalyzer::builder(RawTokenizer::default()).build(),
+            Self::KeywordLowercase => TextAnalyzer::builder(RawTokenizer::default())
+                .filter(LowerCaser)
+                .build(),
+        }
+    }
 }
 
 /// Tokenize input text using the specified named analyzer on `index`.

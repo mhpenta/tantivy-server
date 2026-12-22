@@ -5,6 +5,7 @@ pub mod function_score;
 pub mod intervals;
 pub mod inverted_range;
 pub mod min_should_match;
+mod named;
 mod options;
 pub mod phrase_prefix;
 mod post_filter;
@@ -13,20 +14,20 @@ mod range;
 pub mod seek_union;
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 use tantivy::query::{
-    BooleanQuery, BoostQuery, DisjunctionMaxQuery, EmptyQuery, ExistsQuery, FuzzyTermQuery, Occur,
-    PhraseQuery, Query, RegexQuery, TermQuery, TermSetQuery,
+    BoostQuery, DisjunctionMaxQuery, EmptyQuery, ExistsQuery, FuzzyTermQuery, Occur, PhraseQuery,
+    Query, RegexQuery, TermQuery, TermSetQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DateTime, Index, Score, Term};
 
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::query::clause::single_entry;
-use crate::engine::query::min_should_match::MinShouldMatchQuery;
 use crate::engine::query::options::{
     MatchInput, MultiMatchOptions, MultiMatchType, Operator, PatternInput, PatternKind,
     PatternOptions, PhraseOptions, TermOptions, TermsOptions,
@@ -145,6 +146,7 @@ pub enum RuntimeQueryError {
 
 #[derive(Clone, Copy)]
 pub(crate) struct CompileContext<'a> {
+    names: Option<&'a RefCell<named::NamedQueries>>,
     pub(crate) schema: &'a CompiledSchema,
     pub(crate) index: &'a Index,
     pub(crate) runtime_error: &'a Arc<OnceLock<RuntimeQueryError>>,
@@ -182,12 +184,22 @@ struct ClauseContext {
 }
 
 pub struct CompiledQuery {
+    names: named::NamedQueries,
     pub query: Box<dyn Query>,
     pub highlight: HighlightSpec,
     pub runtime_error: Arc<OnceLock<RuntimeQueryError>>,
 }
 
 impl CompiledQuery {
+    pub(super) fn match_all() -> Self {
+        Self {
+            names: Default::default(),
+            query: Box::new(tantivy::query::AllQuery),
+            highlight: Default::default(),
+            runtime_error: Default::default(),
+        }
+    }
+
     /// Some scorers can only report errors while visiting documents.
     pub(crate) fn execute<T>(&self, run: impl FnOnce(&dyn Query) -> Result<T>) -> Result<T> {
         let value = run(&*self.query)?;
@@ -226,6 +238,17 @@ pub fn compile_es_query_with_cache(
     index: &Index,
     fast_field_cache: Option<Arc<FastFieldCache>>,
 ) -> Result<CompiledQuery> {
+    compile_query(raw, schema, index, fast_field_cache.as_ref(), false)
+}
+
+pub(super) fn compile_query(
+    raw: &Value,
+    schema: &CompiledSchema,
+    index: &Index,
+    fast_field_cache: Option<&Arc<FastFieldCache>>,
+    collect_names: bool,
+) -> Result<CompiledQuery> {
+    let names = RefCell::default();
     let mut highlight = HighlightSpec::default();
     let runtime_error = Arc::new(OnceLock::new());
     let query = compile_clause(
@@ -236,10 +259,12 @@ pub fn compile_es_query_with_cache(
             schema,
             index,
             runtime_error: &runtime_error,
-            fast_field_cache: fast_field_cache.as_ref(),
+            fast_field_cache,
+            names: collect_names.then_some(&names),
         },
     )?;
     Ok(CompiledQuery {
+        names: names.into_inner(),
         query,
         highlight,
         runtime_error,
@@ -256,7 +281,7 @@ fn compile_clause(
 }
 
 fn unindexed_field(name: &str) -> AppError {
-    AppError::Invalid(format!(
+    AppError::QueryShard(format!(
         "field [{name}] is not indexed. Use an indexed field or subfield."
     ))
 }
@@ -301,7 +326,9 @@ fn compile_term(
             .field_spec(field_name)
             .filter(|s| matches!(s.kind, FieldKind::Text | FieldKind::Keyword))
             .ok_or_else(|| {
-                AppError::Invalid("term.case_insensitive requires a text or keyword field".into())
+                AppError::QueryShard(
+                    "term.case_insensitive requires a text or keyword field".into(),
+                )
             })?;
         let value = term.value();
         let literal = value.as_str().expect("text or keyword term");
@@ -480,7 +507,7 @@ fn compile_match_field(
         if options.analyzer.is_some()
             && !(spec.kind == FieldKind::Keyword && options.analyzer == Some(Analyzer::Raw))
         {
-            return Err(AppError::Invalid(format!(
+            return Err(AppError::QueryShard(format!(
                 "match.analyzer requires a text field, use the mapped value for '{field_name}'"
             )));
         }
@@ -492,7 +519,7 @@ fn compile_match_field(
             if limit != Fuzziness::Exact {
                 let value = term.value();
                 let literal = value.as_str().ok_or_else(|| {
-                    AppError::Invalid(format!(
+                    AppError::QueryShard(format!(
                         "match.fuzziness requires a text or keyword field, got '{field_name}'"
                     ))
                 })?;
@@ -561,26 +588,16 @@ fn compile_match_field(
             .map(|(_, word)| (Term::from_field_text(handle, word), rec_opt))
             .collect();
         apply_boost(Box::new(SeekableTermUnionQuery::new(terms)), boost)
-    } else if operator == Operator::Or && min_should >= 2 && min_should < tokens.len() {
-        let queries = tokens.iter().map(|(_, word)| token_query(word)).collect();
-        apply_boost(
-            Box::new(MinShouldMatchQuery::new(queries, min_should)),
-            boost,
-        )
     } else {
-        let occur = match operator {
-            Operator::And => Occur::Must,
-            Operator::Or => Occur::Should,
+        let (occur, minimum) = match operator {
+            Operator::And => (Occur::Must, 0),
+            Operator::Or => (Occur::Should, min_should.max(1)),
         };
         let clauses = tokens
             .iter()
             .map(|(_, word)| (occur, token_query(word)))
             .collect();
-        let mut boolean = BooleanQuery::new(clauses);
-        if min_should > 0 {
-            boolean.set_minimum_number_should_match(min_should);
-        }
-        apply_boost(Box::new(boolean), boost)
+        apply_boost(boolean::at_least(clauses, minimum), boost)
     };
 
     if clause.mode == ClauseMode::Scoring {
@@ -700,9 +717,7 @@ fn compile_multi_match(
             .into_iter()
             .map(|q| (Occur::Should, q))
             .collect();
-        let mut bq = BooleanQuery::new(clauses);
-        bq.set_minimum_number_should_match(1);
-        Box::new(bq)
+        boolean::at_least(clauses, 1)
     } else {
         // ES `best_fields`, `phrase`, and `phrase_prefix` score via DisMax (max + tie_breaker * others).
         Box::new(DisjunctionMaxQuery::with_tie_breaker(
@@ -749,13 +764,13 @@ pub(crate) fn build_exact_term(
         }
         FieldKind::I64 => {
             let n = value_as_i64(val).ok_or_else(|| {
-                AppError::Invalid(format!("invalid integer term for '{field_name}': {val}"))
+                AppError::QueryShard(format!("invalid integer term for '{field_name}': {val}"))
             })?;
             Ok(Some(Term::from_field_i64(handle, n)))
         }
         FieldKind::F64 => {
             let n = value_as_f64(val).ok_or_else(|| {
-                AppError::Invalid(format!("invalid float term for '{field_name}': {val}"))
+                AppError::QueryShard(format!("invalid float term for '{field_name}': {val}"))
             })?;
             Ok(Some(Term::from_field_f64(handle, n)))
         }
@@ -765,7 +780,7 @@ pub(crate) fn build_exact_term(
                 Value::String(s) if s.eq_ignore_ascii_case("true") => true,
                 Value::String(s) if s.eq_ignore_ascii_case("false") => false,
                 _ => {
-                    return Err(AppError::Invalid(format!(
+                    return Err(AppError::QueryShard(format!(
                         "invalid boolean term for '{field_name}': {val}"
                     )))
                 }
@@ -774,7 +789,7 @@ pub(crate) fn build_exact_term(
         }
         FieldKind::Date => {
             let dt: DateTime = parse_date_at(val, DayBoundary::Start).ok_or_else(|| {
-                AppError::Invalid(format!("invalid date term for '{field_name}': {val}"))
+                AppError::QueryShard(format!("invalid date term for '{field_name}': {val}"))
             })?;
             Ok(Some(Term::from_field_date(handle, dt)))
         }
@@ -935,6 +950,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tantivy::collector::Count;
+    use tantivy::query::BooleanQuery;
 
     #[test]
     fn required_clauses_keep_priority_and_nested_conjunction_context() -> Result<()> {

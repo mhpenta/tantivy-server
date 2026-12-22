@@ -19,6 +19,7 @@ use crate::error::{AppError, Result};
 #[derive(Debug, Deserialize, Default)]
 pub struct SearchQueryParams {
     pub q: Option<String>,
+    pub include_named_queries_score: Option<String>,
     pub from: Option<u64>,
     pub size: Option<u64>,
     pub track_total_hits: Option<String>,
@@ -165,7 +166,7 @@ pub(super) struct CountQueryParams {
     q: Option<String>,
 }
 
-fn query_string(q: String) -> Value {
+pub(super) fn query_string(q: String) -> Value {
     json!({ "query_string": { "query": q } })
 }
 
@@ -214,6 +215,20 @@ fn merge_search_body(
     params: SearchQueryParams,
     mut obj: Map<String, Value>,
 ) -> Result<SearchRequest> {
+    if obj.contains_key("include_named_queries_score") {
+        return Err(AppError::Invalid(
+            "include_named_queries_score is a URL parameter only, omit it to receive names".into(),
+        ));
+    }
+    if params
+        .include_named_queries_score
+        .as_deref()
+        .is_some_and(|v| v != "false")
+    {
+        return Err(AppError::Invalid(
+            "per-clause scores are unsupported, omit include_named_queries_score".into(),
+        ));
+    }
     if let Some(q) = params.q {
         obj.insert("query".into(), query_string(q));
     }
@@ -279,6 +294,9 @@ impl SearchHit {
         obj.insert("_index".into(), Value::String(self.index));
         obj.insert("_id".into(), Value::String(self.id));
         obj.insert("_score".into(), Value::from(self.score));
+        if !self.matched_queries.is_empty() {
+            obj.insert("matched_queries".into(), json!(self.matched_queries));
+        }
         if let Some(src) = self.source {
             obj.insert("_source".into(), src);
         }

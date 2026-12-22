@@ -14,8 +14,8 @@ use crate::engine::highlight::HighlightRequest;
 use crate::engine::query::CompiledQuery;
 use crate::engine::schema::CompiledSchema;
 use crate::engine::search::{
-    hydrate_hit, HitContext, SearchHit, SegmentSortReaders, SortKeys, SortSpec, SourceFilter,
-    TopKHeap,
+    annotate_hits, hydrate_hit, HitContext, SearchHit, SegmentSortReaders, SortKeys, SortSpec,
+    SourceFilter, TopKHeap,
 };
 use crate::error::{AppError, Result};
 
@@ -210,6 +210,15 @@ impl ScrollContext {
                 None,
                 None,
             )?);
+        }
+
+        for shard in &self.shards {
+            annotate_hits(
+                &shard.compiled,
+                &shard.searcher,
+                &shard.index_name,
+                &mut hits,
+            )?;
         }
 
         // A failed document read must leave the entire page available for retry.

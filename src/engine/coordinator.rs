@@ -110,9 +110,10 @@ impl Engine {
     ) -> Result<SearchResult> {
         let scoring = request.requires_scoring_for_filter();
         if let [shard] = shards {
-            return shard
-                .plan(request, scoring, index::SearchScope::Single)?
-                .execute();
+            let plan = shard.plan(request, scoring, index::SearchScope::Single)?;
+            let mut result = plan.execute()?;
+            plan.annotate_hits(&mut result)?;
+            return Ok(result);
         }
         let plans = shards
             .iter()
@@ -191,6 +192,7 @@ impl Engine {
             result.aggs = Some(execute_aggregations(raw, &contexts)?);
         }
         for plan in &plans {
+            plan.annotate_hits(&mut result)?;
             plan.compiled.check_runtime_error()?;
         }
         Ok(result)

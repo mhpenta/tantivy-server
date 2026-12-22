@@ -458,10 +458,7 @@ impl PatternKind {
                             })?;
                         }
                         "boost" => options.boost = Some(boost_value(arg, name)?),
-                        "_name" if arg.is_string() => {}
-                        "_name" => {
-                            return Err(AppError::Invalid(format!("{name}._name must be a string")))
-                        }
+                        "_name" => {}
                         _ => return Err(unsupported(name, key)),
                     }
                 }
@@ -549,7 +546,9 @@ impl<'a> TryFrom<&'a Value> for TermsOptions<'a> {
         let obj = raw
             .as_object()
             .ok_or_else(|| AppError::Invalid("terms query must be an object".into()))?;
-        let mut fields = obj.iter().filter(|(name, _)| *name != "boost");
+        let mut fields = obj
+            .iter()
+            .filter(|(name, _)| !matches!(name.as_str(), "boost" | "_name"));
         let (field, values) = fields
             .next()
             .ok_or_else(|| AppError::Invalid("terms query requires a field".into()))?;

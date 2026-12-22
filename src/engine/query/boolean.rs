@@ -61,7 +61,7 @@ impl BoolOptions<'_> {
                 "filter" => Some(Ok(Group::Filter(clauses(raw)))),
                 "must_not" => Some(Ok(Group::MustNot(clauses(raw)))),
                 "should" => Some(Ok(Group::Should(clauses(raw)))),
-                "minimum_should_match" | "boost" => None,
+                "minimum_should_match" | "boost" | "_name" => None,
                 other => Some(Err(AppError::Invalid(format!(
                     "unsupported bool option '{other}'"
                 )))),
@@ -137,14 +137,7 @@ impl BoolOptions<'_> {
                 return Ok(Box::new(EmptyQuery));
             }
             if min_should > 0 {
-                let group: Box<dyn Query> = if min_should >= 2 && min_should < should.len() {
-                    let queries = should.into_iter().map(|(_, q)| q).collect();
-                    Box::new(MinShouldMatchQuery::new(queries, min_should))
-                } else {
-                    let mut group = BooleanQuery::new(should);
-                    group.set_minimum_number_should_match(min_should);
-                    Box::new(group)
-                };
+                let group = at_least(should, min_should);
                 if clauses.is_empty() {
                     return Ok(apply_boost(group, self.boost));
                 }
@@ -165,5 +158,31 @@ impl BoolOptions<'_> {
             Box::new(BooleanQuery::new(clauses)),
             self.boost,
         ))
+    }
+}
+
+/// Use the seekable scorer only for a partial quorum. Required and prohibited
+/// clauses stay outside that scorer and keep their original occurrence.
+pub(super) fn at_least(clauses: Vec<(Occur, Box<dyn Query>)>, minimum: usize) -> Box<dyn Query> {
+    if minimum < 2 || minimum >= clauses.iter().filter(|(o, _)| *o == Occur::Should).count() {
+        return Box::new(BooleanQuery::with_minimum_required_clauses(
+            clauses, minimum,
+        ));
+    }
+    let mut optional = Vec::with_capacity(clauses.len());
+    let mut other = Vec::new();
+    for (occur, query) in clauses {
+        if occur == Occur::Should {
+            optional.push(query);
+        } else {
+            other.push((occur, query));
+        }
+    }
+    let quorum = Box::new(MinShouldMatchQuery::new(optional, minimum));
+    if other.is_empty() {
+        quorum
+    } else {
+        other.push((Occur::Must, quorum));
+        Box::new(BooleanQuery::new(other))
     }
 }

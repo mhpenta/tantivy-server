@@ -8,14 +8,11 @@ use tantivy::{DateTime, Score, Term};
 
 use super::fast_range::{CachedFastFieldRangeQuery, CachedRangeBounds};
 use super::inverted_range::{InvertedRangeBounds, LazyInvertedRangeQuery};
-use super::{apply_boost, single_entry, CompileContext, RuntimeQueryError};
-use crate::engine::fast_field_cache::FastFieldCache;
+use super::{apply_boost, single_entry, CompileContext};
 use crate::engine::schema::{
-    parse_date_at, value_as_f64, value_as_i64, value_as_string, CompiledSchema, DayBoundary,
-    FieldKind, FieldSpec,
+    parse_date_at, value_as_f64, value_as_i64, value_as_string, DayBoundary, FieldKind, FieldSpec,
 };
 use crate::error::{AppError, Result};
-use std::sync::OnceLock;
 
 // Resolve both endpoints before looking up the field. A misspelled bound
 // must never turn into an open end, including under a bool or a deletion.
@@ -42,8 +39,7 @@ impl<'a> RangeOptions<'a> {
                 }
                 "include_lower" | "include_upper" => {}
                 "boost" => boost = Some(super::options::boost_value(value, "range")?),
-                "_name" if value.is_string() => {}
-                "_name" => return Err(AppError::Invalid("range._name must be a string".into())),
+                "_name" => {}
                 "format" => return Err(AppError::Invalid(
                     "unsupported range.format, supply ISO dates or epoch milliseconds".into(),
                 )),
@@ -66,24 +62,14 @@ impl<'a> RangeOptions<'a> {
             boost,
         })
     }
+}
 
-    // Date-only gt and lte refer to the end of a UTC day, gte and lt to its start.
-    fn convert<T>(
-        &self,
-        parse: impl Fn(&Value, DayBoundary) -> Result<T>,
-    ) -> Result<(Bound<T>, Bound<T>)> {
-        let lower = match self.lower {
-            Bound::Included(v) => Bound::Included(parse(v, DayBoundary::Start)?),
-            Bound::Excluded(v) => Bound::Excluded(parse(v, DayBoundary::End)?),
-            Bound::Unbounded => Bound::Unbounded,
-        };
-        let upper = match self.upper {
-            Bound::Included(v) => Bound::Included(parse(v, DayBoundary::End)?),
-            Bound::Excluded(v) => Bound::Excluded(parse(v, DayBoundary::Start)?),
-            Bound::Unbounded => Bound::Unbounded,
-        };
-        Ok((lower, upper))
-    }
+fn convert<T>(bound: Bound<&Value>, parse: impl FnOnce(&Value) -> Result<T>) -> Result<Bound<T>> {
+    Ok(match bound {
+        Bound::Included(v) => Bound::Included(parse(v)?),
+        Bound::Excluded(v) => Bound::Excluded(parse(v)?),
+        Bound::Unbounded => Bound::Unbounded,
+    })
 }
 
 fn endpoint<'a>(
@@ -125,82 +111,118 @@ pub(super) fn compile(val: &Value, ctx: CompileContext<'_>) -> Result<Box<dyn Qu
     let Some(spec) = ctx.schema.field_spec(name) else {
         return Ok(Box::new(EmptyQuery));
     };
-    if matches!(
-        (options.lower, options.upper),
-        (Bound::Unbounded, Bound::Unbounded)
-    ) {
-        return Ok(apply_boost(
-            super::compile_exists(name, ctx.schema)?,
-            options.boost,
-        ));
-    }
-
-    // Parse typed values once, even for a mapped field with no index or
-    // column. A malformed value must fail before it can be negated.
-    let field = ctx.schema.field_handle(name);
-    let cache = ctx.fast_field_cache.filter(|_| spec.fast);
-    let query = match spec.kind {
-        FieldKind::Date => typed_range(
-            name,
-            spec,
-            field,
-            ctx.schema,
-            cache,
-            ctx.runtime_error,
-            options.convert(date_bound)?,
-            |lower, upper| CachedRangeBounds::Date { lower, upper },
-            |lower, upper| InvertedRangeBounds::Date { lower, upper },
-            Term::from_field_date,
-        )?,
-        FieldKind::I64 => typed_range(
-            name,
-            spec,
-            field,
-            ctx.schema,
-            cache,
-            ctx.runtime_error,
-            options.convert(|v, _| i64_bound(v))?,
-            |lower, upper| CachedRangeBounds::I64 { lower, upper },
-            |lower, upper| InvertedRangeBounds::I64 { lower, upper },
-            Term::from_field_i64,
-        )?,
-        FieldKind::F64 => typed_range(
-            name,
-            spec,
-            field,
-            ctx.schema,
-            cache,
-            ctx.runtime_error,
-            options.convert(|v, _| f64_bound(v))?,
-            |lower, upper| CachedRangeBounds::F64 { lower, upper },
-            |lower, upper| InvertedRangeBounds::F64 { lower, upper },
-            Term::from_field_f64,
-        )?,
-        FieldKind::Bool => return Err(boolean_range_error()),
-        FieldKind::Keyword | FieldKind::Text => {
-            let field = field.ok_or_else(|| super::unindexed_field(name))?;
-            let (lower, upper) = options
-                .convert(|v, boundary| build_range_bound_term(field, spec.kind, v, boundary))?;
-            Box::new(RangeQuery::new(lower, upper))
-        }
-    };
+    let query = compile_resolved(
+        spec,
+        ctx.schema.field_handle(name),
+        options.lower,
+        options.upper,
+        DateBounds::Structured,
+        ctx,
+    )?;
     Ok(apply_boost(query, options.boost))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn typed_range<T: Copy>(
-    name: &str,
+pub(super) enum DateBounds {
+    /// A date-only gt or lt excludes the entire day.
+    Structured,
+    /// Query strings keep start-of-day lower and end-of-day upper bounds
+    /// even when the endpoint itself is excluded.
+    QueryString,
+}
+
+pub(super) fn compile_resolved(
     spec: &FieldSpec,
     field: Option<Field>,
-    schema: &CompiledSchema,
-    cache: Option<&Arc<FastFieldCache>>,
-    runtime_error: &Arc<OnceLock<RuntimeQueryError>>,
+    lower: Bound<&Value>,
+    upper: Bound<&Value>,
+    date_bounds: DateBounds,
+    ctx: CompileContext<'_>,
+) -> Result<Box<dyn Query>> {
+    let name = &spec.index_path;
+    if matches!((lower, upper), (Bound::Unbounded, Bound::Unbounded)) {
+        return super::compile_exists(name, ctx.schema);
+    }
+
+    // Parse typed values before rejecting an unindexed field. A malformed
+    // value must fail before it can be negated.
+    match spec.kind {
+        FieldKind::Date => {
+            let (start, end) = match date_bounds {
+                DateBounds::Structured => (
+                    if matches!(lower, Bound::Excluded(_)) {
+                        DayBoundary::End
+                    } else {
+                        DayBoundary::Start
+                    },
+                    if matches!(upper, Bound::Excluded(_)) {
+                        DayBoundary::Start
+                    } else {
+                        DayBoundary::End
+                    },
+                ),
+                DateBounds::QueryString => (DayBoundary::Start, DayBoundary::End),
+            };
+            typed_range(
+                spec,
+                field,
+                ctx,
+                (
+                    convert(lower, |v| date_bound(v, start))?,
+                    convert(upper, |v| date_bound(v, end))?,
+                ),
+                |lower, upper| CachedRangeBounds::Date { lower, upper },
+                |lower, upper| InvertedRangeBounds::Date { lower, upper },
+                Term::from_field_date,
+            )
+        }
+        FieldKind::I64 => typed_range(
+            spec,
+            field,
+            ctx,
+            (convert(lower, i64_bound)?, convert(upper, i64_bound)?),
+            |lower, upper| CachedRangeBounds::I64 { lower, upper },
+            |lower, upper| InvertedRangeBounds::I64 { lower, upper },
+            Term::from_field_i64,
+        ),
+        FieldKind::F64 => typed_range(
+            spec,
+            field,
+            ctx,
+            (convert(lower, f64_bound)?, convert(upper, f64_bound)?),
+            |lower, upper| CachedRangeBounds::F64 { lower, upper },
+            |lower, upper| InvertedRangeBounds::F64 { lower, upper },
+            Term::from_field_f64,
+        ),
+        FieldKind::Bool => Err(boolean_range_error()),
+        FieldKind::Keyword | FieldKind::Text => {
+            let field = field.ok_or_else(|| super::unindexed_field(name))?;
+            let term = |v: &Value| {
+                let text = value_as_string(v).ok_or_else(|| {
+                    AppError::QueryShard(format!("invalid string range bound: {v}"))
+                })?;
+                Ok(Term::from_field_text(field, &text))
+            };
+            Ok(Box::new(RangeQuery::new(
+                convert(lower, term)?,
+                convert(upper, term)?,
+            )))
+        }
+    }
+}
+
+fn typed_range<T: Copy>(
+    spec: &FieldSpec,
+    field: Option<Field>,
+    ctx: CompileContext<'_>,
     (lower, upper): (Bound<T>, Bound<T>),
     cached: impl FnOnce(Bound<T>, Bound<T>) -> CachedRangeBounds,
     inverted: impl FnOnce(Bound<T>, Bound<T>) -> InvertedRangeBounds,
     term: impl Fn(Field, T) -> Term,
 ) -> Result<Box<dyn Query>> {
+    let name = &spec.index_path;
     let field = field.ok_or_else(|| super::unindexed_field(name))?;
+    let schema = ctx.schema;
+    let cache = ctx.fast_field_cache.filter(|_| spec.fast);
     if let Some(cache) = cache {
         return Ok(Box::new(CachedFastFieldRangeQuery::new(
             name,
@@ -219,137 +241,13 @@ fn typed_range<T: Copy>(
             &spec.source_path,
             exists_term,
             inverted(lower, upper),
-            Arc::clone(runtime_error),
+            Arc::clone(ctx.runtime_error),
         )));
     }
     Ok(Box::new(RangeQuery::new(
         lower.map(|v| term(field, v)),
         upper.map(|v| term(field, v)),
     )))
-}
-
-/// Compile a `query_string` range `[lower TO upper]` / `{lower TO upper}` on a
-/// resolved field, reusing the cached fast-field and lazy inverted-index paths
-/// while preserving `query_string`'s existing date-boundary semantics.
-pub(super) fn compile_qs_range(
-    spec: &FieldSpec,
-    handle: Field,
-    lower: Bound<&Value>,
-    upper: Bound<&Value>,
-    ctx: CompileContext<'_>,
-) -> Result<Box<dyn Query>> {
-    if matches!((lower, upper), (Bound::Unbounded, Bound::Unbounded)) {
-        return super::compile_exists(&spec.index_path, ctx.schema);
-    }
-    let map_pair = |parse: fn(&Value, DayBoundary) -> Result<DateTime>| -> Result<(Bound<DateTime>, Bound<DateTime>)> {
-        let lo = match lower {
-            Bound::Included(v) => Bound::Included(parse(v, DayBoundary::Start)?),
-            Bound::Excluded(v) => Bound::Excluded(parse(v, DayBoundary::Start)?),
-            Bound::Unbounded => Bound::Unbounded,
-        };
-        let hi = match upper {
-            Bound::Included(v) => Bound::Included(parse(v, DayBoundary::End)?),
-            Bound::Excluded(v) => Bound::Excluded(parse(v, DayBoundary::End)?),
-            Bound::Unbounded => Bound::Unbounded,
-        };
-        Ok((lo, hi))
-    };
-    let name = spec.index_path.as_str();
-    let cache = ctx.fast_field_cache.filter(|_| spec.fast);
-    match spec.kind {
-        FieldKind::Date => typed_range(
-            name,
-            spec,
-            Some(handle),
-            ctx.schema,
-            cache,
-            ctx.runtime_error,
-            map_pair(date_bound)?,
-            |lower, upper| CachedRangeBounds::Date { lower, upper },
-            |lower, upper| InvertedRangeBounds::Date { lower, upper },
-            Term::from_field_date,
-        ),
-        FieldKind::I64 => typed_range(
-            name,
-            spec,
-            Some(handle),
-            ctx.schema,
-            cache,
-            ctx.runtime_error,
-            (
-                match lower {
-                    Bound::Included(v) => Bound::Included(i64_bound(v)?),
-                    Bound::Excluded(v) => Bound::Excluded(i64_bound(v)?),
-                    Bound::Unbounded => Bound::Unbounded,
-                },
-                match upper {
-                    Bound::Included(v) => Bound::Included(i64_bound(v)?),
-                    Bound::Excluded(v) => Bound::Excluded(i64_bound(v)?),
-                    Bound::Unbounded => Bound::Unbounded,
-                },
-            ),
-            |lower, upper| CachedRangeBounds::I64 { lower, upper },
-            |lower, upper| InvertedRangeBounds::I64 { lower, upper },
-            Term::from_field_i64,
-        ),
-        FieldKind::F64 => typed_range(
-            name,
-            spec,
-            Some(handle),
-            ctx.schema,
-            cache,
-            ctx.runtime_error,
-            (
-                match lower {
-                    Bound::Included(v) => Bound::Included(f64_bound(v)?),
-                    Bound::Excluded(v) => Bound::Excluded(f64_bound(v)?),
-                    Bound::Unbounded => Bound::Unbounded,
-                },
-                match upper {
-                    Bound::Included(v) => Bound::Included(f64_bound(v)?),
-                    Bound::Excluded(v) => Bound::Excluded(f64_bound(v)?),
-                    Bound::Unbounded => Bound::Unbounded,
-                },
-            ),
-            |lower, upper| CachedRangeBounds::F64 { lower, upper },
-            |lower, upper| InvertedRangeBounds::F64 { lower, upper },
-            Term::from_field_f64,
-        ),
-        FieldKind::Bool => Err(boolean_range_error()),
-        FieldKind::Keyword | FieldKind::Text => {
-            let lo = match lower {
-                Bound::Included(v) => Bound::Included(build_range_bound_term(
-                    handle,
-                    spec.kind,
-                    v,
-                    DayBoundary::Start,
-                )?),
-                Bound::Excluded(v) => Bound::Excluded(build_range_bound_term(
-                    handle,
-                    spec.kind,
-                    v,
-                    DayBoundary::Start,
-                )?),
-                Bound::Unbounded => Bound::Unbounded,
-            };
-            let hi = match upper {
-                Bound::Included(v) => Bound::Included(build_range_bound_term(
-                    handle,
-                    spec.kind,
-                    v,
-                    DayBoundary::End,
-                )?),
-                Bound::Excluded(v) => Bound::Excluded(build_range_bound_term(
-                    handle,
-                    spec.kind,
-                    v,
-                    DayBoundary::End,
-                )?),
-                Bound::Unbounded => Bound::Unbounded,
-            };
-            Ok(Box::new(RangeQuery::new(lo, hi)))
-        }
-    }
 }
 
 // Integer-valued JSON floats are accepted by existing clients. Avoid
@@ -369,40 +267,21 @@ fn fits_integer(v: &Value) -> bool {
 fn date_bound(v: &Value, boundary: DayBoundary) -> Result<DateTime> {
     parse_date_at(v, boundary)
         .filter(|_| fits_integer(v))
-        .ok_or_else(|| AppError::Invalid(format!("invalid date range bound: {v}")))
+        .ok_or_else(|| AppError::QueryShard(format!("invalid date range bound: {v}")))
 }
 
 fn i64_bound(v: &Value) -> Result<i64> {
     value_as_i64(v)
         .filter(|_| fits_integer(v))
-        .ok_or_else(|| AppError::Invalid(format!("invalid i64 range bound: {v}")))
+        .ok_or_else(|| AppError::QueryShard(format!("invalid i64 range bound: {v}")))
 }
 
 fn f64_bound(v: &Value) -> Result<f64> {
-    value_as_f64(v).ok_or_else(|| AppError::Invalid(format!("invalid f64 range bound: {v}")))
+    value_as_f64(v).ok_or_else(|| AppError::QueryShard(format!("invalid f64 range bound: {v}")))
 }
 
 fn boolean_range_error() -> AppError {
-    AppError::Invalid("range not supported on boolean field".into())
-}
-
-pub(super) fn build_range_bound_term(
-    field: Field,
-    kind: FieldKind,
-    val: &Value,
-    boundary: DayBoundary,
-) -> Result<Term> {
-    match kind {
-        FieldKind::I64 => Ok(Term::from_field_i64(field, i64_bound(val)?)),
-        FieldKind::F64 => Ok(Term::from_field_f64(field, f64_bound(val)?)),
-        FieldKind::Date => Ok(Term::from_field_date(field, date_bound(val, boundary)?)),
-        FieldKind::Keyword | FieldKind::Text => {
-            let s = value_as_string(val)
-                .ok_or_else(|| AppError::Invalid(format!("invalid string range bound: {val}")))?;
-            Ok(Term::from_field_text(field, &s))
-        }
-        FieldKind::Bool => Err(boolean_range_error()),
-    }
+    AppError::QueryShard("range not supported on boolean field".into())
 }
 
 #[cfg(test)]
@@ -488,6 +367,49 @@ mod tests {
         let raw = json!({"query_string": {"query": "rank:[1 TO 2]"}});
         let compiled = compile_es_query(&raw, &schema, &index).unwrap();
         assert_eq!(searcher.search(&*compiled.query, &Count).unwrap(), 2);
+    }
+
+    #[test]
+    fn exclusive_date_only_bounds_keep_their_query_specific_rounding() {
+        let mapping = json!({"properties":{"day":{"type":"date"},"inverted":{"type":"date","doc_values":false}}});
+        let schema = CompiledSchema::from_es_definition(None, Some(&mapping)).unwrap();
+        let index = Index::create_in_ram(schema.tantivy_schema.clone());
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        let noon = "2024-01-01T12:00:00Z";
+        writer
+            .add_document(
+                schema
+                    .build_document("noon", &json!({"day":noon,"inverted":noon}))
+                    .unwrap(),
+            )
+            .unwrap();
+        writer.commit().unwrap();
+        let searcher = index.reader().unwrap().searcher();
+        let cache = Arc::new(FastFieldCache::new());
+        for field in ["day", "inverted"] {
+            for (query, expected) in [
+                (json!({"range":{(field):{"gt":"2024-01-01"}}}), 0),
+                (json!({"range":{(field):{"lt":"2024-01-01"}}}), 0),
+                (
+                    json!({"query_string":{"query":format!("{field}:{{2024-01-01 TO *}}")}}),
+                    1,
+                ),
+                (
+                    json!({"query_string":{"query":format!("{field}:{{* TO 2024-01-01}}")}}),
+                    1,
+                ),
+            ] {
+                for cache in [None, Some(Arc::clone(&cache))] {
+                    let compiled =
+                        compile_es_query_with_cache(&query, &schema, &index, cache).unwrap();
+                    assert_eq!(
+                        searcher.search(&*compiled.query, &Count).unwrap(),
+                        expected,
+                        "{query}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
