@@ -1785,6 +1785,7 @@ pub(super) fn hydrate_hit(
     let (filtered_source, highlight) = match (hl_req, hl_spec) {
         (Some(req), Some(spec)) => {
             let source = serde_json::from_str(raw_source).map_err(source_error)?;
+            spec.prepare_weights(req, searcher, schema)?;
             let highlight = req.highlight_source(&source, spec);
             (source_filter.apply(source), highlight)
         }

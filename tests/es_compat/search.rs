@@ -1,5 +1,57 @@
 use super::*;
 
+#[tokio::test]
+async fn highlighting_prefers_rare_terms_per_index_without_changing_hit_scores() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    let text = format!(
+        "Revenue revenue revenue. {} Cerebras.",
+        "neutral ".repeat(15)
+    );
+    for (index, common) in [("reports", "revenue"), ("other", "cerebras")] {
+        request_ok(
+            &app,
+            Method::PUT,
+            &format!("/{index}"),
+            Some(json!({"mappings":{"properties":{"body":{"type":"text"}}}})),
+        )
+        .await;
+        let payload = format!(
+            "{{\"index\":{{\"_id\":\"target\"}}}}\n{{\"body\":\"{text}\"}}\n{{\"index\":{{\"_id\":\"other\"}}}}\n{{\"body\":\"{common}\"}}\n"
+        );
+        let (_, bulk) = send_raw(
+            &app,
+            Method::POST,
+            &format!("/{index}/_bulk?refresh=true"),
+            &payload,
+        )
+        .await;
+        assert_eq!(bulk["errors"], false, "{bulk}");
+    }
+    let mut query =
+        json!({"query":{"query_string":{"default_field":"body","query":"revenue OR Cerebras"}}});
+    let original = request_ok(&app, Method::POST, "/_search", Some(query.clone())).await;
+    query["highlight"] = json!({"fields":{"body":{"fragment_size":56,"number_of_fragments":1}}});
+    let mut weighted = request_ok(&app, Method::POST, "/_search", Some(query)).await;
+    let mut checked = 0;
+    for hit in weighted["hits"]["hits"].as_array_mut().unwrap() {
+        let fragments = hit.as_object_mut().unwrap().remove("highlight").unwrap();
+        if hit["_id"] == "target" {
+            let expected = if hit["_index"] == "reports" {
+                "<em>Cerebras</em>"
+            } else {
+                "<em>Revenue</em>"
+            };
+            let fragment = fragments["body"][0].as_str().unwrap();
+            assert!(fragment.contains(expected), "{fragment}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 2);
+    assert_eq!(original["hits"], weighted["hits"]);
+    engine.shutdown().await;
+}
+
 pub(super) async fn seed(app: &axum::Router, name: &str) {
     let mapping = json!({"mappings":{"properties":{
         "body":{"type":"text"}, "company_id":{"type":"long"},

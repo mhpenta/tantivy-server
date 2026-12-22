@@ -42,6 +42,10 @@ The schema stores `_id` as an exact, sortable string and `_source` as JSON. The 
 
 The query compiler resolves fields against each index's schema. The custom `intervals` query uses token positions for ordered phrases and proximity matches. Highlighting reads the original text before source filtering, so a response can include a highlighted passage while omitting the full text from `_source`.
 
+Highlight selection is independent of BM25 document scoring. For a text field with multiple literal terms or phrases, each candidate passage earns `1 / (1 + doc_freq)^RARITY_EXPONENT` once per distinct matched word. The highlighter looks up document frequencies for that field in the same index snapshot used for the search. A single term, a single phrase, or a field with prefix or wildcard patterns skips rarity weighting. Ties favor more complete exact phrases, then more matching tokens, then earlier passages. The selected fragments appear in reading order.
+
+The Rust constant `RARITY_EXPONENT` in `src/engine/highlight.rs` defaults to `1.0`. Setting it to `0.5` softens the preference for rare words. At `0.0`, each distinct matched word carries equal weight.
+
 ## Module layout
 
 | Module | Responsibility |

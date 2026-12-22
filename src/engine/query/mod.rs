@@ -55,6 +55,8 @@ pub struct HighlightSpec {
     pub wildcards: BTreeMap<String, Vec<String>>,
     /// Phrases (with optional slop / trailing prefix) per field.
     pub phrases: BTreeMap<String, Vec<HighlightPhrase>>,
+    /// Filled only when this pinned query actually produces highlighted hits.
+    pub(super) weights: OnceLock<super::highlight::HighlightWeights>,
 }
 
 impl HighlightSpec {

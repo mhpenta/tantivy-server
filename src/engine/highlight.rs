@@ -1,15 +1,95 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use serde::Deserialize;
 use serde_json::Value;
 
 use tantivy::tokenizer::{TokenStream, Tokenizer};
+use tantivy::{Searcher, Term};
 
 use crate::engine::query::{HighlightPhrase, HighlightSpec};
+use crate::engine::schema::{CompiledSchema, FieldKind};
 use crate::engine::tokenizer::Uax29Tokenizer;
 use crate::error::{AppError, Result};
+
+// 1 gives Quickwit's 1 / (1 + df). Lower toward 0 to soften the preference
+// for rare words without changing document scores or the set of matches.
+const RARITY_EXPONENT: f64 = 1.0;
+
+type TermWeights = BTreeMap<String, f64>;
+pub(super) type HighlightWeights = BTreeMap<String, OnceLock<TermWeights>>;
+
+impl HighlightSpec {
+    // Separate cells allow inner_hits and top_hits to request different fields.
+    pub(super) fn prepare_weights(
+        &self,
+        req: &HighlightRequest,
+        searcher: &Searcher,
+        schema: &CompiledSchema,
+    ) -> Result<()> {
+        let fields = self.weights.get_or_init(|| {
+            self.terms
+                .keys()
+                .chain(self.phrases.keys())
+                .map(|name| (name.clone(), OnceLock::new()))
+                .collect()
+        });
+        for name in req.fields.keys() {
+            let Some(cell) = fields.get(name) else {
+                continue;
+            };
+            if cell.get().is_some() {
+                continue;
+            }
+            let weights = self.term_weights(name, searcher, schema)?;
+            // Concurrent hits can compute identical weights on the same snapshot.
+            let _ = cell.set(weights);
+        }
+        Ok(())
+    }
+
+    fn term_weights(
+        &self,
+        name: &str,
+        searcher: &Searcher,
+        schema: &CompiledSchema,
+    ) -> Result<TermWeights> {
+        let mut weights = TermWeights::new();
+        let Some(field) = schema.field_handle(name) else {
+            return Ok(weights);
+        };
+        let phrases = self.phrases.get(name).map_or(&[][..], Vec::as_slice);
+        // Patterns have no single posting list. Avoid expanding them or giving
+        // unknown matches an arbitrary advantage over literal terms.
+        if !schema
+            .field_spec(name)
+            .is_some_and(|s| s.indexed && s.kind == FieldKind::Text)
+            || self.prefixes.contains_key(name)
+            || self.wildcards.contains_key(name)
+            || phrases.iter().any(|p| p.last_is_prefix)
+        {
+            return Ok(weights);
+        }
+        let terms = self.terms.get(name);
+        if terms.map_or(0, |terms| terms.len()) + phrases.len() < 2 {
+            return Ok(weights);
+        }
+        for word in terms
+            .into_iter()
+            .flatten()
+            .chain(phrases.iter().flat_map(|p| &p.terms))
+        {
+            weights.insert(word.clone(), 0.0);
+        }
+        for (word, weight) in &mut weights {
+            let df = searcher.doc_freq(&Term::from_field_text(field, word))?;
+            *weight = (1.0 + df as f64).powf(-RARITY_EXPONENT);
+        }
+        Ok(weights)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundaryScanner {
@@ -235,10 +315,26 @@ fn extract_source_string<'a>(source: &'a Value, path: &str) -> Option<Cow<'a, st
     }
 }
 
-#[derive(Debug, Clone)]
-struct Span {
+struct Span<'a> {
     start: usize,
     end: usize,
+    term: Option<&'a str>,
+    phrase_end: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TokenMatch {
+    matched: bool,
+    // End byte of a complete exact phrase starting here, or zero.
+    phrase_end: usize,
+}
+
+struct Fragment {
+    start: usize,
+    end: usize,
+    coverage: f64,
+    exact_phrases: usize,
+    count: usize,
 }
 
 struct TokSpan {
@@ -279,7 +375,14 @@ fn highlight_text(
     }
 
     // Collect matched token byte spans using the exact UAX #29 tokenizer used at index time.
-    let mut matches: Vec<Span> = Vec::new();
+    let weights = spec
+        .weights
+        .get()
+        .and_then(|fields| fields.get(field))
+        .and_then(OnceLock::get)
+        .filter(|w| !w.is_empty());
+    let matched_term = |word: &str| weights?.get_key_value(word).map(|(term, _)| term.as_str());
+    let mut matches = Vec::new();
     let mut tok = Uax29Tokenizer;
 
     if let Some(phrases) = field_phrases.filter(|p| !p.is_empty()) {
@@ -297,13 +400,13 @@ fn highlight_text(
         if tokens.is_empty() {
             return Vec::new();
         }
-        let mut marked = vec![false; tokens.len()];
+        let mut marked = vec![TokenMatch::default(); tokens.len()];
 
         // 1. Standalone terms, prefixes, and wildcards (e.g. from non-phrase clauses in a bool/OR query).
         if field_terms.is_some() || field_prefixes.is_some() || field_wildcards.is_some() {
             for (idx, tk) in tokens.iter().enumerate() {
                 if is_matched_word(&tk.lower, field_terms, field_prefixes, field_wildcards) {
-                    marked[idx] = true;
+                    marked[idx].matched = true;
                 }
             }
         }
@@ -313,11 +416,13 @@ fn highlight_text(
             mark_phrase_matches(&tokens, phrase, &mut marked);
         }
 
-        for (idx, is_hit) in marked.into_iter().enumerate() {
-            if is_hit {
+        for (idx, mark) in marked.into_iter().enumerate() {
+            if mark.matched {
                 matches.push(Span {
                     start: tokens[idx].start,
                     end: tokens[idx].end,
+                    term: matched_term(&tokens[idx].lower),
+                    phrase_end: mark.phrase_end,
                 });
             }
         }
@@ -339,6 +444,8 @@ fn highlight_text(
                 matches.push(Span {
                     start: t.offset_from,
                     end: t.offset_to,
+                    term: matched_term(&word),
+                    phrase_end: 0,
                 });
             }
         }
@@ -348,8 +455,10 @@ fn highlight_text(
         return Vec::new();
     }
 
-    // Build non-overlapping candidate windows centered on match clusters, scored by match count.
-    let mut windows: Vec<(usize, usize, usize)> = Vec::new(); // (start_byte, end_byte, score)
+    // Count each distinct term once. Repeated mentions break ties instead of
+    // drowning out a passage that covers more of the query.
+    let mut windows = Vec::new();
+    let mut distinct = BTreeSet::new();
     let mut i = 0usize;
     while i < matches.len() {
         let anchor = &matches[i];
@@ -359,27 +468,49 @@ fn highlight_text(
 
         let (win_start, win_end) = snap_boundaries(text, raw_start, raw_end, cfg);
 
-        // Count matches inside [win_start, win_end] and advance past covered matches.
-        let mut count = 0usize;
+        distinct.clear();
+        let mut window = Fragment {
+            start: win_start,
+            end: win_end,
+            coverage: 0.0,
+            exact_phrases: 0,
+            count: 0,
+        };
         let mut j = i;
         while j < matches.len() && matches[j].start < win_end {
-            if matches[j].start >= win_start && matches[j].end <= win_end {
-                count += 1;
+            let hit = &matches[j];
+            if hit.start >= win_start && hit.end <= win_end {
+                window.count += 1;
+                if let Some(term) = hit.term {
+                    distinct.insert(term);
+                }
+                if hit.phrase_end != 0 && hit.phrase_end <= win_end {
+                    window.exact_phrases += 1;
+                }
             }
             j += 1;
         }
-        windows.push((win_start, win_end, count.max(1)));
+        if let Some(weights) = weights {
+            // Sorted summation keeps ties independent of word order.
+            window.coverage = distinct.iter().map(|term| weights[*term]).sum();
+        }
+        windows.push(window);
         i = j.max(i + 1);
     }
 
-    // Pick top N windows by match count (tie-break by document order), then sort selected in order.
-    windows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    windows.sort_by(|a, b| {
+        b.coverage
+            .total_cmp(&a.coverage)
+            .then_with(|| b.exact_phrases.cmp(&a.exact_phrases))
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| a.start.cmp(&b.start))
+    });
     windows.truncate(cfg.number_of_fragments);
-    windows.sort_by_key(|w| w.0);
+    windows.sort_by_key(|w| w.start);
 
     let mut fragments = Vec::with_capacity(windows.len());
-    for (ws, we, _) in windows {
-        let frag = render_fragment(text, ws, we, &matches, cfg);
+    for window in windows {
+        let frag = render_fragment(text, window.start, window.end, &matches, cfg);
         let trimmed = frag.trim();
         if !trimmed.is_empty() {
             fragments.push(trimmed.to_string());
@@ -388,7 +519,7 @@ fn highlight_text(
     fragments
 }
 
-fn mark_phrase_matches(tokens: &[TokSpan], phrase: &HighlightPhrase, marked: &mut [bool]) {
+fn mark_phrase_matches(tokens: &[TokSpan], phrase: &HighlightPhrase, marked: &mut [TokenMatch]) {
     let m = phrase.terms.len();
     if m == 0 || tokens.len() < m {
         return;
@@ -413,8 +544,12 @@ fn mark_phrase_matches(tokens: &[TokSpan], phrase: &HighlightPhrase, marked: &mu
                 }
             }
             if ok {
-                for j in 0..m {
-                    marked[start + j] = true;
+                if !phrase.last_is_prefix {
+                    marked[start].phrase_end =
+                        marked[start].phrase_end.max(tokens[start + m - 1].end);
+                }
+                for mark in &mut marked[start..start + m] {
+                    mark.matched = true;
                 }
             }
         }
@@ -449,8 +584,11 @@ fn mark_phrase_matches(tokens: &[TokSpan], phrase: &HighlightPhrase, marked: &mu
         }
 
         if matched_all {
+            if gaps_used == 0 && !phrase.last_is_prefix {
+                marked[start].phrase_end = marked[start].phrase_end.max(tokens[start + m - 1].end);
+            }
             for &p in &positions {
-                marked[p] = true;
+                marked[p].matched = true;
             }
         }
     }
@@ -469,8 +607,8 @@ fn mark_phrase_matches(tokens: &[TokSpan], phrase: &HighlightPhrase, marked: &mu
                 let max_p0 = (p1 + max_span).min(tokens.len().saturating_sub(1));
                 for p0 in (p1 + 1)..=max_p0 {
                     if term_matches(&tokens[p0].lower, 0) {
-                        marked[p1] = true;
-                        marked[p0] = true;
+                        marked[p1].matched = true;
+                        marked[p0].matched = true;
                     }
                 }
             }
@@ -507,7 +645,7 @@ fn mark_phrase_matches(tokens: &[TokSpan], phrase: &HighlightPhrase, marked: &mu
                     }
                     if gaps + 2 * inversions <= phrase.slop {
                         for &p in &chosen {
-                            marked[p] = true;
+                            marked[p].matched = true;
                         }
                     }
                 }
@@ -783,6 +921,32 @@ mod tests {
         assert!(!wildcard_matches("??", "猫"));
         assert!(wildcard_matches("***", ""));
         assert!(!wildcard_matches("*月", "月曜"));
+    }
+
+    #[test]
+    fn fragment_coverage_then_phrase_then_repetition() {
+        let mut spec = HighlightSpec::default();
+        for word in ["gross", "margin"] {
+            spec.add_term("body", word.into());
+        }
+        spec.add_phrase("body", vec!["gross".into(), "margin".into()], 0, false);
+        let weights = TermWeights::from([("gross".into(), 0.25), ("margin".into(), 0.25)]);
+        spec.weights
+            .set(BTreeMap::from([("body".into(), OnceLock::from(weights))]))
+            .unwrap();
+        let req = HighlightRequest::from_es_value(&json!({
+            "fields":{"body":{"fragment_size":60,"number_of_fragments":1}}
+        }))
+        .unwrap();
+        let best = |a: &str, b: &str| {
+            let text = format!("{a} {} {b}", "neutral ".repeat(16));
+            req.highlight_source(&json!({"body":text}), &spec).unwrap()["body"][0].clone()
+        };
+        assert!(best("gross gross gross", "margin and gross").contains("<em>margin</em>"));
+        assert!(best("margin and gross gross", "gross margin")
+            .contains("<em>gross</em> <em>margin</em>"));
+        assert!(best("margin", "gross gross").contains("<em>gross</em>"));
+        assert!(best("margin", "gross").contains("<em>margin</em>"));
     }
 
     #[test]
