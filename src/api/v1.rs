@@ -9,8 +9,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::bulk::record_bulk_operation;
-use super::json::{AppJson, DefaultJson};
-use crate::api::{decode_path_segment, write_result_label, SharedState};
+use super::document::{DeleteByQuery, DeleteParams};
+use super::json::{AppJson, DefaultJson, EsQuery};
+use crate::api::{write_result_label, SharedState};
 use crate::engine::index::{BulkAction, BulkItemResult, IndexInfo, IndexStatus};
 use crate::engine::writer::RefreshPolicy;
 use crate::engine::{
@@ -107,10 +108,9 @@ pub async fn create_document(
 
 pub async fn put_document(
     State(state): State<SharedState>,
-    Path((index, raw_id)): Path<(String, String)>,
+    Path((index, id)): Path<(String, String)>,
     AppJson(source): AppJson<Value>,
 ) -> Result<(StatusCode, Json<V1WriteResponse>)> {
-    let id = decode_path_segment(&raw_id);
     write_document(state, index, id, source).await
 }
 
@@ -144,9 +144,8 @@ async fn write_document(
 
 pub async fn get_document(
     State(state): State<SharedState>,
-    Path((index, raw_id)): Path<(String, String)>,
+    Path((index, id)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
-    let id = decode_path_segment(&raw_id);
     let read = state.engine.get_document(&index, id).await?;
     let id = read.id;
     let Some(doc) = read.source else {
@@ -169,10 +168,9 @@ pub(super) struct V1UpdateRequest {
 
 pub async fn update_document(
     State(state): State<SharedState>,
-    Path((index, raw_id)): Path<(String, String)>,
+    Path((index, id)): Path<(String, String)>,
     AppJson(req): AppJson<V1UpdateRequest>,
 ) -> Result<Json<V1WriteResponse>> {
-    let id = decode_path_segment(&raw_id);
     if !req.doc.is_object() {
         return Err(AppError::Invalid("doc must be a JSON object".into()));
     }
@@ -194,9 +192,8 @@ pub async fn update_document(
 
 pub async fn delete_document(
     State(state): State<SharedState>,
-    Path((index, raw_id)): Path<(String, String)>,
+    Path((index, id)): Path<(String, String)>,
 ) -> Result<Json<V1WriteResponse>> {
-    let id = decode_path_segment(&raw_id);
     let write = state
         .engine
         .write_document(&index, BulkAction::Delete { id }, RefreshPolicy::WaitFor)
@@ -207,23 +204,14 @@ pub async fn delete_document(
     Ok(Json(V1WriteResponse::new(index, write)))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct V1DeleteByQueryRequest {
-    query: Value,
-}
-
 pub async fn delete_by_query(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-    AppJson(req): AppJson<V1DeleteByQueryRequest>,
+    EsQuery(params): EsQuery<DeleteParams>,
+    AppJson(req): AppJson<DeleteByQuery>,
 ) -> Result<Json<Value>> {
     let started = Instant::now();
-    let deleted = state
-        .engine
-        .delete_by_query(&index, &req.query, RefreshPolicy::WaitFor)
-        .await?
-        .deleted;
+    let deleted = req.execute(&state.engine, &index, params).await?.deleted;
     if deleted > 0 {
         state
             .metrics

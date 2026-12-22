@@ -236,6 +236,14 @@ pub(in crate::engine::query) fn compile_function_score(
     // Unknown options take precedence over inner query errors, then scalar validation.
     let input = FunctionScoreInput::try_from(val)?;
     let inner: Box<dyn Query> = match input.query {
+        // A threshold inside bool.filter or must_not needs term frequencies
+        // without contributing any terms to the outer highlight request.
+        Some(q) if mode == ClauseMode::Filter && input.min_score.is_some() => compile_clause(
+            q,
+            ClauseMode::Scoring.standalone(),
+            &mut HighlightSpec::default(),
+            ctx,
+        )?,
         Some(q) => compile_clause(q, mode.standalone(), hl, ctx)?,
         None => Box::new(AllQuery),
     };

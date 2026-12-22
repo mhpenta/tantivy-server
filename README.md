@@ -1,29 +1,28 @@
 # tantivy-server
 
-A single-binary, single-node Elasticsearch v8-compatible HTTP search server built in Rust on [Tantivy](https://github.com/quickwit-oss/tantivy).
+A single-binary, single-node search server written in Rust on top of [Tantivy](https://github.com/quickwit-oss/tantivy). It exposes a subset of the Elasticsearch v8 HTTP API alongside a native `/v1` API.
 
-> Unofficial project built on Tantivy; not affiliated with Quickwit or Elastic.
+> Independent project; not affiliated with Quickwit or Elastic.
 
-## Features
+## What It Supports
 
-- **Elasticsearch v8 HTTP API** — Index management, aliases, CRUD, `_bulk`, `_search`, `_msearch`, `_count`, `_delete_by_query`, scroll, and a native `/v1` API.
-- **Search & Query DSL** — Full-text, phrase, prefix, wildcard, range, `bool`, `query_string`, `function_score`, and positional `intervals`.
-- **Sorting, pagination & highlighting** — Multi-field sort, `from`/`size`, `search_after`, `scroll`, field `collapse` with `inner_hits`, and boundary-aware highlighting.
-- **Aggregations** — `terms`, `cardinality`, `histogram`, `date_histogram`, `range`, `filter`, `top_hits`, and numeric metrics.
-- **High-throughput indexing** — Async group-commit writers coalesce concurrent writes per index.
-- **Snapshots & operations** — Incremental snapshots and restore (`file://`, `gs://`, `s3://`), scheduled backups, API-key/Bearer auth, CORS, gzip, and Prometheus `/_metrics`.
+- **Indexes & writes:** Index lifecycle, unfiltered aliases, document CRUD, `_bulk`, and `_delete_by_query` (with optional `max_docs`). Concurrent writes per index are batched into group commits.
+- **Queries:** `_search` and `_count` with full-text, phrase, prefix, wildcard, range, `bool`, `query_string`, `function_score`, `post_filter`, and positional `intervals`.
+- **Results & pagination:** Multi-field sorting, `from`/`size`, `search_after`, `scroll`, field `collapse` with `inner_hits`, `_source` filtering, and passage highlighting.
+- **Aggregations:** `terms`, `cardinality`, `histogram`, `date_histogram`, `range`, `filter`, `top_hits`, and numeric metrics.
+- **Operations:** API key and Bearer auth, CORS, gzip, health checks (`/_live`, `/_ready`), and Prometheus metrics (`/_metrics`).
 
-See [docs/architecture.md](docs/architecture.md) for design notes and module layout.
+See [API compatibility and limits](docs/architecture.md#api-compatibility-and-limits) for full details, including [upgrade notes for older aliases](docs/architecture.md#aliases-and-delete-by-query).
 
 ## Quick Start
 
 ```bash
 cargo build --release
 cp config.example.yaml config.yaml
-./target/release/tantivy-server --config config.yaml
+TANTIVY_SERVER_HOST=127.0.0.1 ./target/release/tantivy-server --config config.yaml
 ```
 
-Override settings via `TANTIVY_SERVER_<SECTION>_<KEY>` environment variables (see [config.example.yaml](config.example.yaml)).
+By default, [config.example.yaml](config.example.yaml) listens on port `9200` with auth disabled; setting `TANTIVY_SERVER_HOST=127.0.0.1` keeps it bound to localhost. See [src/config.rs](src/config.rs) for supported environment variable overrides.
 
 ## Testing
 
@@ -33,4 +32,4 @@ cargo test
 
 ## License
 
-Apache-2.0
+[Apache License 2.0](LICENSE)

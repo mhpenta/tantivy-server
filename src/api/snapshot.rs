@@ -4,7 +4,7 @@ use axum::Json;
 use serde::Serialize;
 
 use super::json::DefaultJson;
-use crate::api::{decode_path_segment, SharedState};
+use crate::api::SharedState;
 use crate::backup::{RestoreRequest, SnapshotRequest, SnapshotStatus, SnapshotSummary};
 use crate::error::{AppError, Result};
 
@@ -36,10 +36,9 @@ pub async fn list_snapshots(State(state): State<SharedState>) -> Result<Json<Sna
 
 pub async fn create_snapshot(
     State(state): State<SharedState>,
-    Path(snapshot): Path<String>,
+    Path(name): Path<String>,
     DefaultJson(req): DefaultJson<SnapshotRequest>,
 ) -> Result<(StatusCode, Json<Accepted>)> {
-    let name = decode_path_segment(&snapshot);
     let mgr = require_snapshots(&state)?;
     mgr.start_snapshot(&name, req).await?;
     let escaped = percent_encoding::utf8_percent_encode(
@@ -59,9 +58,8 @@ pub async fn create_snapshot(
 
 pub async fn snapshot_status(
     State(state): State<SharedState>,
-    Path(snapshot): Path<String>,
+    Path(name): Path<String>,
 ) -> Result<Json<SnapshotStatus>> {
-    let name = decode_path_segment(&snapshot);
     let mgr = require_snapshots(&state)?;
     let status = mgr.snapshot_status(&name).await?;
     Ok(Json(status))
@@ -69,10 +67,9 @@ pub async fn snapshot_status(
 
 pub async fn restore_snapshot(
     State(state): State<SharedState>,
-    Path(snapshot): Path<String>,
+    Path(name): Path<String>,
     DefaultJson(req): DefaultJson<RestoreRequest>,
 ) -> Result<Json<Accepted>> {
-    let name = decode_path_segment(&snapshot);
     let mgr = require_snapshots(&state)?;
     mgr.restore_snapshot(&name, req).await?;
     Ok(Json(Accepted {

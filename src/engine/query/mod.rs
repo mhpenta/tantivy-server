@@ -5,6 +5,7 @@ pub mod function_score;
 pub mod intervals;
 mod options;
 pub mod phrase_prefix;
+mod post_filter;
 pub mod query_string;
 mod range;
 pub mod seek_union;

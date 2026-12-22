@@ -46,8 +46,14 @@ pub struct CreateIndexRequest {
     pub aliases: Option<Map<String, Value>>,
 }
 
+// The registry persists only membership. Never accept a filter (or other
+// alias option) that would silently turn into an unrestricted alias.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AliasOptions {}
+
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum AliasOp {
     Add { index: String, alias: String },
     Remove { index: String, alias: String },
@@ -203,11 +209,18 @@ impl Engine {
         name: &str,
         req: CreateIndexRequest,
     ) -> Result<Arc<ManagedIndex>> {
-        let initial_aliases: Vec<String> = req
-            .aliases
-            .as_ref()
-            .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default();
+        let mut initial_aliases = Vec::new();
+        for (alias, options) in req.aliases.unwrap_or_default() {
+            if !options.is_object() {
+                return Err(AppError::Invalid(format!(
+                    "alias '{alias}' options must be an object"
+                )));
+            }
+            AliasOptions::deserialize(options).map_err(|err| {
+                AppError::Invalid(format!("invalid options for alias '{alias}': {err}"))
+            })?;
+            initial_aliases.push(alias);
+        }
         {
             let registry = self.catalog.registry.blocking_read();
             let indexes = &registry.indexes;

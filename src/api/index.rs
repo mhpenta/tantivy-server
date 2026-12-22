@@ -3,9 +3,9 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde_json::{json, Map, Value};
 
-use super::json::{DefaultJson, EsJson};
+use super::json::{DefaultJson, EsJson, EsQuery};
 use crate::api::{split_index_names, SharedState};
-use crate::engine::{AliasOp, CreateIndexRequest};
+use crate::engine::{AliasOp, AliasOptions, CreateIndexRequest};
 use crate::error::Result;
 
 pub async fn create_index(
@@ -163,6 +163,8 @@ pub async fn head_index_alias(
 pub async fn put_index_alias(
     State(state): State<SharedState>,
     Path((index, alias)): Path<(String, String)>,
+    _: EsQuery<AliasOptions>,
+    _: DefaultJson<AliasOptions>,
 ) -> Result<Json<Value>> {
     state
         .engine
@@ -183,12 +185,14 @@ pub async fn delete_index_alias(
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct AliasActions {
     actions: Vec<AliasOp>,
 }
 
 pub async fn update_aliases(
     State(state): State<SharedState>,
+    _: EsQuery<AliasOptions>,
     EsJson(body): EsJson<AliasActions>,
 ) -> Result<Json<Value>> {
     state.engine.update_aliases(body.actions).await?;

@@ -302,6 +302,37 @@ async fn buffered_query_deletes_respect_writer_order() {
 }
 
 #[tokio::test]
+async fn scored_deletes_see_pending_writes_and_preserve_later_replacements() {
+    use RefreshPolicy::{None as Buffered, WaitFor};
+    let (_dir, e) = fixture().await;
+    let idx = e.get_index("one").await.unwrap();
+    idx.put_document("keep", json!({"a":1}), true, Buffered)
+        .await
+        .unwrap();
+    idx.put_document("replace", json!({"a":3}), true, Buffered)
+        .await
+        .unwrap();
+    let query = json!({"function_score":{
+        "field_value_factor":{"field":"a"}, "boost_mode":"replace", "min_score":2
+    }});
+    assert_eq!(idx.delete_by_query(&query, Buffered).await.unwrap(), 1);
+    assert!(idx
+        .put_document("replace", json!({"a":5}), true, WaitFor)
+        .await
+        .unwrap());
+    assert_eq!(idx.count(None).await.unwrap(), 2);
+    assert_eq!(
+        idx.get_document("replace").await.unwrap(),
+        Some(json!({"a":5}))
+    );
+    assert_eq!(
+        idx.get_document("keep").await.unwrap(),
+        Some(json!({"a":1}))
+    );
+    e.shutdown().await;
+}
+
+#[tokio::test]
 async fn global_date_buckets_and_sorted_top_hits_use_all_shards() {
     let (_dir, e) = fixture().await;
     for (name, day, n) in [("one", "2024-01-01", 1), ("two", "2024-01-03", 2)] {

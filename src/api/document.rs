@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::time::Instant;
 
 use axum::body::Bytes;
@@ -9,10 +10,12 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::bulk::{record_bulk_operation, EsBulkItem};
-use super::json::EsJson;
-use crate::api::{decode_path_segment, write_result_label, SharedState};
+use super::json::{EsJson, EsQuery};
+use crate::api::{write_result_label, SharedState};
 use crate::engine::writer::RefreshPolicy;
-use crate::engine::{index::BulkAction, BulkRequest, WriteOutcome, WriteResult};
+use crate::engine::{
+    index::BulkAction, BulkRequest, DeleteByQueryResult, Engine, WriteOutcome, WriteResult,
+};
 use crate::error::{AppError, Result};
 
 #[derive(Debug, Deserialize, Default)]
@@ -73,11 +76,10 @@ pub async fn create_auto_id(
 
 pub async fn put_document(
     State(state): State<SharedState>,
-    Path((index, raw_id)): Path<(String, String)>,
+    Path((index, id)): Path<(String, String)>,
     Query(q): Query<RefreshQuery>,
     Json(source): Json<Value>,
 ) -> Result<(StatusCode, Json<EsWriteResponse>)> {
-    let id = decode_path_segment(&raw_id);
     let refresh = q.policy()?;
     let write = state
         .engine
@@ -94,11 +96,10 @@ pub async fn put_document(
 
 pub async fn create_document(
     State(state): State<SharedState>,
-    Path((index, raw_id)): Path<(String, String)>,
+    Path((index, id)): Path<(String, String)>,
     Query(q): Query<RefreshQuery>,
     Json(source): Json<Value>,
 ) -> Result<(StatusCode, Json<EsWriteResponse>)> {
-    let id = decode_path_segment(&raw_id);
     let refresh = q.policy()?;
     let write = state
         .engine
@@ -110,9 +111,8 @@ pub async fn create_document(
 
 pub async fn get_document(
     State(state): State<SharedState>,
-    Path((index, raw_id)): Path<(String, String)>,
+    Path((index, id)): Path<(String, String)>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let id = decode_path_segment(&raw_id);
     let read = state.engine.get_document(&index, id).await?;
     let source = read.source;
     let mut response = Map::with_capacity(4);
@@ -130,10 +130,9 @@ pub async fn get_document(
 
 pub async fn delete_document(
     State(state): State<SharedState>,
-    Path((index, raw_id)): Path<(String, String)>,
+    Path((index, id)): Path<(String, String)>,
     Query(q): Query<RefreshQuery>,
 ) -> Result<(StatusCode, Json<EsWriteResponse>)> {
-    let id = decode_path_segment(&raw_id);
     let refresh = q.policy()?;
     let write = state
         .engine
@@ -157,11 +156,10 @@ pub(super) struct UpdateRequest {
 
 pub async fn update_document(
     State(state): State<SharedState>,
-    Path((index, raw_id)): Path<(String, String)>,
+    Path((index, id)): Path<(String, String)>,
     Query(q): Query<RefreshQuery>,
     EsJson(body): EsJson<UpdateRequest>,
 ) -> Result<Json<EsWriteResponse>> {
-    let id = decode_path_segment(&raw_id);
     let refresh = q.policy()?;
     let write = state
         .engine
@@ -264,8 +262,21 @@ fn parse_bulk(body: Bytes, default_index: Option<String>) -> Result<BulkRequest>
         })?;
 
         let id = match spec_obj.get_mut("_id").map(Value::take) {
-            Some(Value::String(id)) => id,
-            _ => Uuid::new_v4().to_string(),
+            Some(Value::String(id)) if !id.is_empty() => id,
+            Some(Value::Number(id)) if id.is_i64() || id.is_u64() => id.to_string(),
+            Some(_) => {
+                return Err(AppError::Invalid(format!(
+                    "bulk action line {}: _id must be a nonempty string or integer",
+                    i + 1
+                )))
+            }
+            None if matches!(action_name.as_str(), "update" | "delete") => {
+                return Err(AppError::Invalid(format!(
+                    "bulk action line {}: {action_name} requires _id",
+                    i + 1
+                )))
+            }
+            None => Uuid::new_v4().to_string(),
         };
 
         let idx_name = spec_obj
@@ -321,22 +332,61 @@ fn parse_bulk(body: Bytes, default_index: Option<String>) -> Result<BulkRequest>
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct DeleteByQuery {
     query: Value,
+    // Only omission means unlimited. In particular, reject explicit JSON null.
+    #[serde(default, deserialize_with = "parse_delete_limit")]
+    max_docs: Option<NonZeroU64>,
+}
+
+fn parse_delete_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<NonZeroU64>, D::Error> {
+    NonZeroU64::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DeleteParams {
+    refresh: Option<String>,
+    max_docs: Option<NonZeroU64>,
+}
+
+impl DeleteByQuery {
+    pub(super) async fn execute(
+        self,
+        engine: &Engine,
+        index: &str,
+        params: DeleteParams,
+    ) -> Result<DeleteByQueryResult> {
+        if let (Some(url), Some(body)) = (params.max_docs, self.max_docs) {
+            if url != body {
+                return Err(AppError::Invalid(
+                    "max_docs differs between the URL and request body".into(),
+                ));
+            }
+        }
+        let refresh = RefreshPolicy::parse_or(params.refresh.as_deref(), RefreshPolicy::WaitFor)?;
+        engine
+            .delete_by_query_with_limit(
+                index,
+                &self.query,
+                params.max_docs.or(self.max_docs),
+                refresh,
+            )
+            .await
+    }
 }
 
 pub async fn delete_by_query(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-    Query(q): Query<RefreshQuery>,
+    EsQuery(params): EsQuery<DeleteParams>,
     EsJson(body): EsJson<DeleteByQuery>,
 ) -> Result<Json<Value>> {
     let started = Instant::now();
-    let refresh = q.policy()?;
-    let write = state
-        .engine
-        .delete_by_query(&index, &body.query, refresh)
-        .await?;
+    let write = body.execute(&state.engine, &index, params).await?;
     let deleted = write.deleted;
     if deleted > 0 {
         state

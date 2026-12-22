@@ -1,10 +1,24 @@
 use axum::body::Bytes;
-use axum::extract::{rejection::JsonRejection, FromRequest, Request};
+use axum::extract::{rejection::JsonRejection, FromRequest, FromRequestParts, Query, Request};
+use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{de::DeserializeOwned, Deserialize};
 
 use crate::error::AppError;
+
+/// Keep invalid URL parameters in the same error envelope as invalid JSON.
+pub(super) struct EsQuery<T>(pub(super) T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for EsQuery<T> {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, AppError> {
+        Query::try_from_uri(&parts.uri)
+            .map(|Query(params)| Self(params))
+            .map_err(|err| AppError::Invalid(err.body_text()))
+    }
+}
 
 // Serde also accepts positional arrays for structs. Require a JSON object,
 // particularly for mutations such as delete-by-query.

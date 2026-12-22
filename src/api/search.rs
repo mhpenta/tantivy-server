@@ -160,28 +160,41 @@ pub(super) struct CountRequest {
     query: Option<Value>,
 }
 
+#[derive(Deserialize)]
+pub(super) struct CountQueryParams {
+    q: Option<String>,
+}
+
+fn query_string(q: String) -> Value {
+    json!({ "query_string": { "query": q } })
+}
+
 pub async fn count_all(
     State(state): State<SharedState>,
+    Query(params): Query<CountQueryParams>,
     DefaultJson(body): DefaultJson<CountRequest>,
 ) -> Result<Json<Value>> {
-    execute_count(state, &[], body).await
+    execute_count(state, &[], params, body).await
 }
 
 pub async fn count_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
+    Query(params): Query<CountQueryParams>,
     DefaultJson(body): DefaultJson<CountRequest>,
 ) -> Result<Json<Value>> {
     let names = split_index_names(&index);
-    execute_count(state, &names, body).await
+    execute_count(state, &names, params, body).await
 }
 
 async fn execute_count(
     state: SharedState,
     names: &[String],
+    params: CountQueryParams,
     body: CountRequest,
 ) -> Result<Json<Value>> {
-    let result = state.engine.count(names, body.query.as_ref()).await?;
+    let query = params.q.map(query_string).or(body.query);
+    let result = state.engine.count(names, query.as_ref()).await?;
     let total = result.count;
     Ok(Json(json!({
         "count": total,
@@ -199,7 +212,7 @@ fn merge_search_body(
     mut obj: Map<String, Value>,
 ) -> Result<SearchRequest> {
     if let Some(q) = params.q {
-        obj.insert("query".into(), json!({ "query_string": { "query": q } }));
+        obj.insert("query".into(), query_string(q));
     }
     if let Some(from) = params.from {
         obj.insert("from".into(), json!(from));

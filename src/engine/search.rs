@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime as ChronoDateTime, Utc};
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde::Serialize;
+use serde_json::Value;
 use tantivy::collector::{Collector, Count, SegmentCollector, TopDocs};
 use tantivy::columnar::{Cardinality, StrColumn, TermOrdHit};
 use tantivy::query::{EnableScoring, Query};
@@ -20,6 +20,9 @@ use crate::engine::highlight::HighlightRequest;
 use crate::engine::query::HighlightSpec;
 use crate::engine::schema::{CompiledSchema, FieldKind, FIELD_ID};
 use crate::error::{AppError, Result};
+
+mod source;
+pub use source::SourceFilter;
 
 /// Wrapper around any Tantivy `Collector` that forces `requires_scoring() == true`
 /// so queries that filter by score (`min_score`, `function_score`) always receive
@@ -323,136 +326,6 @@ impl SortSpec {
                 })
             }
         }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum SourceFilter {
-    All,
-    None,
-    Filter {
-        includes: Vec<String>,
-        excludes: Vec<String>,
-    },
-}
-
-impl SourceFilter {
-    pub fn from_es(raw: Option<&Value>) -> Result<Self> {
-        let Some(v) = raw else {
-            return Ok(SourceFilter::All);
-        };
-        match v {
-            Value::Bool(true) => Ok(SourceFilter::All),
-            Value::Bool(false) => Ok(SourceFilter::None),
-            Value::String(s) => Ok(SourceFilter::Filter {
-                includes: vec![s.clone()],
-                excludes: Vec::new(),
-            }),
-            Value::Array(arr) => Ok(SourceFilter::Filter {
-                includes: arr
-                    .iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect(),
-                excludes: Vec::new(),
-            }),
-            Value::Object(_) => {
-                #[derive(Deserialize)]
-                #[serde(untagged)]
-                enum PatternList {
-                    One(String),
-                    Many(Vec<String>),
-                }
-
-                impl PatternList {
-                    fn into_vec(self) -> Vec<String> {
-                        match self {
-                            Self::One(pattern) => vec![pattern],
-                            Self::Many(patterns) => patterns,
-                        }
-                    }
-                }
-
-                #[derive(Deserialize)]
-                struct Patterns {
-                    includes: Option<PatternList>,
-                    excludes: Option<PatternList>,
-                }
-                let Patterns { includes, excludes } = Patterns::deserialize(v)?;
-                Ok(SourceFilter::Filter {
-                    includes: includes.map(PatternList::into_vec).unwrap_or_default(),
-                    excludes: excludes.map(PatternList::into_vec).unwrap_or_default(),
-                })
-            }
-            _ => Err(AppError::Invalid("invalid _source parameter".into())),
-        }
-    }
-
-    fn keeps(&self, key: &str) -> bool {
-        match self {
-            Self::All => true,
-            Self::None => false,
-            Self::Filter { includes, excludes } => {
-                let included = includes.is_empty()
-                    || includes.iter().any(|pattern| {
-                        pattern
-                            .strip_prefix(key)
-                            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.'))
-                    });
-                included && !excludes.iter().any(|pattern| pattern == key)
-            }
-        }
-    }
-
-    pub fn apply(&self, mut source: Value) -> Option<Value> {
-        match self {
-            Self::None => return None,
-            Self::Filter { .. } => {
-                if let Some(obj) = source.as_object_mut() {
-                    obj.retain(|key, _| self.keeps(key));
-                }
-            }
-            Self::All => {}
-        }
-        Some(source)
-    }
-
-    // Without highlighting, skip excluded values while reading the stored JSON.
-    fn read_source(&self, raw: &str) -> serde_json::Result<Option<Value>> {
-        match self {
-            Self::None => Ok(None),
-            Self::All => serde_json::from_str(raw).map(Some),
-            Self::Filter { .. } => {
-                let mut de = serde_json::Deserializer::from_str(raw);
-                let filtered = serde::Deserializer::deserialize_map(&mut de, FilteredSource(self))?;
-                de.end()?;
-                Ok(Some(filtered))
-            }
-        }
-    }
-}
-
-struct FilteredSource<'a>(&'a SourceFilter);
-
-impl<'de> serde::de::Visitor<'de> for FilteredSource<'_> {
-    type Value = Value;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a stored JSON document")
-    }
-
-    fn visit_map<M: serde::de::MapAccess<'de>>(
-        self,
-        mut map: M,
-    ) -> std::result::Result<Value, M::Error> {
-        let mut out = Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if self.0.keeps(&key) {
-                out.insert(key, map.next_value()?);
-            } else {
-                map.next_value::<serde::de::IgnoredAny>()?;
-            }
-        }
-        Ok(Value::Object(out))
     }
 }
 

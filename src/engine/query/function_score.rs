@@ -14,6 +14,23 @@ use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::schema::FieldKind;
 use crate::error::{AppError, Result};
 
+// A filter can discard the score it exposes, but min_score still needs real
+// scores to decide which documents match. A schema alone cannot supply BM25.
+fn threshold_scoring(scoring: EnableScoring<'_>) -> tantivy::Result<EnableScoring<'_>> {
+    match scoring {
+        EnableScoring::Enabled { .. } => Ok(scoring),
+        EnableScoring::Disabled {
+            searcher_opt: Some(searcher),
+            ..
+        } => Ok(EnableScoring::enabled_from_searcher(searcher)),
+        EnableScoring::Disabled {
+            searcher_opt: None, ..
+        } => Err(tantivy::TantivyError::InvalidArgument(
+            "min_score requires a searcher".into(),
+        )),
+    }
+}
+
 /// Wraps any query and drops documents whose score is strictly less than `min_score`.
 /// Because filtering happens inside the `Scorer`, `hits.total`, `max_score`,
 /// pagination, `search_after`, `scroll`, `collapse`, and `aggs` all stay consistent.
@@ -40,7 +57,7 @@ impl MinScoreQuery {
 
 impl Query for MinScoreQuery {
     fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        let inner_weight = self.inner.weight(enable_scoring)?;
+        let inner_weight = self.inner.weight(threshold_scoring(enable_scoring)?)?;
         Ok(Box::new(MinScoreWeight {
             inner: inner_weight,
             min_score: self.min_score,
@@ -347,6 +364,11 @@ impl Clone for FunctionScoreQuery {
 
 impl Query for FunctionScoreQuery {
     fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        let enable_scoring = if self.min_score.is_some() {
+            threshold_scoring(enable_scoring)?
+        } else {
+            enable_scoring
+        };
         let inner_weight = self.inner.weight(enable_scoring)?;
         let mut func_weights = Vec::with_capacity(self.funcs.len());
         for f in &self.funcs {

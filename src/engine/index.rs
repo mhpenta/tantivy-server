@@ -1,4 +1,5 @@
 use std::fs;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -8,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tantivy::collector::{Count, TopDocs};
-use tantivy::query::{AllQuery, TermQuery};
+use tantivy::query::{AllQuery, Query, TermQuery};
 use tantivy::schema::{IndexRecordOption, Value as TantivyValue};
 use tantivy::{Executor, Index, IndexReader, ReloadPolicy, Searcher, TantivyDocument, Term};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock, RwLockReadGuard};
@@ -684,6 +685,21 @@ impl ManagedIndex {
     }
 
     pub async fn delete_by_query(&self, query_val: &Value, refresh: RefreshPolicy) -> Result<u64> {
+        self.delete_by_query_with_limit(query_val, None, refresh)
+            .await
+    }
+
+    pub(super) async fn delete_by_query_with_limit(
+        &self,
+        query_val: &Value,
+        max_docs: Option<NonZeroU64>,
+        refresh: RefreshPolicy,
+    ) -> Result<u64> {
+        if query_val.as_object().is_none_or(|q| q.is_empty()) {
+            return Err(AppError::Invalid(
+                "delete_by_query requires an explicit query such as match_all".into(),
+            ));
+        }
         let (writer, index, cache) = {
             let h = self.read_handle().await?;
             (
@@ -701,7 +717,9 @@ impl ManagedIndex {
             ))
         })
         .await?;
-        writer.delete_query(compiled, scoring, refresh).await
+        writer
+            .delete_query(compiled, scoring, max_docs, refresh)
+            .await
     }
 
     pub async fn count(&self, query_val: Option<&Value>) -> Result<u64> {
@@ -757,6 +775,7 @@ impl ManagedIndex {
 
 struct QueryPlan {
     compiled: CompiledQuery,
+    agg_query: Option<Box<dyn Query>>,
     sort_specs: Vec<SortSpec>,
 }
 
@@ -775,35 +794,27 @@ impl PinnedReader {
         if let Some(ms) = request.min_score {
             compiled.query = Box::new(MinScoreQuery::new(compiled.query, ms));
         }
+        // Only a request with both aggregations and a post-filter needs two queries.
+        let mut agg_query = None;
+        if let Some(filter) = &request.post_filter {
+            if request.aggregations.as_ref().is_some_and(|a| !a.is_empty()) {
+                agg_query = Some(compiled.query.box_clone());
+            }
+            compiled = compiled.with_post_filter(filter, schema, &self.index, &self.cache)?;
+        }
         let sort_specs = match &request.sort {
             Some(sort) => SortSpec::parse_es_sort(sort, schema)?,
             None => vec![SortSpec::Score { desc: true }],
         };
         Ok(QueryPlan {
             compiled,
+            agg_query,
             sort_specs,
         })
     }
 }
 
 impl SearchShard {
-    fn agg_context<'a>(
-        &'a self,
-        compiled: &'a CompiledQuery,
-        force_scoring: bool,
-    ) -> AggContext<'a> {
-        AggContext {
-            query: &*compiled.query,
-            searcher: &self.reader.searcher,
-            schema: &self.managed.schema,
-            index: &self.reader.index,
-            index_name: &self.managed.name,
-            hl_spec: Some(&compiled.highlight),
-            force_scoring,
-            fast_field_cache: Some(&self.reader.cache),
-        }
-    }
-
     pub(super) fn plan<'a>(
         &'a self,
         request: &'a SearchRequest,
@@ -814,6 +825,7 @@ impl SearchShard {
         let schema = &self.managed.schema;
         let QueryPlan {
             compiled,
+            agg_query,
             mut sort_specs,
         } = self.reader.plan(schema, request)?;
         // Distributed search_after needs a stable ID tie-breaker. Scrolls
@@ -850,6 +862,7 @@ impl SearchShard {
             scoring,
             scope,
             compiled,
+            agg_query,
             sort_specs,
             search_after,
             collapse: collapse_spec,
@@ -870,6 +883,7 @@ pub(super) struct ShardPlan<'a> {
     scoring: bool,
     scope: SearchScope,
     pub(super) compiled: CompiledQuery,
+    agg_query: Option<Box<dyn Query>>,
     pub(super) sort_specs: Vec<SortSpec>,
     search_after: Option<SearchAfter>,
     pub(super) collapse: Option<CollapseSpec>,
@@ -878,7 +892,16 @@ pub(super) struct ShardPlan<'a> {
 
 impl ShardPlan<'_> {
     pub(super) fn agg_context(&self) -> AggContext<'_> {
-        self.shard.agg_context(&self.compiled, self.scoring)
+        AggContext {
+            query: self.agg_query.as_deref().unwrap_or(&*self.compiled.query),
+            searcher: &self.shard.reader.searcher,
+            schema: &self.shard.managed.schema,
+            index: &self.shard.reader.index,
+            index_name: &self.shard.managed.name,
+            hl_spec: Some(&self.compiled.highlight),
+            force_scoring: self.scoring,
+            fast_field_cache: Some(&self.shard.reader.cache),
+        }
     }
 
     pub(super) fn context(&self) -> SearchContext<'_> {
@@ -942,9 +965,10 @@ impl ShardPlan<'_> {
 
         // Fast single-pass path for aggregation-only queries (`size: 0` + `aggs` without
         // `collapse`): avoid scanning the index twice (once for `Count`, once for `aggs`).
-        if let Some(aggs_map) =
-            aggs_owned.filter(|aggs| ctx.size == 0 && self.collapse.is_none() && !aggs.is_empty())
-        {
+        // A post-filter changes hits.total independently of the bucket counts.
+        if let Some(aggs_map) = aggs_owned.filter(|aggs| {
+            ctx.size == 0 && self.collapse.is_none() && self.agg_query.is_none() && !aggs.is_empty()
+        }) {
             let t_aggs = Instant::now();
             let CountedAggregations {
                 values: aggs,

@@ -408,6 +408,7 @@ pub fn split_index_names(raw: &str) -> Vec<String> {
     out
 }
 
+/// Decode a raw URL segment. Axum's `Path` extractor already does this for handlers.
 pub fn decode_path_segment(raw: &str) -> String {
     percent_encoding::percent_decode_str(raw)
         .decode_utf8_lossy()

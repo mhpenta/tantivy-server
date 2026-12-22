@@ -71,6 +71,8 @@ struct SearchOptions<'a> {
 
 pub struct SearchRequest {
     pub query: Option<Value>,
+    /// Restricts hits and their total without narrowing the aggregation input.
+    pub post_filter: Option<Value>,
     pub from: usize,
     pub size: usize,
     pub track_total_hits: TrackTotalHits,
@@ -119,6 +121,7 @@ impl SearchRequest {
             track_scores: track_scores.unwrap_or_default(),
             min_score,
             query: obj.remove("query"),
+            post_filter: obj.remove("post_filter"),
             sort: obj.remove("sort"),
             collapse: obj.remove("collapse").filter(|v| !v.is_null()),
             source_filter: SourceFilter::from_es(obj.get("_source"))?,

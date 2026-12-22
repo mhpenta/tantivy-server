@@ -16,6 +16,7 @@ pub mod tokenizer;
 pub mod tz;
 pub mod writer;
 
+pub(crate) use catalog::AliasOptions;
 pub use catalog::{validate_index_name, AliasOp, CreateIndexRequest};
 pub use documents::{
     BulkItem, CountResult, DeleteByQueryResult, DocumentRead, Operation, WriteOutcome, WriteResult,

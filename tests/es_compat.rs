@@ -13,6 +13,13 @@ use tantivy_server::config::{BackupConfig, Config, DataConfig, WriterConfig};
 use tantivy_server::engine::Engine;
 use tantivy_server::metrics::Metrics;
 
+#[path = "es_compat/deletions.rs"]
+mod deletions;
+#[path = "es_compat/documents.rs"]
+mod documents;
+#[path = "es_compat/search.rs"]
+mod search;
+
 fn test_app(dir: &TempDir) -> (axum::Router, Arc<Engine>) {
     test_app_with_backup(dir, None)
 }
@@ -113,6 +120,12 @@ async fn send_raw(
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let json: Value = serde_json::from_slice(&bytes).unwrap();
     (status, json)
+}
+
+async fn request_ok(app: &axum::Router, method: Method, uri: &str, body: Option<Value>) -> Value {
+    let (status, response, _) = send_json(app, method, uri, body).await;
+    assert!(status.is_success(), "{uri} returned {status} with {response}");
+    response
 }
 
 #[tokio::test]
@@ -1606,23 +1619,26 @@ async fn es_compat_snapshots_incremental_dedup_restore_retention_and_metrics() {
     assert_eq!(s1["manifest"]["indexes"][0]["document_count"], 2);
     assert!(s1["manifest"]["indexes"][0]["bytes_uploaded"].as_u64().unwrap() > 0);
 
-    // 2. Trigger snap2 without changes -> immutable Tantivy segments must be deduplicated (bytes_reused > 0)!
-    let (status, _, _) = send_json(&app, Method::POST, "/_snapshot/snap2", None).await;
+    // 2. A second snapshot without changes must reuse immutable Tantivy segments.
+    // The literal "%2F" in the name must survive create, status, and restore.
+    let (status, accepted, _) = send_json(&app, Method::POST, "/_snapshot/snap%252F2", None).await;
     assert_eq!(status, StatusCode::ACCEPTED);
-    let s2 = wait_snapshot(app.clone(), "snap2".into()).await;
+    assert_eq!(accepted["snapshot"], "snap%2F2");
+    assert_eq!(accepted["status_url"], "/_snapshot/snap%252F2/_status");
+    let s2 = wait_snapshot(app.clone(), "snap%252F2".into()).await;
     assert!(
         s2["manifest"]["indexes"][0]["bytes_reused"].as_u64().unwrap() > 0,
         "expected incremental segment dedup: {s2}"
     );
 
-    // 3. Delete index completely, then restore from snap2
+    // 3. Delete index completely, then restore from the second snapshot.
     let (status, _, _) = send_json(&app, Method::DELETE, "/docs", None).await;
     assert_eq!(status, StatusCode::OK);
     let (status, _, _) = send_json(&app, Method::GET, "/docs/_count", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     let (status, restored, _) =
-        send_json(&app, Method::POST, "/_snapshot/snap2/_restore", None).await;
+        send_json(&app, Method::POST, "/_snapshot/snap%252F2/_restore", None).await;
     assert_eq!(status, StatusCode::OK, "restored={restored}");
     assert_eq!(restored["accepted"], true);
 
