@@ -9,69 +9,13 @@ use tantivy::query::{EmptyQuery, Query, TermQuery};
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocAddress, DocId, Score, SegmentOrdinal, SegmentReader, TantivyDocument};
 
-use super::{fast_field, terms::TermsOptions, AggContext, CountedAggregations};
+use super::options::{FieldAggregation, MetricKind, NumericMetric, TermsOptions};
+use super::{AggContext, CountedAggregations};
 use crate::engine::query::build_exact_term;
-use crate::engine::schema::{value_as_f64, CompiledSchema};
+use crate::engine::schema::value_as_f64;
 use crate::error::{AppError, Result};
 
 const MAX_STORED_AGG_DOCS: usize = 500_000;
-
-#[derive(Clone, Copy)]
-enum NumericMetric {
-    Min,
-    Max,
-    Avg,
-    Sum,
-    Stats,
-}
-
-#[derive(Clone, Copy)]
-enum StoredKind {
-    Terms,
-    Cardinality,
-    ValueCount,
-    Numeric(NumericMetric),
-}
-
-pub(super) struct StoredTarget<'a> {
-    kind: StoredKind,
-    field: &'a str,
-    options: &'a Map<String, Value>,
-    outer: &'a Map<String, Value>,
-}
-
-pub(super) fn target<'a>(
-    obj: &'a Map<String, Value>,
-    schema: &CompiledSchema,
-) -> Option<StoredTarget<'a>> {
-    for (name, kind) in [
-        ("terms", StoredKind::Terms),
-        ("cardinality", StoredKind::Cardinality),
-        ("value_count", StoredKind::ValueCount),
-        ("min", StoredKind::Numeric(NumericMetric::Min)),
-        ("max", StoredKind::Numeric(NumericMetric::Max)),
-        ("avg", StoredKind::Numeric(NumericMetric::Avg)),
-        ("sum", StoredKind::Numeric(NumericMetric::Sum)),
-        ("stats", StoredKind::Numeric(NumericMetric::Stats)),
-    ] {
-        let Some(options) = obj.get(name).and_then(Value::as_object) else {
-            continue;
-        };
-        let Some(field) = options.get("field").and_then(Value::as_str) else {
-            continue;
-        };
-        if fast_field(schema, field).is_some() {
-            return None;
-        }
-        return Some(StoredTarget {
-            kind,
-            field,
-            options,
-            outer: obj,
-        });
-    }
-    None
-}
 
 struct DocAddressCollector {
     force_scoring: bool,
@@ -191,7 +135,6 @@ enum StoredAggAcc<'a> {
         count: u64,
     },
     Terms {
-        field: &'a str,
         source_path: Vec<&'a str>,
         options: TermsOptions<'a>,
         // Count and last document ordinal avoid a fresh set of keys per document.
@@ -208,13 +151,13 @@ enum StoredAggAcc<'a> {
 }
 
 pub(super) fn execute(
-    aggs: &[(&str, StoredTarget<'_>)],
+    aggs: &[(&str, FieldAggregation<'_>)],
     shards: &[AggContext<'_>],
 ) -> Result<CountedAggregations> {
     let mut total_matches = 0u64;
     let mut accs: Vec<(&str, StoredAggAcc<'_>)> = Vec::with_capacity(aggs.len());
     for (name, target) in aggs {
-        let field = target.field;
+        let field = target.field();
         let source_path = shards
             .iter()
             .find_map(|ctx| ctx.schema.field_spec(field))
@@ -222,22 +165,30 @@ pub(super) fn execute(
             .unwrap_or_else(|| field.strip_suffix(".keyword").unwrap_or(field))
             .split('.')
             .collect();
-        let acc = match target.kind {
-            StoredKind::Cardinality => StoredAggAcc::Cardinality {
+        let acc = match *target {
+            FieldAggregation::Metric {
+                kind: MetricKind::Cardinality,
+                ..
+            } => StoredAggAcc::Cardinality {
                 source_path,
                 seen: StoredBuckets::default(),
             },
-            StoredKind::ValueCount => StoredAggAcc::ValueCount {
+            FieldAggregation::Metric {
+                kind: MetricKind::ValueCount,
+                ..
+            } => StoredAggAcc::ValueCount {
                 source_path,
                 count: 0,
             },
-            StoredKind::Terms => StoredAggAcc::Terms {
-                field,
+            FieldAggregation::Terms(options) => StoredAggAcc::Terms {
                 source_path,
-                options: TermsOptions::parse(target.options, target.outer),
+                options,
                 counts: StoredBuckets::default(),
             },
-            StoredKind::Numeric(kind) => StoredAggAcc::NumericMetric {
+            FieldAggregation::Metric {
+                kind: MetricKind::Numeric(kind),
+                ..
+            } => StoredAggAcc::NumericMetric {
                 kind,
                 source_path,
                 count: 0,
@@ -320,17 +271,14 @@ pub(super) fn execute(
             StoredAggAcc::Cardinality { seen, .. } => json!({ "value": seen.len() as u64 }),
             StoredAggAcc::ValueCount { count, .. } => json!({ "value": count }),
             StoredAggAcc::Terms {
-                field,
-                options,
-                counts,
-                ..
+                options, counts, ..
             } => {
                 let counts = counts
                     .into_entries()
                     .map(|(value, (n, _))| (StoredKey::new(value), n));
                 options.finish(counts, shards, StoredKey::compare, |key, ctx| {
                     let query: Box<dyn Query> =
-                        match build_exact_term(ctx.schema, field, &key.value)? {
+                        match build_exact_term(ctx.schema, options.field, &key.value)? {
                             Some(term) => {
                                 Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs))
                             }

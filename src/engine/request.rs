@@ -3,9 +3,19 @@ use super::{
     search::SourceFilter,
 };
 use crate::error::{AppError, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use std::time::Duration;
+
+// These optional scalar settings have historically ignored values of the
+// wrong type. Only use this with an already parsed JSON value.
+pub(super) fn or_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(T::deserialize(deserializer).unwrap_or_default())
+}
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(untagged)]

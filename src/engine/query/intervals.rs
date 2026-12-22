@@ -1,9 +1,14 @@
+mod compile;
+mod options;
+
 use std::cmp::Ordering;
 
 use tantivy::postings::{Postings, SegmentPostings};
 use tantivy::query::{EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DocId, DocSet, Score, SegmentReader, TantivyError, Term, TERMINATED};
+
+pub(super) use options::IntervalOptions;
 
 const MAX_INTERVAL_POSTING_LISTS: usize = 1_024;
 

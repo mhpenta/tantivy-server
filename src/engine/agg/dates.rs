@@ -1,5 +1,8 @@
+mod options;
+
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use chrono::{Datelike, Duration, Timelike};
@@ -10,14 +13,15 @@ use tantivy::query::{Query, RangeQuery};
 use tantivy::schema::Field;
 use tantivy::{DateTime, DocId, Score, SegmentOrdinal, SegmentReader, Term};
 
-use super::{sub_aggs, AggContext, PartialAggregation};
+use self::options::{DateOptions, DateRangeBound, DateRangeOptions, HistogramOptions};
+use super::options::BucketOrder;
+use super::{AggContext, PartialAggregation};
 use crate::engine::fast_field_cache::{FastFieldCache, LazyColumn};
-use crate::engine::schema::{datetime_from_millis_clamped, FieldKind};
+use crate::engine::schema::datetime_from_millis_clamped;
 use crate::engine::tz::{format_es_date, TimeZone};
 use crate::error::{AppError, Result};
 
 const MAX_DATE_BUCKETS: usize = 10_000;
-const MAX_DATE_RANGES: usize = 100;
 
 // Calendar and explicit date buckets both use half-open UTC intervals.
 fn bucket_filter(field: Field, from: Option<i64>, to: Option<i64>) -> Box<dyn Query> {
@@ -27,29 +31,8 @@ fn bucket_filter(field: Field, from: Option<i64>, to: Option<i64>) -> Box<dyn Qu
     Box::new(RangeQuery::new(lower, upper))
 }
 
-fn date_field<'a>(
-    definition: &'a Map<String, Value>,
-    name: &str,
-    shards: &[AggContext<'_>],
-) -> Result<&'a str> {
-    let field = definition
-        .get("field")
-        .and_then(Value::as_str)
-        .ok_or_else(|| AppError::Invalid(format!("{name} requires 'field'")))?;
-    if shards
-        .iter()
-        .find_map(|ctx| ctx.schema.field_spec(field))
-        .is_some_and(|spec| spec.kind != FieldKind::Date)
-    {
-        return Err(AppError::Invalid(format!(
-            "{name} field '{field}' must be mapped as date"
-        )));
-    }
-    Ok(field)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CalendarInterval {
+pub(super) enum CalendarInterval {
     Second,
     Minute,
     Hour,
@@ -60,8 +43,10 @@ enum CalendarInterval {
     Year,
 }
 
-impl CalendarInterval {
-    fn parse(raw: &str) -> Result<Self> {
+impl FromStr for CalendarInterval {
+    type Err = AppError;
+
+    fn from_str(raw: &str) -> Result<Self> {
         match raw.trim() {
             "1s" | "second" => Ok(Self::Second),
             "1m" | "minute" => Ok(Self::Minute),
@@ -74,6 +59,22 @@ impl CalendarInterval {
             other => Err(AppError::Invalid(format!(
                 "unsupported date_histogram calendar_interval '{other}'"
             ))),
+        }
+    }
+}
+
+impl CalendarInterval {
+    // Tantivy only supports fixed intervals inside a native aggregation.
+    pub(super) fn fixed_interval(self) -> &'static str {
+        match self {
+            Self::Second => "1s",
+            Self::Minute => "1m",
+            Self::Hour => "1h",
+            Self::Day => "1d",
+            Self::Week => "7d",
+            Self::Month => "30d",
+            Self::Quarter => "90d",
+            Self::Year => "365d",
         }
     }
 
@@ -250,51 +251,17 @@ impl SegmentCollector for CalendarDateHistogramSegmentCollector {
 
 pub(super) fn histogram(
     dh: &Map<String, Value>,
-    outer: &Map<String, Value>,
+    children: Option<&Map<String, Value>>,
     shards: &[AggContext<'_>],
 ) -> Result<PartialAggregation<Value>> {
     let ctx = shards[0];
-    let field = date_field(dh, "date_histogram", shards)?;
-    let raw_interval = dh
-        .get("calendar_interval")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| AppError::Invalid("date_histogram requires 'calendar_interval'".into()))?;
-    let interval = CalendarInterval::parse(raw_interval)?;
-    let tz = TimeZone::parse(dh.get("time_zone").and_then(|v| v.as_str()))?;
-    let min_doc_count = dh
-        .get("min_doc_count")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let format = dh.get("format").and_then(|v| v.as_str());
-    // Validate format string upfront even if 0 buckets match.
-    let _ = format_es_date(0, &tz, format)?;
-
-    let extended_bounds: Option<(i64, i64)> = if let Some(eb) =
-        dh.get("extended_bounds").and_then(|v| v.as_object())
-    {
-        let min_ms = eb
-            .get("min")
-            .and_then(|v| tz.parse_agg_date(v))
-            .ok_or_else(|| AppError::Invalid("extended_bounds.min must be a valid date".into()))?;
-        let max_ms = eb
-            .get("max")
-            .and_then(|v| tz.parse_agg_date(v))
-            .ok_or_else(|| AppError::Invalid("extended_bounds.max must be a valid date".into()))?;
-        if min_ms > max_ms {
-            return Err(AppError::Invalid(
-                "extended_bounds.min cannot be after extended_bounds.max".into(),
-            ));
-        }
-        if min_doc_count == 0 {
-            let lo = interval.bucket_start_ms(min_ms, &tz).unwrap_or(min_ms);
-            let hi = interval.bucket_start_ms(max_ms, &tz).unwrap_or(max_ms);
-            Some((lo, hi))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let HistogramOptions {
+        date: DateOptions { field, tz, format },
+        interval,
+        min_doc_count,
+        extended_bounds,
+        order,
+    } = HistogramOptions::parse(dh, shards)?;
 
     let mut partials = Vec::with_capacity(shards.len());
     let mut collector = CalendarDateHistogramCollector {
@@ -319,7 +286,8 @@ pub(super) fn histogram(
     if min_doc_count == 0 {
         let mut range_lo = counts.keys().next().copied();
         let mut range_hi = counts.keys().next_back().copied();
-        if let Some((eb_lo, eb_hi)) = extended_bounds {
+        if let Some(bounds) = extended_bounds {
+            let (eb_lo, eb_hi) = bounds.bucket_limits(interval, &tz);
             range_lo = Some(range_lo.map_or(eb_lo, |k| k.min(eb_lo)));
             range_hi = Some(range_hi.map_or(eb_hi, |k| k.max(eb_hi)));
         }
@@ -352,33 +320,14 @@ pub(super) fn histogram(
         }
     }
 
-    if let Some(order_obj) = dh.get("order").and_then(|v| v.as_object()) {
-        if let Some((k, dir_val)) = order_obj.iter().next() {
-            let desc = dir_val
-                .as_str()
-                .map(|s| s.eq_ignore_ascii_case("desc"))
-                .unwrap_or(false);
-            match k.as_str() {
-                "_key" => {
-                    if desc {
-                        bucket_entries.sort_by(|a, b| b.0.cmp(&a.0));
-                    } else {
-                        bucket_entries.sort_by(|a, b| a.0.cmp(&b.0));
-                    }
-                }
-                "_count" => {
-                    if desc {
-                        bucket_entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                    } else {
-                        bucket_entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-                    }
-                }
-                _ => {}
-            }
+    // Both the calendar walk and the BTreeMap already yield ascending keys.
+    match order {
+        BucketOrder::KeyAsc => {}
+        BucketOrder::KeyDesc => bucket_entries.reverse(),
+        BucketOrder::CountAsc | BucketOrder::CountDesc => {
+            bucket_entries.sort_by(|(a, ac), (b, bc)| order.compare(ac.cmp(bc), || a.cmp(b)));
         }
     }
-
-    let children = sub_aggs(outer);
 
     let mut out_buckets = Vec::with_capacity(bucket_entries.len());
     for (key_ms, doc_count) in bucket_entries {
@@ -411,13 +360,6 @@ pub(super) fn histogram(
 }
 
 // --- Custom date_range ---
-
-#[derive(Debug, Clone)]
-struct DateRangeBound {
-    key: String,
-    from_ms: Option<i64>,
-    to_ms: Option<i64>,
-}
 
 struct DateRangeCollector {
     field: String,
@@ -505,91 +447,19 @@ impl SegmentCollector for DateRangeSegmentCollector {
 
 pub(super) fn range(
     dr: &Map<String, Value>,
-    outer: &Map<String, Value>,
+    children: Option<&Map<String, Value>>,
     shards: &[AggContext<'_>],
 ) -> Result<PartialAggregation<Value>> {
     let ctx = shards[0];
-    let field = date_field(dr, "date_range", shards)?;
-    let tz = TimeZone::parse(dr.get("time_zone").and_then(|v| v.as_str()))?;
-    let format = dr.get("format").and_then(|v| v.as_str());
-    let _ = format_es_date(0, &tz, format)?;
-    let raw_ranges = dr
-        .get("ranges")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| AppError::Invalid("date_range requires 'ranges' array".into()))?;
-    if raw_ranges.is_empty() || raw_ranges.len() > MAX_DATE_RANGES {
-        return Err(AppError::Invalid(format!(
-            "date_range ranges must contain 1-{MAX_DATE_RANGES} entries"
-        )));
-    }
-
-    let mut ranges = Vec::with_capacity(raw_ranges.len());
-    for (i, r) in raw_ranges.iter().enumerate() {
-        let obj = r.as_object().ok_or_else(|| {
-            AppError::Invalid(format!("date_range ranges[{i}] must be an object"))
-        })?;
-        let from_ms = match obj.get("from").filter(|v| !v.is_null()) {
-            Some(v) => Some(tz.parse_agg_date(v).ok_or_else(|| {
-                AppError::Invalid(format!("date_range ranges[{i}].from invalid date"))
-            })?),
-            None => None,
-        };
-        let to_ms = match obj.get("to").filter(|v| !v.is_null()) {
-            Some(v) => Some(tz.parse_agg_date(v).ok_or_else(|| {
-                AppError::Invalid(format!("date_range ranges[{i}].to invalid date"))
-            })?),
-            None => None,
-        };
-        if from_ms.is_none() && to_ms.is_none() {
-            return Err(AppError::Invalid(format!(
-                "date_range ranges[{i}] requires from or to"
-            )));
-        }
-        let key = match obj
-            .get("key")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            Some(k) => k.to_string(),
-            None => {
-                let fs = match from_ms {
-                    Some(ms) => format_es_date(ms, &tz, format)?,
-                    None => "*".into(),
-                };
-                let ts = match to_ms {
-                    Some(ms) => format_es_date(ms, &tz, format)?,
-                    None => "*".into(),
-                };
-                format!("{fs}-{ts}")
-            }
-        };
-        ranges.push(DateRangeBound {
-            key,
-            from_ms,
-            to_ms,
-        });
-    }
-
-    // Sort by lower bound, then upper bound. Unbounded starts come first and unbounded ends last.
-    ranges.sort_by(|a, b| {
-        let cmp_from = match (a.from_ms, b.from_ms) {
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, Some(_)) => std::cmp::Ordering::Less,
-            (Some(_), None) => std::cmp::Ordering::Greater,
-            (Some(x), Some(y)) => x.cmp(&y),
-        };
-        cmp_from.then_with(|| match (a.to_ms, b.to_ms) {
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (Some(x), Some(y)) => x.cmp(&y),
-        })
-    });
+    let DateRangeOptions {
+        date: DateOptions { field, tz, format },
+        ranges,
+    } = DateRangeOptions::parse(dr, shards)?;
 
     let mut partials = Vec::with_capacity(shards.len());
     let mut collector = DateRangeCollector {
         field: field.to_string(),
-        ranges: ranges.clone(),
+        ranges,
         force_scoring: ctx.force_scoring,
         fast_field_cache: ctx.fast_field_cache.cloned(),
     };
@@ -604,7 +474,7 @@ pub(super) fn range(
         collector.merge_fruits(partials.into_iter().map(Ok).collect())?
     };
 
-    let children = sub_aggs(outer);
+    let ranges = collector.ranges;
 
     let mut out_buckets = Vec::with_capacity(ranges.len());
     for (r, doc_count) in ranges.into_iter().zip(counts.into_iter()) {

@@ -1,3 +1,5 @@
+mod boolean;
+mod clause;
 pub mod fast_range;
 pub mod function_score;
 pub mod intervals;
@@ -13,15 +15,14 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 use tantivy::query::{
-    AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery,
-    FuzzyTermQuery, Occur, PhraseQuery, Query, RegexQuery, TermQuery, TermSetQuery,
+    BooleanQuery, BoostQuery, DisjunctionMaxQuery, EmptyQuery, FuzzyTermQuery, Occur, PhraseQuery,
+    Query, RegexQuery, TermQuery, TermSetQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DateTime, Index, Score, Term};
 
 use crate::engine::fast_field_cache::FastFieldCache;
-use crate::engine::query::function_score::compile_function_score;
-use crate::engine::query::intervals::{IntervalLeafTerm, IntervalsQuery};
+use crate::engine::query::clause::single_entry;
 use crate::engine::query::options::{
     MatchInput, MultiMatchOptions, MultiMatchType, Operator, PatternInput, PatternKind,
     PatternOptions, PhraseOptions, TermOptions, TermsOptions,
@@ -236,210 +237,11 @@ fn compile_clause(
     hl: &mut HighlightSpec,
     ctx: CompileContext<'_>,
 ) -> Result<Box<dyn Query>> {
-    let CompileContext { schema, index, .. } = ctx;
-    let mode = clause.mode;
-    let obj = raw
-        .as_object()
-        .ok_or_else(|| AppError::Invalid("query clause must be a JSON object".into()))?;
-    if obj.is_empty() {
-        return Ok(Box::new(AllQuery));
-    }
-    if obj.len() != 1 {
-        return Err(AppError::Invalid(format!(
-            "query clause must have exactly one top-level key, got {}",
-            obj.len()
-        )));
-    }
-    let (key, val) = obj.iter().next().unwrap();
-    let q = match key.as_str() {
-        "match_all" => apply_boost(Box::new(AllQuery), options::boost(val)),
-        "match_none" => Box::new(EmptyQuery),
-        "bool" => compile_bool(val, mode, hl, ctx)?,
-        "term" => compile_term(val, schema, mode, hl)?,
-        "terms" => compile_terms(val, schema)?,
-        "ids" => compile_ids(val, schema)?,
-        "range" => range::compile(val, ctx)?,
-        "exists" => compile_exists(val, schema)?,
-        "prefix" => compile_pattern(PatternKind::Prefix, val, schema, mode, hl)?,
-        "wildcard" => compile_pattern(PatternKind::Wildcard, val, schema, mode, hl)?,
-        "match" => compile_match(val, schema, index, clause, hl)?,
-        "match_phrase" | "match_phrase_prefix" => {
-            let (field, raw) = single_entry(val, key)?;
-            let options = PhraseOptions::parse(raw, key)?;
-            compile_phrase_field(field, options, schema, index, mode, hl)?
-        }
-        "multi_match" => compile_multi_match(val, schema, index, mode, hl)?,
-        "intervals" => compile_intervals(val, schema, index, mode, hl)?,
-        "function_score" => compile_function_score(val, mode, hl, ctx)?,
-        "nested" => compile_nested(val, clause, hl, ctx)?,
-        "query_string" => query_string::compile_query_string(val, schema, index, mode, hl)?,
-        other => {
-            return Err(AppError::Invalid(format!(
-                "unsupported query clause '{other}'"
-            )))
-        }
-    };
-    Ok(q)
-}
-
-fn must_clause_priority(raw: &Value) -> u8 {
-    let Some(obj) = raw.as_object() else {
-        return 2;
-    };
-    let Some((key, val)) = obj.iter().next() else {
-        return 2;
-    };
-    match key.as_str() {
-        // Selective inverted-index exact filters go first so Tantivy's
-        // `create_aligned_scorers_for_intersection` short-circuits empty segments and
-        // anchors `candidate` before phrase, union, or range scorers are initialized.
-        "term" | "ids" | "exists" | "terms" => 0,
-        "match_phrase" | "intervals" => 1,
-        "match" => {
-            let operator = val
-                .as_object()
-                .and_then(|fields| fields.values().next())
-                .and_then(|inner| inner.get("operator"))
-                .and_then(Value::as_str);
-            match Operator::for_match(operator) {
-                Operator::And => 1,
-                Operator::Or => 2,
-            }
-        }
-        // Range filters run last so their lazy `scorer_danger` performs O(1) point checks
-        // against candidates supplied by the inverted-index clauses above.
-        "range" => 3,
-        _ => 2,
-    }
-}
-
-fn compile_bool(
-    val: &Value,
-    mode: ClauseMode,
-    hl: &mut HighlightSpec,
-    ctx: CompileContext<'_>,
-) -> Result<Box<dyn Query>> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| AppError::Invalid("bool query must be an object".into()))?;
-
-    let must_filter_count = obj
-        .get("must")
-        .map(|v| clause_list(v).len())
-        .unwrap_or(0)
-        + obj
-            .get("filter")
-            .map(|v| clause_list(v).len())
-            .unwrap_or(0);
-    let required = ClauseContext {
-        mode,
-        in_conjunction: must_filter_count >= 2,
-    };
-
-    let mut must_clauses: Vec<(u8, Box<dyn Query>)> = Vec::new();
-    let mut must_not_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-    let mut should_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-    let has_must_or_filter = must_filter_count > 0;
-
-    for (k, v) in obj {
-        match k.as_str() {
-            "must" => {
-                for item in clause_list(v) {
-                    let prio = must_clause_priority(item);
-                    must_clauses.push((prio, compile_clause(item, required, hl, ctx)?));
-                }
-            }
-            "filter" => {
-                for item in clause_list(v) {
-                    let prio = must_clause_priority(item);
-                    let sub = compile_clause(
-                        item,
-                        ClauseContext {
-                            mode: ClauseMode::Filter,
-                            ..required
-                        },
-                        hl,
-                        ctx,
-                    )?;
-                    must_clauses.push((prio, Box::new(ConstScoreQuery::new(sub, 0.0))));
-                }
-            }
-            "must_not" => {
-                for item in clause_list(v) {
-                    let mut dummy_hl = HighlightSpec::default();
-                    let sub =
-                        compile_clause(item, ClauseMode::Filter.standalone(), &mut dummy_hl, ctx)?;
-                    must_not_clauses.push((Occur::MustNot, sub));
-                }
-            }
-            "should" => {
-                for item in clause_list(v) {
-                    should_clauses.push((
-                        Occur::Should,
-                        compile_clause(item, mode.standalone(), hl, ctx)?,
-                    ));
-                }
-            }
-            "minimum_should_match" | "boost" => {}
-            other => {
-                return Err(AppError::Invalid(format!(
-                    "unsupported bool option '{other}'"
-                )))
-            }
-        }
-    }
-
-    must_clauses.sort_by_key(|(prio, _)| *prio);
-    let mut clauses = Vec::with_capacity(
-        must_clauses.len() + must_not_clauses.len() + should_clauses.len() + 1,
-    );
-    for (_, q) in must_clauses {
-        clauses.push((Occur::Must, q));
-    }
-    clauses.extend(must_not_clauses);
-
-    let min_should = parse_min_should_match(
-        obj.get("minimum_should_match"),
-        should_clauses.len(),
-        has_must_or_filter,
-    )?;
-
-    if !should_clauses.is_empty() {
-        if min_should > should_clauses.len() {
-            return Ok(Box::new(EmptyQuery));
-        }
-        if min_should > 0 {
-            let mut should_bq = BooleanQuery::new(should_clauses);
-            should_bq.set_minimum_number_should_match(min_should);
-            if has_must_or_filter {
-                clauses.push((Occur::Must, Box::new(should_bq)));
-            } else if clauses.is_empty() {
-                return Ok(apply_boost(Box::new(should_bq), options::boost(val)));
-            } else {
-                // Only must_not + should: require the should group to match.
-                clauses.push((Occur::Must, Box::new(should_bq)));
-            }
-        } else {
-            // Optional scoring boost clauses
-            clauses.extend(should_clauses);
-        }
-    }
-
-    if clauses.is_empty() {
-        return Ok(Box::new(AllQuery));
-    }
-
-    // If only MustNot clauses exist, pair with AllQuery so Tantivy evaluates exclusions.
-    if clauses.iter().all(|(o, _)| *o == Occur::MustNot) {
-        clauses.push((Occur::Must, Box::new(AllQuery)));
-    }
-
-    let bq: Box<dyn Query> = Box::new(BooleanQuery::new(clauses));
-    Ok(apply_boost(bq, options::boost(val)))
+    Ok(clause::compile(raw, clause, hl, ctx)?.query)
 }
 
 fn compile_term(
-    val: &Value,
+    options: TermOptions<'_>,
     schema: &CompiledSchema,
     mode: ClauseMode,
     hl: &mut HighlightSpec,
@@ -448,7 +250,7 @@ fn compile_term(
         field: field_name,
         value: term_val,
         boost,
-    } = TermOptions::try_from(val)?;
+    } = options;
     let Some(term) = build_exact_term(schema, field_name, term_val)? else {
         return Ok(Box::new(EmptyQuery));
     };
@@ -464,12 +266,12 @@ fn compile_term(
     Ok(apply_boost(q, boost))
 }
 
-fn compile_terms(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
+fn compile_terms(options: TermsOptions<'_>, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
     let TermsOptions {
         field,
         values,
         boost,
-    } = TermsOptions::try_from(val)?;
+    } = options;
     let mut terms = Vec::with_capacity(values.len());
     for v in values {
         if let Some(t) = build_exact_term(schema, field, v)? {
@@ -483,8 +285,8 @@ fn compile_terms(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>>
     Ok(apply_boost(q, boost))
 }
 
-fn compile_ids(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
-    let terms: Vec<Term> = options::ids(val)?
+fn compile_ids(values: &[Value], schema: &CompiledSchema) -> Result<Box<dyn Query>> {
+    let terms: Vec<Term> = values
         .iter()
         .filter_map(value_as_string)
         .map(|s| Term::from_field_text(schema.id_field, &s))
@@ -495,15 +297,14 @@ fn compile_ids(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
     Ok(Box::new(TermSetQuery::new(terms)))
 }
 
-fn compile_exists(val: &Value, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
-    let field_name = options::exists_field(val)?;
+fn compile_exists(field_name: &str, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
     let term = Term::from_field_text(schema.exists_field, field_name);
     Ok(Box::new(TermQuery::new(term, IndexRecordOption::Basic)))
 }
 
 fn compile_pattern(
     kind: PatternKind,
-    val: &Value,
+    input: PatternInput<'_>,
     schema: &CompiledSchema,
     mode: ClauseMode,
     hl: &mut HighlightSpec,
@@ -515,7 +316,7 @@ fn compile_pattern(
             case_insensitive,
             boost,
         },
-    } = kind.parse(val)?;
+    } = input;
     let Some(handle) = schema.field_handle(field) else {
         return Ok(Box::new(EmptyQuery));
     };
@@ -546,24 +347,6 @@ fn compile_pattern(
         PatternKind::Wildcard => AppError::Invalid(format!("invalid wildcard: {err}")),
     })?;
     Ok(apply_boost(Box::new(query), boost))
-}
-
-fn compile_match(
-    val: &Value,
-    schema: &CompiledSchema,
-    index: &Index,
-    clause: ClauseContext,
-    hl: &mut HighlightSpec,
-) -> Result<Box<dyn Query>> {
-    let (field_name, raw_v) = single_entry(val, "match")?;
-    compile_match_field(
-        field_name,
-        MatchInput::try_from(raw_v)?,
-        schema,
-        index,
-        clause,
-        hl,
-    )
 }
 
 fn compile_match_field(
@@ -733,7 +516,7 @@ fn phrase_query(
 }
 
 fn compile_multi_match(
-    val: &Value,
+    options: MultiMatchOptions<'_>,
     schema: &CompiledSchema,
     index: &Index,
     clause_mode: ClauseMode,
@@ -744,7 +527,7 @@ fn compile_multi_match(
         mode,
         boost,
         tie_breaker,
-    } = MultiMatchOptions::try_from(val)?;
+    } = options;
     let mut sub_queries = Vec::with_capacity(fields.len());
     for field in fields.iter().filter_map(Value::as_str) {
         let (name, field_boost) = options::parse_field_boost(field);
@@ -791,205 +574,6 @@ fn compile_multi_match(
         ))
     };
     Ok(apply_boost(combined, boost))
-}
-
-fn parse_max_gaps(raw: Option<&Value>) -> Result<Option<u32>> {
-    match raw.and_then(Value::as_i64) {
-        None | Some(..=-1) => Ok(None),
-        Some(n @ 0..=50) => Ok(Some(n as u32)),
-        Some(_) => Err(AppError::Invalid(
-            "intervals max_gaps must not exceed 50".into(),
-        )),
-    }
-}
-
-fn compile_intervals(
-    val: &Value,
-    schema: &CompiledSchema,
-    index: &Index,
-    mode: ClauseMode,
-    hl: &mut HighlightSpec,
-) -> Result<Box<dyn Query>> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| AppError::Invalid("intervals query must be an object".into()))?;
-    let mut top_boost: Option<Score> = None;
-    let mut field_entry: Option<(&str, &Value)> = None;
-    for (k, v) in obj {
-        if k == "boost" {
-            let b = v
-                .as_f64()
-                .ok_or_else(|| AppError::Invalid("intervals boost must be numeric".into()))?;
-            if !b.is_finite() || b < 0.0 {
-                return Err(AppError::Invalid(
-                    "intervals boost must be finite nonnegative".into(),
-                ));
-            }
-            top_boost = Some(b as Score);
-        } else if field_entry.is_none() {
-            field_entry = Some((k.as_str(), v));
-        } else {
-            return Err(AppError::Invalid(
-                "intervals query must specify exactly one field".into(),
-            ));
-        }
-    }
-    let (field_name, rule_val) = field_entry
-        .ok_or_else(|| AppError::Invalid("intervals query requires a field".into()))?;
-    let rule = rule_val
-        .as_object()
-        .ok_or_else(|| AppError::Invalid("intervals rule must be an object".into()))?;
-
-    let Some(spec) = schema.field_spec(field_name) else {
-        return Ok(Box::new(EmptyQuery));
-    };
-    let Some(handle) = schema.field_handle(field_name) else {
-        return Ok(Box::new(EmptyQuery));
-    };
-    let analyzer = spec.analyzer.unwrap_or_default().as_str();
-    let rule_boost = options::boost(rule_val).unwrap_or(1.0);
-    let boost = top_boost.unwrap_or(1.0) * rule_boost;
-    let exact_leaf =
-        |(_, word): &(usize, String)| IntervalLeafTerm::Exact(Term::from_field_text(handle, word));
-
-    if let Some(match_rule) = rule.get("match").and_then(|v| v.as_object()) {
-        let query_str = match_rule
-            .get("query")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| AppError::Invalid("intervals.match requires 'query'".into()))?;
-        let ordered = match_rule
-            .get("ordered")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let max_gaps = parse_max_gaps(match_rule.get("max_gaps"))?;
-        let tokens = analyze_terms(index, analyzer, query_str);
-        if tokens.is_empty() {
-            return Ok(Box::new(EmptyQuery));
-        }
-
-        if tokens.len() == 1 || (ordered && max_gaps == Some(0)) {
-            let query = phrase_query(handle, &tokens, 0, None);
-            if mode == ClauseMode::Scoring {
-                hl.add_analyzed_phrase(field_name, tokens, 0, false);
-            }
-            return Ok(apply_boost(query, Some(boost)));
-        }
-
-        let leaves = tokens.iter().map(exact_leaf).collect();
-        if mode == ClauseMode::Scoring {
-            hl.add_terms(field_name, tokens.into_iter().map(|(_, word)| word));
-        }
-        return Ok(Box::new(IntervalsQuery::new(
-            handle, leaves, ordered, max_gaps, boost,
-        )));
-    }
-
-    if let Some(prefix_rule) = rule.get("prefix").and_then(|v| v.as_object()) {
-        let p = prefix_rule
-            .get("prefix")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| AppError::Invalid("intervals.prefix requires 'prefix'".into()))?
-            .to_lowercase();
-        let pattern = format!("{}.*", escape_regex(&p));
-        if mode == ClauseMode::Scoring {
-            hl.add_prefix(field_name, p);
-        }
-        let q: Box<dyn Query> = Box::new(
-            RegexQuery::from_pattern(&pattern, handle)
-                .map_err(|e| AppError::Invalid(format!("invalid interval prefix: {e}")))?,
-        );
-        return Ok(apply_boost(q, Some(boost)));
-    }
-
-    if let Some(all_of) = rule.get("all_of").and_then(|v| v.as_object()) {
-        let ordered = all_of
-            .get("ordered")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let max_gaps = parse_max_gaps(all_of.get("max_gaps"))?;
-        let items = all_of
-            .get("intervals")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| AppError::Invalid("intervals.all_of requires 'intervals' array".into()))?;
-        if items.is_empty() {
-            return Ok(Box::new(EmptyQuery));
-        }
-
-        let mut leaves = Vec::new();
-        for item in items {
-            let item_obj = item
-                .as_object()
-                .ok_or_else(|| AppError::Invalid("interval leaf must be an object".into()))?;
-            if let Some(m) = item_obj.get("match").and_then(|v| v.as_object()) {
-                if m.keys().any(|k| k != "query") {
-                    return Err(AppError::Invalid(
-                        "all_of match leaves accept only query text".into(),
-                    ));
-                }
-                let qs = m
-                    .get("query")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| AppError::Invalid("intervals leaf match requires 'query'".into()))?;
-                let tokens = analyze_terms(index, analyzer, qs);
-                if tokens.is_empty() {
-                    return Ok(Box::new(EmptyQuery));
-                }
-                leaves.extend(tokens.iter().map(exact_leaf));
-                if mode == ClauseMode::Scoring {
-                    hl.add_terms(field_name, tokens.into_iter().map(|(_, word)| word));
-                }
-            } else if let Some(p) = item_obj.get("prefix").and_then(|v| v.as_object()) {
-                let pref = p
-                    .get("prefix")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| AppError::Invalid("intervals leaf prefix requires 'prefix'".into()))?
-                    .to_lowercase();
-                let max_exp = p
-                    .get("max_expansions")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(128) as usize;
-                if mode == ClauseMode::Scoring {
-                    hl.add_prefix(field_name, pref.clone());
-                }
-                leaves.push(IntervalLeafTerm::Prefix {
-                    field: handle,
-                    prefix: pref,
-                    max_expansions: max_exp,
-                });
-            } else {
-                return Err(AppError::Invalid(
-                    "unsupported leaf inside intervals.all_of (expected match or prefix)".into(),
-                ));
-            }
-        }
-
-        if leaves.is_empty() {
-            return Ok(Box::new(EmptyQuery));
-        }
-        return Ok(Box::new(IntervalsQuery::new(
-            handle, leaves, ordered, max_gaps, boost,
-        )));
-    }
-
-    Err(AppError::Invalid(
-        "intervals rule requires match, prefix, or all_of".into(),
-    ))
-}
-
-fn compile_nested(
-    val: &Value,
-    clause: ClauseContext,
-    hl: &mut HighlightSpec,
-    ctx: CompileContext<'_>,
-) -> Result<Box<dyn Query>> {
-    // Nested objects are indexed as dotted fields on the parent document.
-    let obj = val
-        .as_object()
-        .ok_or_else(|| AppError::Invalid("nested query must be an object".into()))?;
-    let inner = obj
-        .get("query")
-        .ok_or_else(|| AppError::Invalid("nested query requires 'query'".into()))?;
-    compile_clause(inner, clause, hl, ctx)
 }
 
 pub(crate) fn build_exact_term(
@@ -1055,27 +639,6 @@ pub(crate) fn build_exact_term(
             })?;
             Ok(Some(Term::from_field_date(handle, dt)))
         }
-    }
-}
-
-fn single_entry<'a>(val: &'a Value, name: &str) -> Result<(&'a str, &'a Value)> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| AppError::Invalid(format!("{name} query must be an object")))?;
-    if obj.len() != 1 {
-        return Err(AppError::Invalid(format!(
-            "{name} query must specify exactly one field"
-        )));
-    }
-    let (k, v) = obj.iter().next().unwrap();
-    Ok((k.as_str(), v))
-}
-
-fn clause_list(v: &Value) -> Vec<&Value> {
-    match v {
-        Value::Array(arr) => arr.iter().collect(),
-        Value::Null => Vec::new(),
-        other => vec![other],
     }
 }
 
@@ -1225,6 +788,34 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tantivy::collector::Count;
+
+    #[test]
+    fn required_clauses_keep_priority_and_nested_conjunction_context() -> Result<()> {
+        let mappings = json!({"properties":{"body":{"type":"text"},"rank":{"type":"long"}}});
+        let schema = CompiledSchema::from_es_definition(None, Some(&mappings))?;
+        let index = Index::create_in_ram(schema.tantivy_schema.clone());
+        crate::engine::schema::register_analyzers(&index);
+        let raw = json!({"bool":{"must":[
+            {"range":{"rank":{"gte":1}}},
+            {"nested":{"query":{"match":{"body":"net income"}}}},
+            {"match_phrase_prefix":{"body":"net inc"}},
+            {"nested":{"query":{"nested":{"query":{"term":{"rank":1}}}}}},
+            {"match":{"body":{"query":"net income","operator":"AnD"}}},
+            {"term":{"rank":2}}
+        ]}});
+        let compiled = compile_es_query(&raw, &schema, &index)?;
+        let group = compiled.query.downcast_ref::<BooleanQuery>().unwrap();
+        let clauses = group.clauses();
+        assert_eq!(clauses.len(), 6);
+        assert!(clauses[0].1.is::<TermQuery>());
+        assert!(clauses[1].1.is::<BooleanQuery>());
+        assert!(clauses[2].1.is::<SeekableTermUnionQuery>());
+        assert!(clauses[3].1.is::<ScoredPhrasePrefixQuery>());
+        // The nested term stays in place among normal-priority clauses.
+        assert!(clauses[4].1.is::<TermQuery>());
+        assert!(clauses[5].1.is::<tantivy::query::RangeQuery>());
+        Ok(())
+    }
 
     #[test]
     fn match_selects_a_seekable_union_only_for_eligible_clauses() -> Result<()> {

@@ -9,7 +9,7 @@ use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResult
 use tantivy::aggregation::{AggregationCollector, DistributedAggregationCollector};
 use tantivy::collector::Count;
 
-use super::{terms, AggContext};
+use super::{dates::CalendarInterval, options::MetricKind, terms, AggContext};
 use crate::engine::search::ScoringCollector;
 use crate::error::{AppError, Result};
 
@@ -78,18 +78,12 @@ fn collect<C: tantivy::collector::Collector>(
 
 pub(super) fn supports(obj: &Map<String, Value>) -> bool {
     obj.contains_key("terms")
-        || obj.contains_key("cardinality")
+        || MetricKind::supported(obj)
         || obj.contains_key("range")
         || obj.contains_key("date_histogram")
         || obj.contains_key("histogram")
-        || obj.contains_key("min")
-        || obj.contains_key("max")
-        || obj.contains_key("avg")
-        || obj.contains_key("sum")
-        || obj.contains_key("stats")
         || obj.contains_key("extended_stats")
         || obj.contains_key("percentiles")
-        || obj.contains_key("value_count")
 }
 
 pub(super) fn normalize(def: &Value) -> Result<Value> {
@@ -109,22 +103,16 @@ fn normalize_in_place(def: &mut Value) -> Result<()> {
         .get_mut("date_histogram")
         .and_then(|v| v.as_object_mut())
     {
-        if let Some(cal) = dh.get("calendar_interval").and_then(|v| v.as_str()) {
-            let fixed = match cal.trim() {
-                "1s" | "second" => Some("1s"),
-                "1m" | "minute" => Some("1m"),
-                "1h" | "hour" => Some("1h"),
-                "1d" | "day" => Some("1d"),
-                "1w" | "week" => Some("7d"),
-                "1M" | "month" => Some("30d"),
-                "1q" | "quarter" => Some("90d"),
-                "1y" | "year" => Some("365d"),
-                _ => None,
-            };
-            if let Some(f) = fixed {
-                dh.remove("calendar_interval");
-                dh.insert("fixed_interval".into(), Value::String(f.to_string()));
-            }
+        if let Some(interval) = dh
+            .get("calendar_interval")
+            .and_then(Value::as_str)
+            .and_then(|raw| raw.parse::<CalendarInterval>().ok())
+        {
+            dh.remove("calendar_interval");
+            dh.insert(
+                "fixed_interval".into(),
+                Value::String(interval.fixed_interval().into()),
+            );
         }
     }
 

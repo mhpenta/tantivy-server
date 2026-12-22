@@ -2,24 +2,23 @@
 
 mod dates;
 mod native;
+mod options;
 mod stored;
 mod terms;
+mod top_hits;
 
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 use tantivy::collector::Count;
 use tantivy::query::{BooleanQuery, Occur, Query};
-use tantivy::schema::Field;
 use tantivy::{Index, Searcher};
 
+use self::options::FieldAggregation;
 use crate::engine::fast_field_cache::FastFieldCache;
-use crate::engine::highlight::HighlightRequest;
 use crate::engine::query::{compile_es_query_with_cache, CompiledQuery, HighlightSpec};
 use crate::engine::schema::CompiledSchema;
-use crate::engine::search::{
-    execute_single_index_hits, HitContext, ScoringCollector, SearchContext, SortSpec, SourceFilter,
-};
+use crate::engine::search::ScoringCollector;
 use crate::error::{AppError, Result};
 
 #[derive(Clone, Copy)]
@@ -98,11 +97,19 @@ fn execute_aggregations_inner(
         };
         if is_custom(obj) {
             custom_aggs.push((name, obj));
-        } else if let Some(terms) = terms::fast_terms(obj, schema, shards.len() > 1) {
-            fast_terms_aggs.push((name, terms));
-        } else if let Some(target) = stored::target(obj, schema) {
-            stored_fallback_aggs.push((name.as_str(), target));
-        } else if native::supports(obj) {
+            continue;
+        }
+        if let Some(agg) = FieldAggregation::parse(obj) {
+            if agg.needs_source(schema) {
+                stored_fallback_aggs.push((name.as_str(), agg));
+                continue;
+            }
+            if let Some(terms) = terms::fast_terms(agg, schema, shards.len() > 1) {
+                fast_terms_aggs.push((name, terms));
+                continue;
+            }
+        }
+        if native::supports(obj) {
             native_aggs_json.insert(name.clone(), native::normalize(def)?);
         } else {
             return Err(AppError::Invalid(format!(
@@ -183,12 +190,6 @@ fn aggregation_schema<'a>(
     Ok(Some(schema))
 }
 
-fn fast_field(schema: &CompiledSchema, name: &str) -> Option<Field> {
-    schema
-        .field_handle(name)
-        .filter(|&field| schema.tantivy_schema.get_field_entry(field).is_fast())
-}
-
 fn bucket_response(buckets: Vec<Value>) -> Value {
     let mut out = Map::new();
     out.insert("buckets".into(), Value::Array(buckets));
@@ -215,7 +216,7 @@ fn is_custom(obj: &Map<String, Value>) -> bool {
 fn needs_custom_execution(subs: &Map<String, Value>, schema: &CompiledSchema) -> bool {
     subs.values().filter_map(Value::as_object).any(|obj| {
         is_custom(obj)
-            || stored::target(obj, schema).is_some()
+            || FieldAggregation::parse(obj).is_some_and(|agg| agg.needs_source(schema))
             || sub_aggs(obj).is_some_and(|nested| needs_custom_execution(nested, schema))
     })
 }
@@ -272,12 +273,12 @@ fn execute_custom_agg(
     obj: &Map<String, Value>,
     shards: &[AggContext<'_>],
 ) -> Result<PartialAggregation<Value>> {
-    if let Some(dh_obj) = obj.get("date_histogram").and_then(|v| v.as_object()) {
-        return dates::histogram(dh_obj, obj, shards);
+    if let Some(dh_obj) = obj.get("date_histogram").and_then(Value::as_object) {
+        return dates::histogram(dh_obj, sub_aggs(obj), shards);
     }
 
-    if let Some(dr_obj) = obj.get("date_range").and_then(|v| v.as_object()) {
-        return dates::range(dr_obj, obj, shards);
+    if let Some(dr_obj) = obj.get("date_range").and_then(Value::as_object) {
+        return dates::range(dr_obj, sub_aggs(obj), shards);
     }
 
     if let Some(filter_q_raw) = obj.get("filter") {
@@ -334,104 +335,8 @@ fn execute_custom_agg(
         });
     }
 
-    if let Some(th) = obj.get("top_hits").and_then(|v| v.as_object()) {
-        let size = th
-            .get("size")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(3)
-            .min(100) as usize;
-        let from = th.get("from").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let window = from.saturating_add(size);
-        let (sort_specs, has_explicit_sort) = match th.get("sort") {
-            Some(s) => (SortSpec::parse_es_sort(s, shards[0].schema)?, true),
-            None => (vec![SortSpec::Score { desc: true }], false),
-        };
-        let source_filter = SourceFilter::from_es(th.get("_source"))?;
-        let th_hl_req = match th.get("highlight") {
-            Some(h) if !h.is_null() => Some(HighlightRequest::from_es_value(h)?),
-            _ => None,
-        };
-
-        let mut hits = Vec::new();
-        let mut total = 0;
-        let mut max_score: Option<f64> = None;
-        for &AggContext {
-            searcher,
-            schema,
-            index_name,
-            hl_spec,
-            query,
-            force_scoring,
-            fast_field_cache,
-            ..
-        } in shards
-        {
-            let local;
-            let specs = match th.get("sort") {
-                Some(sort) if !std::ptr::eq(schema, shards[0].schema) => {
-                    local = SortSpec::parse_es_sort(sort, schema)?;
-                    SortSpec::check_compatible(&sort_specs, &local)?;
-                    &local
-                }
-                _ => &sort_specs,
-            };
-            let part = execute_single_index_hits(
-                SearchContext {
-                    hit: HitContext {
-                        searcher,
-                        schema,
-                        index_name,
-                        source_filter: &source_filter,
-                        hl_req: th_hl_req.as_ref(),
-                        hl_spec,
-                    },
-                    query,
-                    from: 0,
-                    size: window.min(searcher.num_docs() as usize),
-                    track_total_hits: true,
-                    track_scores: false,
-                    force_scoring_for_filter: force_scoring,
-                    sort_specs: specs,
-                    has_explicit_sort,
-                    search_after: None,
-                    collapse: None,
-                    fast_field_cache,
-                },
-                None,
-            )?;
-
-            total += part.total;
-            if let Some(s) = part.max_score {
-                max_score = Some(max_score.map_or(s, |m| m.max(s)));
-            }
-            hits.extend(part.hits);
-        }
-        if shards.len() > 1 {
-            hits.sort_by(|a, b| match (&a.sort, &b.sort) {
-                (Some(a), Some(b)) => super::search::cmp_sort_keys(a, b, &sort_specs),
-                _ => b
-                    .score
-                    .unwrap_or_default()
-                    .total_cmp(&a.score.unwrap_or_default())
-                    .then_with(|| a.id.cmp(&b.id)),
-            });
-        }
-        let hits_json: Vec<Value> = hits
-            .into_iter()
-            .skip(from)
-            .take(size)
-            .map(|h| h.to_es_json())
-            .collect();
-        return Ok(PartialAggregation {
-            value: json!({
-                "hits": {
-                    "total": { "value": total, "relation": "eq" },
-                    "max_score": max_score,
-                    "hits": hits_json
-                }
-            }),
-            total: Some(total),
-        });
+    if let Some(raw) = obj.get("top_hits").and_then(Value::as_object) {
+        return top_hits::execute(raw, shards);
     }
 
     Err(AppError::Invalid("unsupported custom aggregation".into()))

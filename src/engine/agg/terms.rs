@@ -11,32 +11,13 @@ use tantivy::query::{EmptyQuery, Query, TermQuery};
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocId, Score, SegmentOrdinal, SegmentReader, Term};
 
-use super::{fast_field, needs_custom_execution, sub_aggs, AggContext, PartialAggregation};
+use super::options::{FieldAggregation, TermsOptions};
+use super::{needs_custom_execution, AggContext, PartialAggregation};
 use crate::engine::fast_field_cache::{decode_ordinal, FastFieldCache, LazyColumn};
 use crate::engine::schema::{CompiledSchema, FieldKind};
 use crate::error::Result;
 
-#[derive(Clone, Copy)]
-pub(super) struct TermsOptions<'a> {
-    size: usize,
-    min_doc_count: u64,
-    order: TermsOrder,
-    children: Option<&'a Map<String, Value>>,
-}
-
-impl<'a> TermsOptions<'a> {
-    pub(super) fn parse(terms: &Map<String, Value>, outer: &'a Map<String, Value>) -> Self {
-        Self {
-            size: terms.get("size").and_then(Value::as_u64).unwrap_or(10) as usize,
-            min_doc_count: terms
-                .get("min_doc_count")
-                .and_then(Value::as_u64)
-                .unwrap_or(1),
-            order: TermsOrder::parse(terms.get("order")),
-            children: sub_aggs(outer),
-        }
-    }
-
+impl TermsOptions<'_> {
     // Only materialize JSON keys and child queries for the buckets that survive truncation.
     pub(super) fn finish<K: Into<Value>>(
         self,
@@ -86,37 +67,27 @@ enum FastField {
 }
 
 pub(super) struct FastTerms<'a> {
-    name: &'a str,
     field: FastField,
     options: TermsOptions<'a>,
 }
 
 pub(super) fn fast_terms<'a>(
-    obj: &'a Map<String, Value>,
+    agg: FieldAggregation<'a>,
     schema: &CompiledSchema,
     distributed: bool,
 ) -> Option<FastTerms<'a>> {
-    let terms = obj.get("terms")?.as_object()?;
-    let name = terms.get("field")?.as_str()?;
-    fast_field(schema, name)?;
-    let field = match schema.field_spec(name)?.kind {
+    let FieldAggregation::Terms(options) = agg else {
+        return None;
+    };
+    if !options.supports_fast_path {
+        return None;
+    }
+    let field = match schema.field_spec(options.field)?.kind {
         FieldKind::I64 => FastField::Integer,
         FieldKind::Keyword => FastField::Keyword,
         _ => return None,
     };
-    // Leave unsupported options and entirely native subtrees to Tantivy.
-    if terms
-        .keys()
-        .any(|k| !matches!(k.as_str(), "field" | "size" | "min_doc_count" | "order"))
-    {
-        return None;
-    }
-    if let Some(order) = terms.get("order").and_then(Value::as_object) {
-        if order.len() != 1 || !(order.contains_key("_count") || order.contains_key("_key")) {
-            return None;
-        }
-    }
-    let options = TermsOptions::parse(terms, obj);
+    // Leave entirely native subtrees to Tantivy.
     if !distributed
         && options
             .children
@@ -124,16 +95,12 @@ pub(super) fn fast_terms<'a>(
     {
         return None;
     }
-    Some(FastTerms {
-        name,
-        field,
-        options,
-    })
+    Some(FastTerms { field, options })
 }
 
 impl FastTerms<'_> {
     pub(super) fn execute(self, shards: &[AggContext<'_>]) -> Result<PartialAggregation<Value>> {
-        let name = self.name;
+        let name = self.options.field;
         let query =
             |term| Ok(Box::new(TermQuery::new(term, IndexRecordOption::Basic)) as Box<dyn Query>);
         match self.field {
@@ -203,39 +170,6 @@ fn merge_counts<K: Eq + Hash>(
         }
     }
     Ok((merged, total))
-}
-
-#[derive(Clone, Copy)]
-enum TermsOrder {
-    CountDesc,
-    CountAsc,
-    KeyAsc,
-    KeyDesc,
-}
-
-impl TermsOrder {
-    fn parse(raw: Option<&Value>) -> Self {
-        let Some((key, direction)) = raw.and_then(Value::as_object).and_then(|o| o.iter().next())
-        else {
-            return Self::CountDesc;
-        };
-        let desc = direction.as_str().map(|s| s.eq_ignore_ascii_case("desc"));
-        match (key.as_str(), desc) {
-            ("_key", Some(true)) => Self::KeyDesc,
-            ("_key", _) => Self::KeyAsc,
-            (_, Some(false)) => Self::CountAsc,
-            _ => Self::CountDesc,
-        }
-    }
-
-    fn compare(self, count: Ordering, key: impl FnOnce() -> Ordering) -> Ordering {
-        match self {
-            Self::CountDesc => count.reverse().then_with(key),
-            Self::CountAsc => count.then_with(key),
-            Self::KeyAsc => key(),
-            Self::KeyDesc => key().reverse(),
-        }
-    }
 }
 
 // Use at most 4 KiB of direct counters per segment for compact value ranges.
@@ -483,6 +417,7 @@ impl SegmentCollector for FastTermsStrSegmentCollector {
 
 #[cfg(test)]
 mod tests {
+    use super::super::options::BucketOrder;
     use super::*;
     use serde_json::json;
 
@@ -517,7 +452,7 @@ mod tests {
             (Some(json!({"_key":"asc"})), ["a", "b", "c"]),
             (Some(json!({"_key":"DESC"})), ["c", "b", "a"]),
         ] {
-            let order = TermsOrder::parse(raw.as_ref());
+            let order = BucketOrder::for_terms(raw.as_ref());
             let mut buckets = [("c", 2), ("a", 2), ("b", 1)];
             buckets.sort_by(|a, b| order.compare(a.1.cmp(&b.1), || a.0.cmp(b.0)));
             assert_eq!(buckets.map(|(key, _)| key), expected);

@@ -59,13 +59,12 @@ enum QsToken {
 /// and boosts (`^2.0`). Invalid syntax returns `AppError::Invalid` (HTTP 400 `parsing_exception`)
 /// instead of silently dropping tokens.
 pub(super) fn compile_query_string(
-    val: &Value,
+    options: QueryStringOptions<'_>,
     schema: &CompiledSchema,
     index: &Index,
     mode: ClauseMode,
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
-    let options = QueryStringOptions::parse(val)?;
     let raw_query = options.query.unwrap_or_default().trim();
     let boost = options.boost;
     if raw_query.is_empty() {

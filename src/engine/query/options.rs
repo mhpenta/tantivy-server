@@ -5,17 +5,8 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use tantivy::Score;
 
+use crate::engine::request::or_default;
 use crate::error::{AppError, Result};
-
-// These optional scalar settings have historically ignored values of the
-// wrong type. Only use this with an already parsed JSON value.
-fn or_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    Ok(T::deserialize(deserializer).unwrap_or_default())
-}
 
 fn optional_boost<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Score>, D::Error> {
     let number: Option<f64> = or_default(d)?;
@@ -412,4 +403,24 @@ pub(super) fn exists_field(raw: &Value) -> Result<&str> {
     raw.get("field")
         .and_then(Value::as_str)
         .ok_or_else(|| AppError::Invalid("exists query requires 'field'".into()))
+}
+
+/// Nested objects are indexed as dotted fields on the parent. The child query
+/// inherits the surrounding clause context, regardless of path or score_mode.
+pub(super) struct NestedOptions<'a> {
+    pub(super) query: &'a Value,
+}
+
+impl<'a> TryFrom<&'a Value> for NestedOptions<'a> {
+    type Error = AppError;
+
+    fn try_from(raw: &'a Value) -> Result<Self> {
+        let obj = raw
+            .as_object()
+            .ok_or_else(|| AppError::Invalid("nested query must be an object".into()))?;
+        let query = obj
+            .get("query")
+            .ok_or_else(|| AppError::Invalid("nested query requires 'query'".into()))?;
+        Ok(Self { query })
+    }
 }
