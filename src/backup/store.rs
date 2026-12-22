@@ -58,7 +58,12 @@ impl StoreLayout {
         self.join(&[snapshot_name, "manifest.json"])
     }
 
-    pub fn snapshot_file_path(&self, snapshot_name: &str, index_name: &str, rel_path: &str) -> String {
+    pub fn snapshot_file_path(
+        &self,
+        snapshot_name: &str,
+        index_name: &str,
+        rel_path: &str,
+    ) -> String {
         self.join(&[snapshot_name, index_name, rel_path])
     }
 
@@ -410,7 +415,10 @@ impl GcsStore {
             .map_err(|e| AppError::Internal(format!("gcloud storage cat failed: {e}")))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            if stderr.contains("matched no objects") || stderr.contains("404") || stderr.contains("NotFound") {
+            if stderr.contains("matched no objects")
+                || stderr.contains("404")
+                || stderr.contains("NotFound")
+            {
                 return Err(AppError::NotFound(format!("object '{key}' not found")));
             }
             return Err(AppError::Internal(format!(
@@ -460,7 +468,9 @@ impl GcsStore {
             .map_err(|e| AppError::Internal(format!("gcloud storage ls failed: {e}")))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            if stderr.contains("matched no objects") || stderr.contains("One or more URLs matched no objects") {
+            if stderr.contains("matched no objects")
+                || stderr.contains("One or more URLs matched no objects")
+            {
                 return Ok(Vec::new());
             }
             return Err(AppError::Internal(format!(

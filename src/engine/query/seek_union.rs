@@ -8,7 +8,7 @@ use tantivy::{
 };
 
 /// Lightweight seek-friendly union of exact [`TermQuery`] clauses for use inside conjunctions
-/// (e.g. `bool.filter(cik, filing_date)` + `bool.must(match("a b c"))`).
+/// (e.g. `bool.filter(company_id, report_date)` + `bool.must(match("a b c"))`).
 ///
 /// Unlike Tantivy's `BufferedUnionScorer` (which eagerly decodes and BM25-scores a 4,096-doc
 /// `HORIZON` window on construction and on every `seek` jump >= 4,096 docs), this scorer:
@@ -58,11 +58,7 @@ struct SeekableTermUnionWeight {
 }
 
 impl SeekableTermUnionWeight {
-    fn build_scorers(
-        &self,
-        reader: &SegmentReader,
-        boost: Score,
-    ) -> tantivy::Result<BuildResult> {
+    fn build_scorers(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<BuildResult> {
         let mut scorers = Vec::with_capacity(self.weights.len());
         for w in &self.weights {
             let s = w.scorer(reader, boost)?;
@@ -317,7 +313,10 @@ mod tests {
     #[test]
     fn seekable_union_matches_boolean_query_scores_and_counts() {
         let mut sb = Schema::builder();
-        let cik = sb.add_i64_field("cik", NumericOptions::default().set_indexed().set_fast());
+        let company_id = sb.add_i64_field(
+            "company_id",
+            NumericOptions::default().set_indexed().set_fast(),
+        );
         let text = sb.add_text_field("text", TEXT);
         let schema = sb.build();
 
@@ -328,13 +327,13 @@ mod tests {
             "severance restructuring",
             "fuel freight energy",
             "clinical severance margin",
-            "unrelated corporate filing",
+            "unrelated corporate report",
             "fuel clinical severance guidance",
         ];
         for i in 0..2_000i64 {
             writer
                 .add_document(doc!(
-                    cik => 100 + (i % 17),
+                    company_id => 100 + (i % 17),
                     text => vocab[(i as usize) % vocab.len()],
                 ))
                 .unwrap();
@@ -378,10 +377,16 @@ mod tests {
 
         // Standalone parity (count + top-20 doc addresses and BM25 scores).
         let (n_top, n_cnt) = searcher
-            .search(&native_union, &(TopDocs::with_limit(20).order_by_score(), Count))
+            .search(
+                &native_union,
+                &(TopDocs::with_limit(20).order_by_score(), Count),
+            )
             .unwrap();
         let (s_top, s_cnt) = searcher
-            .search(&seek_union, &(TopDocs::with_limit(20).order_by_score(), Count))
+            .search(
+                &seek_union,
+                &(TopDocs::with_limit(20).order_by_score(), Count),
+            )
             .unwrap();
         assert_eq!(s_cnt, n_cnt);
         assert_eq!(searcher.search(&seek_union, &Count).unwrap(), n_cnt);
@@ -391,27 +396,33 @@ mod tests {
             assert!((ss - ns).abs() < 1e-5, "score mismatch: {ss} vs {ns}");
         }
 
-        // Intersected with selective CIK filter (exercises scorer_danger + seek_danger).
-        let cik_q: Box<dyn Query> = Box::new(ConstScoreQuery::new(
+        // Intersected with selective company filter (exercises scorer_danger + seek_danger).
+        let company_query: Box<dyn Query> = Box::new(ConstScoreQuery::new(
             Box::new(TermQuery::new(
-                Term::from_field_i64(cik, 105),
+                Term::from_field_i64(company_id, 105),
                 IndexRecordOption::Basic,
             )),
             0.0,
         ));
         let native_bool = BooleanQuery::new(vec![
-            (Occur::Must, cik_q.box_clone()),
+            (Occur::Must, company_query.box_clone()),
             (Occur::Must, Box::new(native_union)),
         ]);
         let seek_bool = BooleanQuery::new(vec![
-            (Occur::Must, cik_q),
+            (Occur::Must, company_query),
             (Occur::Must, Box::new(seek_union)),
         ]);
         let (nb_top, nb_cnt) = searcher
-            .search(&native_bool, &(TopDocs::with_limit(20).order_by_score(), Count))
+            .search(
+                &native_bool,
+                &(TopDocs::with_limit(20).order_by_score(), Count),
+            )
             .unwrap();
         let (sb_top, sb_cnt) = searcher
-            .search(&seek_bool, &(TopDocs::with_limit(20).order_by_score(), Count))
+            .search(
+                &seek_bool,
+                &(TopDocs::with_limit(20).order_by_score(), Count),
+            )
             .unwrap();
         assert_eq!(sb_cnt, nb_cnt);
         assert_eq!(searcher.search(&seek_bool, &Count).unwrap(), nb_cnt);

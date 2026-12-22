@@ -18,10 +18,10 @@ fn fixture() -> Result<(CompiledSchema, Index)> {
     register_analyzers(&index);
     let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
     for (rank, (body, tag, name)) in [
-        ("market risk factors", "10-K", "Apple Computer"),
-        ("risk in the market", "10-K", "Apple"),
-        ("credit risk", "10-Q", "Bank"),
-        ("market outlook", "10-Q", "Energy"),
+        ("market risk factors", "10-X", "Apple Computer"),
+        ("risk in the market", "10-X", "Apple"),
+        ("credit risk", "10-Y", "Bank"),
+        ("market outlook", "10-Y", "Energy"),
     ]
     .into_iter()
     .enumerate()
@@ -40,18 +40,18 @@ fn fixture() -> Result<(CompiledSchema, Index)> {
 fn benchmark_structural_query_compilation() -> Result<()> {
     let (schema, index) = fixture()?;
     for (name, raw) in [
-        ("term", json!({"term":{"tag":"10-K"}})),
+        ("term", json!({"term":{"tag":"10-X"}})),
         (
             "conjunction",
             json!({"bool":{
-                "filter":[{"range":{"rank":{"gte":0}}},{"term":{"tag":"10-K"}}],
+                "filter":[{"range":{"rank":{"gte":0}}},{"term":{"tag":"10-X"}}],
                 "must":{"match":{"body":"market risk"}}
             }}),
         ),
         (
             "optional",
             json!({"bool":{
-                "should":[{"match":{"body":"market"}},{"term":{"tag":"10-Q"}}],
+                "should":[{"match":{"body":"market"}},{"term":{"tag":"10-Y"}}],
                 "must_not":{"term":{"rank":2}},"minimum_should_match":"50%","boost":2
             }}),
         ),
@@ -91,12 +91,12 @@ fn boolean_groups_keep_defaults_scores_and_highlight_scope() -> Result<()> {
     };
     let risk = json!({"match":{"body":"risk"}});
     let market = json!({"match":{"body":"market"}});
-    let filing = json!({"term":{"tag":"10-K"}});
+    let report = json!({"term":{"tag":"10-X"}});
     assert_eq!(
         hits(json!({"bool":{"must":null,"filter":[],"should":null,"must_not":null,"boost":3}}))?,
         hits(json!({}))?
     );
-    assert_eq!(hits(json!({"bool":{"must_not":filing}}))?.len(), 2);
+    assert_eq!(hits(json!({"bool":{"must_not":report}}))?.len(), 2);
     assert_eq!(hits(json!({"bool":{"should":risk}}))?.len(), 3);
     assert_eq!(
         hits(json!({"bool":{"should":[risk,market],"minimum_should_match":"100%"}}))?.len(),
@@ -107,14 +107,14 @@ fn boolean_groups_keep_defaults_scores_and_highlight_scope() -> Result<()> {
         hits(json!({"bool":{"must":risk,"should":market}}))?.len(),
         3
     );
-    let raw = json!({"bool":{"must":risk,"filter":filing,"must_not":{"match":{"body":"factors"}}}});
+    let raw = json!({"bool":{"must":risk,"filter":report,"must_not":{"match":{"body":"factors"}}}});
     let result = hits(raw.clone())?;
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].1.doc_id, 1);
     assert_eq!(
         result,
         hits(json!({"bool":{
-            "must":[risk],"filter":[filing],"must_not":[{"match":{"body":"factors"}}]
+            "must":[risk],"filter":[report],"must_not":[{"match":{"body":"factors"}}]
         }}))?
     );
     let hl = compile_es_query(&raw, &schema, &index)?.highlight;
@@ -144,7 +144,7 @@ fn nested_queries_preserve_parent_context_and_dotted_fields() -> Result<()> {
         );
     }
     let filtered =
-        json!({"bool":{"filter":{"nested":{"query":inner}},"must":{"term":{"tag":"10-K"}}}});
+        json!({"bool":{"filter":{"nested":{"query":inner}},"must":{"term":{"tag":"10-X"}}}});
     let compiled = compile_es_query(&filtered, &schema, &index)?;
     assert!(!compiled.highlight.terms.contains_key("company.name"));
     assert_eq!(

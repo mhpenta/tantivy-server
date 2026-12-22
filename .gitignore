@@ -1,5 +1,6 @@
 bench/
 /target/
 /data/
+/config.yaml
 *.log
 .DS_Store

@@ -530,9 +530,12 @@ mod tests {
     #[test]
     fn cached_range_matches_tantivy_range_and_reuses_cache() {
         let mut sb = Schema::builder();
-        let cik = sb.add_i64_field("cik", NumericOptions::default().set_indexed().set_fast());
+        let company_id = sb.add_i64_field(
+            "company_id",
+            NumericOptions::default().set_indexed().set_fast(),
+        );
         let dt = sb.add_date_field(
-            "filing_date",
+            "report_date",
             DateOptions::default()
                 .set_precision(DateTimePrecision::Milliseconds)
                 .set_indexed()
@@ -545,17 +548,17 @@ mod tests {
         let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
         writer.set_merge_policy(Box::new(NoMergePolicy));
 
-        // 3 segments with piecewise-constant dates and CIKs (triggers BlockwiseLinear).
+        // 3 segments with piecewise-constant dates and company IDs (triggers BlockwiseLinear).
         let base_ms: i64 = 1_577_836_800_000; // 2020-01-01T00:00:00Z
         let day_ms: i64 = 86_400_000;
         for seg in 0..3i64 {
             for i in 0..1_200i64 {
-                let d_cik = 1000 + (i / 100) + seg * 5;
+                let d_company_id = 1000 + (i / 100) + seg * 5;
                 let d_ms = base_ms + (seg * 400 + (i / 30) * 10) * day_ms;
                 let d_score = (i % 50) as f64 * 0.5 - 10.0;
                 writer
                     .add_document(doc!(
-                        cik => d_cik,
+                        company_id => d_company_id,
                         dt => DateTime::from_timestamp_millis(d_ms),
                         score => d_score,
                     ))
@@ -590,7 +593,10 @@ mod tests {
                 Bound::Included(base_ms + 5000 * day_ms),
                 Bound::Included(base_ms + 6000 * day_ms),
             ),
-            (Bound::Included(base_ms - day_ms), Bound::Included(base_ms + 5000 * day_ms)),
+            (
+                Bound::Included(base_ms - day_ms),
+                Bound::Included(base_ms + 5000 * day_ms),
+            ),
         ];
 
         for (lo, hi) in cases {
@@ -601,7 +607,7 @@ mod tests {
                 hi_dt.map(|d| Term::from_field_date(dt, d)),
             );
             let cached = CachedFastFieldRangeQuery::new(
-                "filing_date",
+                "report_date",
                 CachedRangeBounds::Date {
                     lower: lo_dt,
                     upper: hi_dt,
@@ -612,21 +618,27 @@ mod tests {
             let actual = searcher.search(&cached, &Count).unwrap();
             assert_eq!(actual, expected, "mismatch for date bounds {lo:?}..{hi:?}");
 
-            // Also verify intersection with a selective CIK term (exercises scorer_danger!).
-            let cik_q: Box<dyn Query> = Box::new(ConstScoreQuery::new(
+            // Also verify intersection with a selective company term (exercises scorer_danger!).
+            let company_query: Box<dyn Query> = Box::new(ConstScoreQuery::new(
                 Box::new(TermQuery::new(
-                    Term::from_field_i64(cik, 1006),
+                    Term::from_field_i64(company_id, 1006),
                     IndexRecordOption::Basic,
                 )),
                 0.0,
             ));
             let native_bool = BooleanQuery::new(vec![
-                (Occur::Must, cik_q.box_clone()),
-                (Occur::Must, Box::new(ConstScoreQuery::new(Box::new(native), 0.0))),
+                (Occur::Must, company_query.box_clone()),
+                (
+                    Occur::Must,
+                    Box::new(ConstScoreQuery::new(Box::new(native), 0.0)),
+                ),
             ]);
             let cached_bool = BooleanQuery::new(vec![
-                (Occur::Must, cik_q),
-                (Occur::Must, Box::new(ConstScoreQuery::new(Box::new(cached), 0.0))),
+                (Occur::Must, company_query),
+                (
+                    Occur::Must,
+                    Box::new(ConstScoreQuery::new(Box::new(cached), 0.0)),
+                ),
             ]);
             assert_eq!(
                 searcher.search(&cached_bool, &Count).unwrap(),
@@ -635,7 +647,7 @@ mod tests {
             );
         }
 
-        // Only 3 segments exist for `filing_date` -> at most 3 cache misses across all 12 queries!
+        // Only 3 segments exist for `report_date` -> at most 3 cache misses across all 12 queries!
         assert_eq!(cache.miss_count(), 3);
         assert!(cache.hit_count() >= 20);
 
@@ -661,9 +673,12 @@ mod tests {
     #[test]
     fn danger_path_skips_range_on_non_matching_segments() {
         let mut sb = Schema::builder();
-        let cik = sb.add_i64_field("cik", NumericOptions::default().set_indexed().set_fast());
+        let company_id = sb.add_i64_field(
+            "company_id",
+            NumericOptions::default().set_indexed().set_fast(),
+        );
         let dt = sb.add_date_field(
-            "filing_date",
+            "report_date",
             DateOptions::default()
                 .set_precision(DateTimePrecision::Milliseconds)
                 .set_indexed()
@@ -678,7 +693,7 @@ mod tests {
             for i in 0..200i64 {
                 writer
                     .add_document(doc!(
-                        cik => seg + 1,
+                        company_id => seg + 1,
                         dt => DateTime::from_timestamp_millis(1_700_000_000_000 + i * 86_400_000),
                     ))
                     .unwrap();
@@ -694,14 +709,14 @@ mod tests {
         let searcher = reader.searcher();
         let cache = Arc::new(FastFieldCache::new());
 
-        // CIK = 2 only exists in segment 1; putting TermQuery before CachedFastFieldRangeQuery
-        // should short-circuit segments 0 and 2 without even opening `filing_date` on them!
+        // company = 2 only exists in segment 1; putting TermQuery before CachedFastFieldRangeQuery
+        // should short-circuit segments 0 and 2 without even opening `report_date` on them!
         let bq = BooleanQuery::new(vec![
             (
                 Occur::Must,
                 Box::new(ConstScoreQuery::new(
                     Box::new(TermQuery::new(
-                        Term::from_field_i64(cik, 2),
+                        Term::from_field_i64(company_id, 2),
                         IndexRecordOption::Basic,
                     )),
                     0.0,
@@ -711,7 +726,7 @@ mod tests {
                 Occur::Must,
                 Box::new(ConstScoreQuery::new(
                     Box::new(CachedFastFieldRangeQuery::new(
-                        "filing_date",
+                        "report_date",
                         CachedRangeBounds::Date {
                             lower: Bound::Included(DateTime::from_timestamp_millis(
                                 1_700_000_000_000 + 50 * 86_400_000,
@@ -727,7 +742,7 @@ mod tests {
 
         let count = searcher.search(&bq, &Count).unwrap();
         assert_eq!(count, 150);
-        // Only the 1 segment containing CIK 2 opened `filing_date`!
+        // Only the 1 segment containing company 2 opened `report_date`!
         assert_eq!(cache.miss_count(), 1);
     }
 }

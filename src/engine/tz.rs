@@ -161,7 +161,9 @@ impl TimeZone {
             if trimmed.is_empty() {
                 return None;
             }
-            if !self.is_utc() && !has_explicit_tz_offset(trimmed) && !trimmed.eq_ignore_ascii_case("now")
+            if !self.is_utc()
+                && !has_explicit_tz_offset(trimmed)
+                && !trimmed.eq_ignore_ascii_case("now")
             {
                 // Parse as wall-clock local time in `self`.
                 for fmt in [
@@ -181,7 +183,9 @@ impl TimeZone {
                     }
                 }
                 if trimmed.len() == 7 && trimmed.as_bytes()[4] == b'-' {
-                    if let (Ok(y), Ok(m)) = (trimmed[0..4].parse::<i32>(), trimmed[5..7].parse::<u32>()) {
+                    if let (Ok(y), Ok(m)) =
+                        (trimmed[0..4].parse::<i32>(), trimmed[5..7].parse::<u32>())
+                    {
                         let d = NaiveDate::from_ymd_opt(y, m, 1)?;
                         return Some(self.local_naive_to_utc_ms(d.and_hms_opt(0, 0, 0)?));
                     }
@@ -244,7 +248,10 @@ pub fn format_es_date(ts_ms: i64, tz: &TimeZone, format: Option<&str>) -> Result
     };
 
     match raw {
-        "" | "strict_date_optional_time" | "date_optional_time" | "strict_date_time"
+        ""
+        | "strict_date_optional_time"
+        | "date_optional_time"
+        | "strict_date_time"
         | "date_time" => return Ok(default_rfc()),
         "strict_date_time_no_millis" | "date_time_no_millis" => {
             return Ok(if dt.offset().local_minus_utc() == 0 {
@@ -371,13 +378,22 @@ mod tests {
         let tz = TimeZone::parse(Some("America/New_York")).expect("load America/New_York");
         // 2024-01-15T12:00:00Z -> EST (-05:00)
         let jan = ChronoDateTime::parse_from_rfc3339("2024-01-15T12:00:00Z").unwrap();
-        assert_eq!(tz.offset_at_secs(jan.timestamp()).local_minus_utc(), -5 * 3600);
+        assert_eq!(
+            tz.offset_at_secs(jan.timestamp()).local_minus_utc(),
+            -5 * 3600
+        );
         // 2024-07-15T12:00:00Z -> EDT (-04:00)
         let jul = ChronoDateTime::parse_from_rfc3339("2024-07-15T12:00:00Z").unwrap();
-        assert_eq!(tz.offset_at_secs(jul.timestamp()).local_minus_utc(), -4 * 3600);
+        assert_eq!(
+            tz.offset_at_secs(jul.timestamp()).local_minus_utc(),
+            -4 * 3600
+        );
         // Far-future 2045-07-15T12:00:00Z via POSIX footer -> EDT (-04:00)
         let fut = ChronoDateTime::parse_from_rfc3339("2045-07-15T12:00:00Z").unwrap();
-        assert_eq!(tz.offset_at_secs(fut.timestamp()).local_minus_utc(), -4 * 3600);
+        assert_eq!(
+            tz.offset_at_secs(fut.timestamp()).local_minus_utc(),
+            -4 * 3600
+        );
 
         // Midnight local wall-clock on 2024-07-01 in NY is 2024-07-01T04:00:00Z
         let ms = tz.local_ymd_hms_to_utc_ms(2024, 7, 1, 0, 0, 0).unwrap();
@@ -415,9 +431,18 @@ mod tests {
         let ms = ChronoDateTime::parse_from_rfc3339("2024-03-05T09:08:07.123Z")
             .unwrap()
             .timestamp_millis();
-        assert_eq!(format_es_date(ms, &tz, Some("yyyy/MM/dd")).unwrap(), "2024/03/05");
-        assert_eq!(format_es_date(ms, &tz, Some("yyyy-'Q'MM")).unwrap(), "2024-Q03");
-        assert_eq!(format_es_date(ms, &tz, Some("MMM d, yyyy")).unwrap(), "Mar 5, 2024");
+        assert_eq!(
+            format_es_date(ms, &tz, Some("yyyy/MM/dd")).unwrap(),
+            "2024/03/05"
+        );
+        assert_eq!(
+            format_es_date(ms, &tz, Some("yyyy-'Q'MM")).unwrap(),
+            "2024-Q03"
+        );
+        assert_eq!(
+            format_es_date(ms, &tz, Some("MMM d, yyyy")).unwrap(),
+            "Mar 5, 2024"
+        );
     }
 
     #[test]

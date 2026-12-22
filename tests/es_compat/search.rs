@@ -2,16 +2,16 @@ use super::*;
 
 pub(super) async fn seed(app: &axum::Router, name: &str) {
     let mapping = json!({"mappings":{"properties":{
-        "body":{"type":"text"}, "cik":{"type":"long"},
+        "body":{"type":"text"}, "company_id":{"type":"long"},
         "company":{"properties":{"name":{"type":"keyword"}, "ticker":{"type":"keyword"}}}
     }}});
     request_ok(app, Method::PUT, &format!("/{name}"), Some(mapping)).await;
     let data = r#"{"index":{"_id":"a"}}
-{"cik":1,"body":"risk risk risk risk risk","company":{"name":"Acme","ticker":"ACME"},"owners":[{"name":"Nancy","other":1},{"name":"Sam","other":2}]}
+{"company_id":1,"body":"risk risk risk risk risk","company":{"name":"Acme","ticker":"ACME"},"owners":[{"name":"Nancy","other":1},{"name":"Sam","other":2}]}
 {"index":{"_id":"b"}}
-{"cik":2,"body":"risk in the market outlook plus some more really long text with terms and earnings of the fiscal year"}
+{"company_id":2,"body":"risk in the market outlook plus some more really long text with terms and earnings of the fiscal year"}
 {"index":{"_id":"c"}}
-{"cik":3,"body":"market earnings"}
+{"company_id":3,"body":"market earnings"}
 "#;
     let (s, bulk) = send_raw(
         app,
@@ -38,11 +38,17 @@ async fn count_honors_url_query_and_search_precedence() {
             let search = request_ok(
                 &app,
                 method.clone(),
-                &format!("{scope}/_search?q=cik%3A1"),
+                &format!("{scope}/_search?q=company_id%3A1"),
                 body.clone(),
             )
             .await;
-            let count = request_ok(&app, method, &format!("{scope}/_count?q=cik%3A1"), body).await;
+            let count = request_ok(
+                &app,
+                method,
+                &format!("{scope}/_count?q=company_id%3A1"),
+                body,
+            )
+            .await;
             assert_eq!(count["count"], expected);
             assert_eq!(count["count"], search["hits"]["total"]["value"]);
         }
@@ -62,12 +68,12 @@ async fn post_filter_limits_hits_and_totals_without_changing_scores_or_aggregati
     for (route, indexes) in [("/docs/_search", 1), ("/_search", 2)] {
         let mut body = json!({
             "query":{"match":{"body":"risk"}},
-            "aggs":{"by_cik":{"terms":{"field":"cik"}}}
+            "aggs":{"by_company":{"terms":{"field":"company_id"}}}
         });
         let base = request_ok(&app, Method::POST, route, Some(body.clone())).await;
         assert_eq!(base["hits"]["total"]["value"], 2 * indexes);
         assert_eq!(
-            base["aggregations"]["by_cik"]["buckets"]
+            base["aggregations"]["by_company"]["buckets"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -79,7 +85,7 @@ async fn post_filter_limits_hits_and_totals_without_changing_scores_or_aggregati
             .iter()
             .find(|h| h["_id"] == "b")
             .unwrap();
-        body["post_filter"] = json!({"term":{"cik":2}});
+        body["post_filter"] = json!({"term":{"company_id":2}});
         for size in [0, 1] {
             body["size"] = json!(size);
             let resp = request_ok(&app, Method::POST, route, Some(body.clone())).await;
@@ -101,7 +107,8 @@ async fn post_filter_applies_before_scrolling_and_collapse() {
     let dir = TempDir::new().unwrap();
     let (app, engine) = test_app(&dir);
     seed(&app, "docs").await;
-    let mut body = json!({"post_filter":{"range":{"cik":{"gte":2}}},"sort":["cik"],"size":1});
+    let mut body =
+        json!({"post_filter":{"range":{"company_id":{"gte":2}}},"sort":["company_id"],"size":1});
     let first = request_ok(
         &app,
         Method::POST,
@@ -121,7 +128,7 @@ async fn post_filter_applies_before_scrolling_and_collapse() {
     assert_eq!(second["hits"]["hits"][0]["_id"], "c");
 
     body["indexes"] = json!(["docs"]);
-    body["collapse"] = json!({"field":"cik"});
+    body["collapse"] = json!({"field":"company_id"});
     let collapsed = request_ok(&app, Method::POST, "/v1/search", Some(body)).await;
     assert_eq!(collapsed["total"], 2);
     assert_eq!(collapsed["hits"][0]["id"], "b");
@@ -135,7 +142,7 @@ async fn post_filter_preserves_internal_scoring_and_reports_errors() {
     seed(&app, "docs").await;
     let scored = json!({"function_score":{"query":{"match":{"body":"risk"}},"min_score":0.6}});
     for size in [0, 3] {
-        let body = json!({"post_filter":scored, "size":size, "sort":["cik"]});
+        let body = json!({"post_filter":scored, "size":size, "sort":["company_id"]});
         let result = request_ok(&app, Method::POST, "/docs/_search", Some(body)).await;
         assert_eq!(result["hits"]["total"]["value"], 1, "{result}");
         if size > 0 {
@@ -144,7 +151,7 @@ async fn post_filter_preserves_internal_scoring_and_reports_errors() {
     }
     for filter in [
         json!({"unknown":{}}),
-        json!({"function_score":{"field_value_factor":{"field":"cik","factor":0,"modifier":"log"}}}),
+        json!({"function_score":{"field_value_factor":{"field":"company_id","factor":0,"modifier":"log"}}}),
     ] {
         let body = json!({"post_filter":filter});
         let (status, err, _) = send_json(&app, Method::POST, "/docs/_search", Some(body)).await;
@@ -161,11 +168,11 @@ async fn source_filters_project_objects_and_arrays_with_and_without_highlighting
     let expected = json!({"company":{"name":"Acme"},"owners":[{"name":"Nancy"},{"name":"Sam"}]});
     for source in [
         json!(["company.name", "owners.name"]),
-        json!({"excludes":["cik","body","company.ticker","owners.other"]}),
+        json!({"excludes":["company_id","body","company.ticker","owners.other"]}),
         json!({"includes":["company","owners.*"],"excludes":["*.ticker","owners.ot*"]}),
         json!("*.name"),
     ] {
-        let mut body = json!({"query":{"match":{"body":"risk"}},"post_filter":{"term":{"cik":1}},"_source":source});
+        let mut body = json!({"query":{"match":{"body":"risk"}},"post_filter":{"term":{"company_id":1}},"_source":source});
         for highlight in [false, true] {
             if highlight {
                 body["highlight"] = json!({"fields":{"body":{}}});

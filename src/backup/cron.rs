@@ -85,7 +85,9 @@ fn parse_field(raw: &str, min: usize, max: usize, wrap_seven_to_zero: bool) -> R
                     AppError::Invalid(format!("invalid cron step '{s}' in '{raw}'"))
                 })?;
                 if st == 0 {
-                    return Err(AppError::Invalid(format!("cron step cannot be 0 in '{raw}'")));
+                    return Err(AppError::Invalid(format!(
+                        "cron step cannot be 0 in '{raw}'"
+                    )));
                 }
                 (r, st)
             }

@@ -18,8 +18,8 @@ fn fixture() -> Result<(CompiledSchema, Index)> {
     register_analyzers(&index);
     let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
     for (rank, (body, title, tag)) in [
-        ("market risk", "market risk", "SEC"),
-        ("risk factors", "annual report", "sec"),
+        ("market risk", "market risk", "TAG"),
+        ("risk factors", "annual report", "tag"),
         ("market outlook", "credit risk", "other"),
     ]
     .into_iter()
@@ -73,7 +73,7 @@ fn shorthand_defaults_and_operator_rules_preserve_scores() -> Result<()> {
         hits(json!({"term":{"rank":{"value":1,"boost":null}}}))?
     );
     assert_eq!(
-        hits(json!({"terms":{"tag":["SEC","sec"],"boost":1}}))?.len(),
+        hits(json!({"terms":{"tag":["TAG","tag"],"boost":1}}))?.len(),
         2
     );
     assert_eq!(hits(json!({"ids":{"values":[0,"2"]}}))?.len(), 2);
@@ -86,10 +86,10 @@ fn pattern_aliases_and_case_handling_preserve_matches() -> Result<()> {
     let (schema, index) = fixture()?;
     let searcher = index.reader()?.searcher();
     for pattern in [
-        json!({"prefix":{"tag":"SE"}}),
-        json!({"prefix":{"tag":{"value":"SE","case_insensitive":"true"}}}),
-        json!({"wildcard":{"tag":{"wildcard":"S?C"}}}),
-        json!({"wildcard":{"tag":{"value":"S?C","wildcard":"other"}}}),
+        json!({"prefix":{"tag":"TA"}}),
+        json!({"prefix":{"tag":{"value":"TA","case_insensitive":"true"}}}),
+        json!({"wildcard":{"tag":{"wildcard":"T?G"}}}),
+        json!({"wildcard":{"tag":{"value":"T?G","wildcard":"other"}}}),
     ] {
         let query = compile_es_query(&pattern, &schema, &index)?;
         let result = searcher.search(&query.query, &TopDocs::with_limit(3).order_by_score())?;
@@ -218,12 +218,12 @@ fn benchmark_text_query_compilation() -> Result<()> {
         ),
         (
             "prefix",
-            json!({"prefix":{"tag":{"value":"SE","boost":1.5}}}),
+            json!({"prefix":{"tag":{"value":"TA","boost":1.5}}}),
             1000,
         ),
         (
             "wildcard",
-            json!({"wildcard":{"tag":{"wildcard":"S?C"}}}),
+            json!({"wildcard":{"tag":{"wildcard":"T?G"}}}),
             1000,
         ),
     ] {

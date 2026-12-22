@@ -1,5 +1,6 @@
 server:
-  host: "0.0.0.0"
+  # Use "0.0.0.0" to accept remote connections. Enable auth first.
+  host: "127.0.0.1"
   port: 9200
   request_timeout_secs: 30
   max_request_body_mb: 100
@@ -20,13 +21,14 @@ writer:
   group_commit_window_ms: 10
 
 auth:
+  # When enabled, api_keys needs at least one key. Generate one with: openssl rand -hex 32
   enabled: false
-  api_keys:
-    - "changeme-local-key"
+  api_keys: []
 
 cors:
-  allowed_origins:
-    - "*"
+  # Browser origins allowed to call the API, e.g. ["https://app.example.com"].
+  # Empty allows none. "*" allows every website.
+  allowed_origins: []
 
 backup:
   # Supports file:///path, local:///path, gs://bucket/prefix, or s3://bucket/prefix

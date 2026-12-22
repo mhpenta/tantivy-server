@@ -16,13 +16,17 @@ The server supports a subset of the Elasticsearch v8 API. It sends the `X-Elasti
 | Native API | `/v1/indexes`, `/v1/bulk`, and `/v1/search` use their own request and response formats. |
 | Operations | `/_live` reports liveness, `/_ready` checks readiness, and `/_metrics` exposes Prometheus metrics. |
 
+### Elasticsearch client identification
+
+Some Elasticsearch clients check the product identity before sending requests. For compatibility, the server adds `X-Elastic-Product: Elasticsearch` to responses that pass through the request logging middleware. CORS preflight responses bypass that middleware. `GET /` reports version `8.13.0` with the Elasticsearch tagline. To identify this independent implementation, check `version.build_flavor` for `tantivy-server`. The `version.build_hash` field contains this server's own version.
+
 ### Aliases and delete by query
 
 Aliases represent index membership only. Creating an alias with a filter or another unsupported option returns HTTP 400. The server validates the entire alias batch before making changes.
 
-**Upgrading an existing index?** Older versions discarded filters when saving aliases. Those aliases still expose the full index. Check their original definitions before using them for reads or deletes. Put any required filter in the query itself.
+**Upgrading existing indexes** — Older versions discarded filters when saving aliases. Those aliases expose the entire index, including for deletes. Check their original definitions before using them and put any required filter in the query itself.
 
-Both `POST /{index}/_delete_by_query` and `POST /v1/indexes/{index}/delete_by_query` require a query. To delete at most one matching document, send `{"query":{"term":{"cik":42}},"max_docs":1}`. The limit must be a positive integer. It can appear in the body or the URL. Conflicting values and unsupported request options return HTTP 400.
+Both `POST /{index}/_delete_by_query` and `POST /v1/indexes/{index}/delete_by_query` require a query. To delete at most one matching document, send `{"query":{"term":{"company_id":42}},"max_docs":1}`. The limit must be a positive integer. It can appear in the body or the URL. Conflicting values and unsupported request options return HTTP 400.
 
 The writer commits pending changes before selecting matches. For a capped or score-dependent delete, it collects the matching IDs in index scan order, checks for scoring errors, and queues a single deletion targeting those IDs. The reported count comes from that selection. Memory use grows with the selected IDs. Ordinary uncapped queries that do not need scores use Tantivy's direct query deletion.
 

@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use subtle::{Choice, ConstantTimeEq};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowHeaders, Any, CorsLayer};
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
@@ -69,13 +69,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/_health", get(cluster::health))
         .route("/_metrics", get(cluster::metrics))
         .route("/_cluster/health", get(cluster::cluster_health))
-        .route("/_cluster/health/{index}", get(cluster::cluster_health_index))
+        .route(
+            "/_cluster/health/{index}",
+            get(cluster::cluster_health_index),
+        )
         .route("/_nodes", get(cluster::nodes))
         .route("/_cat/indices", get(cluster::cat_indices))
         .route("/_stats", get(cluster::stats_all))
         // Aliases (cluster-level)
         .route("/_alias", get(index::get_aliases_all))
-        .route("/_aliases", get(index::get_aliases_all).post(index::update_aliases))
+        .route(
+            "/_aliases",
+            get(index::get_aliases_all).post(index::update_aliases),
+        )
         .route(
             "/_alias/{alias}",
             get(index::get_alias_by_name).head(index::head_alias_by_name),
@@ -220,8 +226,9 @@ fn build_cors(origins: &[String]) -> CorsLayer {
             Method::HEAD,
             Method::OPTIONS,
         ])
-        .allow_headers(Any);
-    if origins.is_empty() || origins.iter().any(|o| o == "*") {
+        // Browsers require Authorization to be named explicitly on preflight.
+        .allow_headers(AllowHeaders::mirror_request());
+    if origins.iter().any(|o| o == "*") {
         base.allow_origin(Any)
     } else {
         let parsed: Vec<HeaderValue> = origins

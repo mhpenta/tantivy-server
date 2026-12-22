@@ -19,7 +19,10 @@ use tantivy_server::error::{AppError, Result};
 use tantivy_server::metrics::Metrics;
 
 #[derive(Parser, Debug)]
-#[command(name = "tantivy-server", about = "Single-node ES-compatible search server on Tantivy")]
+#[command(
+    name = "tantivy-server",
+    about = "Single-node ES-compatible search server on Tantivy"
+)]
 struct Cli {
     /// Path to YAML configuration file (overrides TANTIVY_SERVER_CONFIG)
     #[arg(short, long)]
@@ -29,9 +32,11 @@ struct Cli {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let cfg_path = cli
-        .config
-        .or_else(|| std::env::var("TANTIVY_SERVER_CONFIG").ok().map(PathBuf::from));
+    let cfg_path = cli.config.or_else(|| {
+        std::env::var("TANTIVY_SERVER_CONFIG")
+            .ok()
+            .map(PathBuf::from)
+    });
 
     let cfg = match Config::load(cfg_path.as_deref()) {
         Ok(c) => c,
@@ -90,6 +95,13 @@ async fn serve(cfg: Config, listener: TcpListener, engine: Arc<Engine>) -> Resul
         snapshots: snapshots.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
     };
+
+    if !state.config.auth.enabled && !addr.ip().is_loopback() {
+        tracing::warn!(
+            %addr,
+            "authentication is disabled on a non-loopback address; anyone who can reach it can read and delete data"
+        );
+    }
 
     let router = build_router(state);
     tracing::info!(%addr, "tantivy-server listening");

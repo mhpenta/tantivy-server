@@ -90,11 +90,11 @@ async fn limit_is_global_across_segments_and_skips_deleted_documents() {
             &app,
             Method::PUT,
             &format!("/docs/_doc/{id}"),
-            Some(json!({"cik":2})),
+            Some(json!({"company_id":2})),
         )
         .await;
     }
-    let body = json!({"max_docs":2,"query":{"term":{"cik":2}}});
+    let body = json!({"max_docs":2,"query":{"term":{"company_id":2}}});
     let result = request_ok(
         &app,
         Method::POST,
@@ -129,7 +129,7 @@ async fn invalid_limits_and_unsupported_delete_constraints_never_mutate() {
             ("", json!({"query":{"match_all":{}},"max_docs":1.5})),
             ("", json!({"query":{"match_all":{}},"max_docs":0})),
             ("", json!({"query":{}})),
-            ("?q=cik:1", all.clone()),
+            ("?q=company_id:1", all.clone()),
             ("?routing=only", all.clone()),
             ("", json!({"query":{"match_all":{}},"min_score":10})),
             (
@@ -153,14 +153,13 @@ async fn scoring_error_after_a_match_does_not_queue_a_partial_delete() {
     let (app, engine) = test_app(&dir);
     seed(&app, "docs").await;
     let data = r#"{"index":{"_id":"good"}}
-{"cik":10}
+{"company_id":10}
 {"index":{"_id":"bad"}}
-{"cik":0}
+{"company_id":0}
 "#;
     let (_, bulk) = send_raw(&app, Method::POST, "/docs/_bulk?refresh=true", data).await;
     assert_eq!(bulk["errors"], false);
-    let body =
-        json!({"query":{"function_score":{"field_value_factor":{"field":"cik","modifier":"log"}}}});
+    let body = json!({"query":{"function_score":{"field_value_factor":{"field":"company_id","modifier":"log"}}}});
     let (status, err, _) = send_json(&app, Method::POST, ES, Some(body)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
     assert!(err["error"]["reason"].as_str().unwrap().contains("log"));
@@ -174,7 +173,7 @@ async fn filtered_aliases_are_rejected_before_any_publication() {
     let dir = TempDir::new().unwrap();
     let (app, engine) = test_app(&dir);
     seed(&app, "docs").await;
-    let options = json!({"filter":{"term":{"cik":1}}});
+    let options = json!({"filter":{"term":{"company_id":1}}});
     for path in ["/new", "/v1/indexes/new"] {
         let body = json!({"aliases":{"plain":{},"one":options}});
         let (status, err, _) = send_json(&app, Method::PUT, path, Some(body)).await;

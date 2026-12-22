@@ -2,6 +2,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_saphyr::{Error as YamlError, MergeKeyPolicy};
 
 use crate::error::{AppError, Result};
 
@@ -29,7 +30,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            host: "0.0.0.0".to_string(),
+            host: "127.0.0.1".to_string(),
             port: 9200,
             request_timeout_secs: 30,
             max_request_body_mb: 100,
@@ -107,21 +108,27 @@ impl WriterConfig {
 #[serde(default)]
 pub struct AuthConfig {
     pub enabled: bool,
+    #[serde(deserialize_with = "deserialize_access_list")]
     pub api_keys: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CorsConfig {
+    /// Origins allowed to read responses in a browser. Empty allows none; `*` allows any.
+    #[serde(deserialize_with = "deserialize_access_list")]
     pub allowed_origins: Vec<String>,
 }
 
-impl Default for CorsConfig {
-    fn default() -> Self {
-        Self {
-            allowed_origins: vec!["*".to_string()],
-        }
-    }
+// Keep blank lists empty, but never turn a YAML null entry into the literal
+// API key or browser origin "null" when null_as_string is enabled.
+fn deserialize_access_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    Vec::<Option<String>>::deserialize(deserializer)?
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| serde::de::Error::custom("expected a list of non-null strings"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,9 +181,9 @@ impl TryFrom<String> for LogFormat {
         match value.as_str() {
             "json" => Ok(Self::Json),
             "text" => Ok(Self::Text),
-            _ => Err(AppError::Invalid(format!(
-                "logging.format must be json or text, got {value}"
-            ))),
+            _ => Err(AppError::Invalid(
+                "logging.format must be json or text".into(),
+            )),
         }
     }
 }
@@ -202,7 +209,7 @@ impl Config {
         let mut cfg = if let Some(p) = path {
             let raw = std::fs::read_to_string(p)
                 .map_err(|e| AppError::Invalid(format!("read config {}: {e}", p.display())))?;
-            serde_yaml::from_str::<Config>(&raw)
+            Self::parse_yaml(&raw)
                 .map_err(|e| AppError::Invalid(format!("parse config {}: {e}", p.display())))?
         } else {
             Config::default()
@@ -211,6 +218,35 @@ impl Config {
         cfg.apply_env_overrides()?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    fn parse_yaml(raw: &str) -> Result<Self> {
+        // Match the previous parser's scalar rules. In particular, a blank
+        // optional string is empty and `<<` must not silently change settings.
+        let options = serde_saphyr::options! {
+            with_snippet: false,
+            merge_keys: MergeKeyPolicy::AsOrdinary,
+            null_as_string: true,
+            strict_booleans: true,
+            leading_zero_numbers_as_strings: true,
+            allow_numeric_underscores: false,
+            lowercase_radix_prefixes_only: true,
+        };
+        serde_saphyr::from_str_with_options(raw, options).map_err(|err| {
+            // Even without a snippet, a parser message can include a secret
+            // from the offending key or value. Only report safe diagnostics.
+            let reason = match err.original_error() {
+                YamlError::DuplicateMappingKey { .. } => "duplicate YAML key",
+                YamlError::MultipleDocuments { .. } => "expected a single YAML document",
+                YamlError::InvalidBooleanStrict { .. } => "expected true or false",
+                YamlError::InvalidScalar { .. } => "invalid configuration value",
+                _ => "invalid YAML or configuration value",
+            };
+            AppError::Invalid(match err.location() {
+                Some(pos) => format!("{reason} at line {}, column {}", pos.line(), pos.column()),
+                None => reason.into(),
+            })
+        })
     }
 
     fn apply_env_overrides(&mut self) -> Result<()> {
@@ -293,7 +329,9 @@ impl Config {
         }
         if let Ok(v) = std::env::var("TANTIVY_SERVER_BACKUP_RETENTION_COUNT") {
             self.backup.retention_count = v.parse().map_err(|_| {
-                AppError::Invalid(format!("invalid TANTIVY_SERVER_BACKUP_RETENTION_COUNT: {v}"))
+                AppError::Invalid(format!(
+                    "invalid TANTIVY_SERVER_BACKUP_RETENTION_COUNT: {v}"
+                ))
             })?;
         }
         Ok(())
@@ -329,11 +367,123 @@ mod tests {
         assert_eq!(Config::default().logging.format, LogFormat::Json);
         for (name, format) in [("json", LogFormat::Json), ("text", LogFormat::Text)] {
             let raw = format!("logging:\n  format: {name}");
-            let config: Config = serde_yaml::from_str(&raw).unwrap();
+            let config = Config::parse_yaml(&raw).unwrap();
             assert_eq!(config.logging.format, format);
             assert_eq!(serde_json::to_value(format).unwrap(), name);
             assert_eq!(LogFormat::try_from(name.to_string()).unwrap(), format);
         }
-        assert!(serde_yaml::from_str::<Config>("logging:\n  format: unknown").is_err());
+        assert!(Config::parse_yaml("logging:\n  format: unknown").is_err());
+    }
+
+    #[test]
+    fn example_config_matches_the_safe_defaults() {
+        let example = Config::parse_yaml(include_str!("../config.example.yaml")).unwrap();
+        let defaults = Config::default();
+        assert_eq!(
+            serde_json::to_value(&example).unwrap(),
+            serde_json::to_value(&defaults).unwrap()
+        );
+        assert_eq!(defaults.server.host, "127.0.0.1");
+        assert!(defaults.cors.allowed_origins.is_empty());
+
+        // The example must not ship a usable key: enabling auth alone has to fail.
+        let mut enabled = example;
+        enabled.auth.enabled = true;
+        assert!(enabled.validate().is_err());
+    }
+
+    #[test]
+    fn empty_config_files_use_defaults() {
+        for raw in ["", "# only a comment\n", "server:\n  port: 9200\n"] {
+            let config = Config::parse_yaml(raw).unwrap();
+            assert_eq!(
+                serde_json::to_value(config).unwrap(),
+                serde_json::to_value(Config::default()).unwrap(),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn yaml_errors_report_locations_without_configuration_contents() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for raw in [
+            "auth:\n  api_keys: [sensitive-example]\nlogging:\n  format: invalid",
+            "logging:\n  format: sensitive-example",
+            "sensitive-example: 1\nsensitive-example: 2",
+            "auth:\n  api_keys: [sensitive-example",
+        ] {
+            std::fs::write(file.path(), raw).unwrap();
+            let err = Config::load(Some(file.path())).unwrap_err().to_string();
+            assert!(err.contains(&file.path().display().to_string()), "{err}");
+            assert!(err.contains("line ") && err.contains("column "), "{err}");
+            assert!(!err.contains("sensitive-example"), "{err}");
+        }
+    }
+
+    #[test]
+    fn blank_optional_settings_and_explicit_empty_values_are_equivalent() {
+        let config = Config::parse_yaml(
+            "data:
+  required_file:
+  expected_indexes:
+backup:
+  store:
+  schedule:
+  region: ''
+auth:
+  api_keys:
+cors:
+  allowed_origins:",
+        )
+        .unwrap();
+        assert!(config.data.required_file.is_empty());
+        assert!(config.data.expected_indexes.is_empty());
+        assert!(!config.backup.enabled());
+        assert!(config.backup.schedule.is_empty());
+        assert!(config.backup.region.is_empty());
+        assert!(config.auth.api_keys.is_empty());
+        assert!(config.cors.allowed_origins.is_empty());
+    }
+
+    #[test]
+    fn null_entries_cannot_grant_access() {
+        for raw in [
+            "auth: {enabled: true, api_keys: [null]}",
+            "auth: {api_keys: [test-key, ~]}",
+            "cors: {allowed_origins: [null]}",
+        ] {
+            assert!(Config::parse_yaml(raw).is_err(), "{raw}");
+        }
+        let config = Config::parse_yaml(
+            "auth: {api_keys: ['null', test-key]}\ncors: {allowed_origins: ['null']}",
+        )
+        .unwrap();
+        assert_eq!(config.auth.api_keys, ["null", "test-key"]);
+        assert_eq!(config.cors.allowed_origins, ["null"]);
+    }
+
+    #[test]
+    fn yaml_keeps_explicit_settings_and_ignores_merge_keys() {
+        let config = Config::parse_yaml(
+            "defaults: &defaults {host: 0.0.0.0, port: 9300}\nserver: {<<: *defaults, port: 9400}",
+        )
+        .unwrap();
+        assert_eq!(config.server.host, "127.0.0.1");
+        assert_eq!(config.server.port, 9400);
+    }
+
+    #[test]
+    fn yaml_rejects_ambiguous_booleans_numbers_and_duplicate_fields() {
+        for raw in [
+            "auth: {enabled: yes}",
+            "auth: {enabled: off}",
+            "auth: {enabled: true, enabled: false}",
+            "server: {port: 9_200}",
+            "server: {port: 09200}",
+            "server: {port: 0X1234}",
+        ] {
+            assert!(Config::parse_yaml(raw).is_err(), "{raw}");
+        }
     }
 }

@@ -715,9 +715,11 @@ impl<'a> QsParser<'a> {
                         self.hl.add_prefix(field_name, prefix.to_lowercase());
                     }
                     let regex_pat = format!("{}.*", escape_regex(prefix));
-                    return Ok(Box::new(RegexQuery::from_pattern(&regex_pat, handle).map_err(
-                        |e| AppError::Invalid(format!("invalid prefix pattern '{text}': {e}")),
-                    )?));
+                    return Ok(Box::new(
+                        RegexQuery::from_pattern(&regex_pat, handle).map_err(|e| {
+                            AppError::Invalid(format!("invalid prefix pattern '{text}': {e}"))
+                        })?,
+                    ));
                 }
             }
 
@@ -725,9 +727,11 @@ impl<'a> QsParser<'a> {
                 self.hl.add_wildcard(field_name, pat.to_lowercase());
             }
             let regex_str = wildcard_to_regex(&pat, false);
-            return Ok(Box::new(RegexQuery::from_pattern(&regex_str, handle).map_err(
-                |e| AppError::Invalid(format!("invalid wildcard pattern '{text}': {e}")),
-            )?));
+            return Ok(Box::new(
+                RegexQuery::from_pattern(&regex_str, handle).map_err(|e| {
+                    AppError::Invalid(format!("invalid wildcard pattern '{text}': {e}"))
+                })?,
+            ));
         }
 
         match spec.kind {
@@ -739,7 +743,7 @@ impl<'a> QsParser<'a> {
                         let term = Term::from_field_text(handle, word);
                         Box::new(FuzzyTermQuery::new(term, dist, true))
                     }
-                    // A term such as 10-K analyzes to a consecutive phrase.
+                    // A term such as 10-X analyzes to a consecutive phrase.
                     _ => phrase_query(handle, &tokens, 0, None),
                 };
                 if !negated && self.mode == ClauseMode::Scoring {
@@ -858,7 +862,10 @@ impl<'a> QsParser<'a> {
                     Bound::Excluded(term)
                 }
             };
-            subs.push((Occur::Should, Box::new(RangeQuery::new(lower_bound, upper_bound))));
+            subs.push((
+                Occur::Should,
+                Box::new(RangeQuery::new(lower_bound, upper_bound)),
+            ));
         }
         Ok(combine_field_disjunction(subs))
     }

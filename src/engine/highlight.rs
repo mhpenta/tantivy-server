@@ -588,7 +588,8 @@ fn snap_boundaries(
             (start, end.max(start))
         }
         BoundaryScanner::Chars => {
-            let start = snap_start_chars(text, raw_start, cfg.boundary_max_scan, &cfg.boundary_chars);
+            let start =
+                snap_start_chars(text, raw_start, cfg.boundary_max_scan, &cfg.boundary_chars);
             let end = snap_end_chars(text, raw_end, cfg.boundary_max_scan, &cfg.boundary_chars);
             (start, end.max(start))
         }
@@ -787,7 +788,12 @@ mod tests {
     #[test]
     fn phrase_highlight_does_not_leak_stray_single_words() {
         let mut spec = HighlightSpec::default();
-        spec.add_phrase("text_content", vec!["gross".into(), "margin".into()], 0, false);
+        spec.add_phrase(
+            "text_content",
+            vec!["gross".into(), "margin".into()],
+            0,
+            false,
+        );
 
         let req = HighlightRequest::from_es_value(&json!({
             "fields": {
@@ -806,8 +812,17 @@ mod tests {
         });
         let hl = req.highlight_source(&src, &spec).unwrap();
         let frag = &hl["text_content"][0];
-        assert!(frag.contains("<mark>gross</mark> <mark>margin</mark>"), "frag={frag}");
-        assert!(!frag.contains("Our <mark>gross</mark> revenue"), "stray gross highlighted: {frag}");
-        assert!(!frag.contains("operating <mark>margin</mark>"), "stray margin highlighted: {frag}");
+        assert!(
+            frag.contains("<mark>gross</mark> <mark>margin</mark>"),
+            "frag={frag}"
+        );
+        assert!(
+            !frag.contains("Our <mark>gross</mark> revenue"),
+            "stray gross highlighted: {frag}"
+        );
+        assert!(
+            !frag.contains("operating <mark>margin</mark>"),
+            "stray margin highlighted: {frag}"
+        );
     }
 }

@@ -94,10 +94,7 @@ pub struct CompiledSchema {
 }
 
 impl CompiledSchema {
-    pub fn from_es_definition(
-        settings: Option<&Value>,
-        mappings: Option<&Value>,
-    ) -> Result<Self> {
+    pub fn from_es_definition(settings: Option<&Value>, mappings: Option<&Value>) -> Result<Self> {
         let lowercase_normalizers = extract_lowercase_normalizers(settings)?;
         let custom_analyzers = extract_custom_analyzers(settings);
         let mut fields = BTreeMap::new();
@@ -201,7 +198,7 @@ impl CompiledSchema {
                     // Always enable Tantivy's dictionary-encoded columnar fast field for indexed
                     // keywords so `terms` / `cardinality` aggregations work even when a caller
                     // specifies `doc_values: false` (e.g. lean keyword mappings such as
-                    // `filing_type.keyword`). `fs.fast` still preserves the mapping's `doc_values`
+                    // `report_type.keyword`). `fs.fast` still preserves the mapping's `doc_values`
                     // setting for explicit sort validation.
                     if fs.fast || fs.indexed {
                         opts = opts.set_fast("raw");
@@ -460,9 +457,11 @@ fn value_as_text(val: &Value) -> Option<Cow<'_, str>> {
 
 pub fn value_as_i64(val: &Value) -> Option<i64> {
     match val {
-        Value::Number(n) => n
-            .as_i64()
-            .or_else(|| n.as_f64().filter(|f| f.is_finite() && f.fract() == 0.0).map(|f| f as i64)),
+        Value::Number(n) => n.as_i64().or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite() && f.fract() == 0.0)
+                .map(|f| f as i64)
+        }),
         Value::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
     }
@@ -626,7 +625,11 @@ pub fn parse_es_duration(raw: &str) -> Result<std::time::Duration> {
         "h" => num * 3_600.0 * 1_000_000_000.0,
         "d" => num * 86_400.0 * 1_000_000_000.0,
         "w" => num * 7.0 * 86_400.0 * 1_000_000_000.0,
-        _ => return Err(AppError::Invalid(format!("unsupported duration unit '{unit}' in '{raw}'"))),
+        _ => {
+            return Err(AppError::Invalid(format!(
+                "unsupported duration unit '{unit}' in '{raw}'"
+            )))
+        }
     };
     Ok(std::time::Duration::from_nanos(nanos_f.round() as u64))
 }
@@ -652,11 +655,7 @@ fn extract_lowercase_normalizers(settings: Option<&Value>) -> Result<HashSet<Str
         let filters = def
             .get("filter")
             .and_then(|f| f.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str())
-                    .collect::<Vec<&str>>()
-            })
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect::<Vec<&str>>())
             .unwrap_or_default();
         if filters.iter().any(|f| f.eq_ignore_ascii_case("lowercase")) {
             names.insert(name.clone());
@@ -697,7 +696,10 @@ fn extract_custom_analyzers(settings: Option<&Value>) -> BTreeMap<String, Analyz
                 Analyzer::Raw
             }
         } else if filters.iter().any(|f| {
-            f.contains("stem") || f.contains("snowball") || f.contains("porter") || f.contains("stop")
+            f.contains("stem")
+                || f.contains("snowball")
+                || f.contains("porter")
+                || f.contains("stop")
         }) {
             Analyzer::English
         } else {
@@ -774,11 +776,14 @@ fn parse_properties(
                         "multi-field '{full_path}.{sub_name}' must be an object"
                     ))
                 })?;
-                let sub_type = sub_def.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
-                    AppError::Invalid(format!(
-                        "multi-field '{full_path}.{sub_name}' requires a type"
-                    ))
-                })?;
+                let sub_type = sub_def
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        AppError::Invalid(format!(
+                            "multi-field '{full_path}.{sub_name}' requires a type"
+                        ))
+                    })?;
                 let sub_path = format!("{full_path}.{sub_name}");
                 let sub_spec = parse_leaf_field(
                     &sub_path,
@@ -992,14 +997,11 @@ pub fn register_analyzers(index: &Index) {
 
 /// Tokenize input text using the specified named analyzer on `index`.
 pub fn analyze_terms(index: &Index, analyzer_name: &str, text: &str) -> Vec<(usize, String)> {
-    let mut analyzer = index
-        .tokenizers()
-        .get(analyzer_name)
-        .unwrap_or_else(|| {
-            TextAnalyzer::builder(Uax29Tokenizer)
-                .filter(LowerCaser)
-                .build()
-        });
+    let mut analyzer = index.tokenizers().get(analyzer_name).unwrap_or_else(|| {
+        TextAnalyzer::builder(Uax29Tokenizer)
+            .filter(LowerCaser)
+            .build()
+    });
     let mut stream = analyzer.token_stream(text);
     let mut out = Vec::new();
     while stream.advance() {
@@ -1044,12 +1046,12 @@ mod tests {
     #[test]
     fn exists_paths_are_unique_without_dropping_array_values() -> Result<()> {
         let mappings = json!({"properties": {
-            "filings": {"properties": {"form": {"type": "keyword"}}}
+            "reports": {"properties": {"form": {"type": "keyword"}}}
         }});
         let schema = CompiledSchema::from_es_definition(None, Some(&mappings))?;
         let source = json!({
-            "filings": [{"form": ["10-K", null, "10-Q"]}, {"form": "10-K"}],
-            "filings.form": "8-K",
+            "reports": [{"form": ["10-X", null, "10-Y"]}, {"form": "10-X"}],
+            "reports.form": "8-X",
             "missing": null,
             "empty_array": [],
             "empty_object": {},
@@ -1063,14 +1065,14 @@ mod tests {
         paths.sort_unstable();
         assert_eq!(
             paths,
-            ["empty_object", "filings", "filings.form", "only_nulls"]
+            ["empty_object", "only_nulls", "reports", "reports.form"]
         );
 
         let forms = doc
-            .get_all(schema.field_handle("filings.form").unwrap())
+            .get_all(schema.field_handle("reports.form").unwrap())
             .map(|v| v.as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(forms, ["10-K", "10-Q", "10-K", "8-K"]);
+        assert_eq!(forms, ["10-X", "10-Y", "10-X", "8-X"]);
         Ok(())
     }
 

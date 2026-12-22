@@ -40,9 +40,9 @@ enum CachedCol {
 ///
 /// Tantivy's `FastFieldReaders` does not cache opened columns. For columns encoded with
 /// `CodecType::BlockwiseLinear` (common for piecewise-linear/piecewise-constant fields such
-/// as `start_idx`, `cik`, and low-cardinality keyword ordinals), every call to
+/// as `start_idx`, `company_id`, and low-cardinality keyword ordinals), every call to
 /// `fast_fields().i64(name)` / `.str(name)` deserializes all `ceil(num_rows / 512)` block
-/// headers from the columnar footer (~39 ms across 153M docs / 29 segments) and immediately
+/// headers from the columnar footer (a cost that grows with segment size) and immediately
 /// discards the `Arc<[Block]>` when the query returns.
 ///
 /// Because Tantivy segment `.fast` files are write-once immutable for a given `SegmentId`

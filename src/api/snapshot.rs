@@ -41,11 +41,8 @@ pub async fn create_snapshot(
 ) -> Result<(StatusCode, Json<Accepted>)> {
     let mgr = require_snapshots(&state)?;
     mgr.start_snapshot(&name, req).await?;
-    let escaped = percent_encoding::utf8_percent_encode(
-        &name,
-        percent_encoding::NON_ALPHANUMERIC,
-    )
-    .to_string();
+    let escaped = percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC)
+        .to_string();
     Ok((
         StatusCode::ACCEPTED,
         Json(Accepted {

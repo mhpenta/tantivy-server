@@ -1883,9 +1883,9 @@ mod tests {
     fn lazy_fast_field_open_and_cache_reuse_across_segments() {
         let mapping = json!({
             "properties": {
-                "fid": { "type": "long", "doc_values": false },
+                "report_id": { "type": "long", "doc_values": false },
                 "start_idx": { "type": "long" },
-                "cik": { "type": "long" },
+                "company_id": { "type": "long" },
                 "text_content": { "type": "text" }
             }
         });
@@ -1897,13 +1897,13 @@ mod tests {
 
         // Commit 3 separate segments with piecewise-linear start_idx values.
         for seg_idx in 0..3i64 {
-            let fid = 1000 + seg_idx;
+            let report_id = 1000 + seg_idx;
             for i in 0..20i64 {
                 let doc_id = format!("seg{seg_idx}_doc{i}");
                 let src = json!({
-                    "fid": fid,
+                    "report_id": report_id,
                     "start_idx": (20 - i) * 100 + seg_idx,
-                    "cik": 500 + seg_idx,
+                    "company_id": 500 + seg_idx,
                     "text_content": "gross margin revenue"
                 });
                 let doc = schema.build_document(&doc_id, &src).unwrap();
@@ -1928,7 +1928,7 @@ mod tests {
             hit: HitContext {
                 searcher: &searcher,
                 schema: &schema,
-                index_name: "filings",
+                index_name: "reports",
                 source_filter: &SourceFilter::All,
                 hl_req: None,
                 hl_spec: None,
@@ -1953,10 +1953,10 @@ mod tests {
         assert_eq!(cache.hit_count(), 0);
         assert_eq!(cache.len(), 0);
 
-        // 2. Single-segment query (fid = 1001) must open ONLY the 1 matching segment.
-        let fid_field = schema.field_handle("fid").unwrap();
+        // 2. Single-segment query (report_id = 1001) must open ONLY the 1 matching segment.
+        let report_id_field = schema.field_handle("report_id").unwrap();
         let seg1_query = TermQuery::new(
-            Term::from_field_i64(fid_field, 1001),
+            Term::from_field_i64(report_id_field, 1001),
             IndexRecordOption::Basic,
         );
         let single = execute_single_index_hits(
@@ -2056,7 +2056,7 @@ mod tests {
         assert_eq!(cache.hit_count(), 5);
 
         // 6. Collapse + sort also lazily skips non-matching segments and uses cache.
-        let col_spec = CollapseSpec::from_es(&json!({"field": "cik"}), 10, &schema).unwrap();
+        let col_spec = CollapseSpec::from_es(&json!({"field": "company_id"}), 10, &schema).unwrap();
         let collapsed = execute_single_index_hits(
             SearchContext {
                 query: &seg1_query,
@@ -2068,7 +2068,7 @@ mod tests {
         .unwrap();
         assert_eq!(collapsed.total, 20);
         assert_eq!(collapsed.hits.len(), 1);
-        // Only seg1's `cik` column was opened (1 new miss); `start_idx` hit cache!
+        // Only seg1's `company_id` column was opened (1 new miss); `start_idx` hit cache!
         assert_eq!(cache.miss_count(), 4);
         assert_eq!(cache.hit_count(), 6);
 

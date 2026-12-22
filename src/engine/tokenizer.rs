@@ -7,7 +7,7 @@ use unicode_segmentation::{UWordBoundIndices, UnicodeSegmentation};
 /// Unlike Tantivy's `SimpleTokenizer` (which splits on every non-alphanumeric
 /// character), UAX #29 preserves mid-word apostrophes (`don't`), formatted
 /// numbers (`1,234.56`, `3.5`), identifiers with underscores (`foo_bar`), and
-/// dotted abbreviations (`U.S`) while still splitting on hyphens (`10-K`),
+/// dotted abbreviations (`U.S`) while still splitting on hyphens (`10-X`),
 /// punctuation, and whitespace, and splitting CJK ideographs individually.
 #[derive(Clone, Default, Debug)]
 pub struct Uax29Tokenizer;
@@ -59,7 +59,7 @@ impl<'a> TokenStream for Uax29TokenStream<'a> {
 
 #[inline]
 fn has_alphanumeric(s: &str) -> bool {
-    // Fast path for ASCII spans (the overwhelming majority of SEC filing text).
+    // Fast path for ASCII spans (the common case for English text).
     if s.is_ascii() {
         return s.bytes().any(|b| b.is_ascii_alphanumeric());
     }
@@ -98,12 +98,23 @@ mod tests {
     #[test]
     fn financial_and_es_standard_parity() {
         assert_eq!(
-            tokenize_verbatim("Revenue grew 3.5% to $1,234.56 million in U.S. Form 10-K."),
-            vec!["revenue", "grew", "3.5", "to", "1,234.56", "million", "in", "u.s", "form", "10", "k"]
+            tokenize_verbatim("Revenue grew 3.5% to $1,234.56 million in U.S. Form 10-X."),
+            vec![
+                "revenue", "grew", "3.5", "to", "1,234.56", "million", "in", "u.s", "form", "10",
+                "x"
+            ]
         );
         assert_eq!(
             tokenize_verbatim("Management doesn't expect non-GAAP foo_bar changes."),
-            vec!["management", "doesn't", "expect", "non", "gaap", "foo_bar", "changes"]
+            vec![
+                "management",
+                "doesn't",
+                "expect",
+                "non",
+                "gaap",
+                "foo_bar",
+                "changes"
+            ]
         );
         assert_eq!(
             tokenize_verbatim("S&P 500 ___ email user@example.com"),

@@ -770,20 +770,20 @@ fn validate_rel_path(rel: &str) -> Result<()> {
         || rel.starts_with('/')
         || rel.contains('\\')
         || rel.contains('\0')
-        || rel.split('/').any(|p| p == ".." || p == "." || p.is_empty())
+        || rel
+            .split('/')
+            .any(|p| p == ".." || p == "." || p.is_empty())
     {
         return Err(AppError::Invalid(format!("invalid relative path '{rel}'")));
     }
     Ok(())
 }
 
-fn validate_manifest(
-    layout: &StoreLayout,
-    name: &str,
-    manifest: &SnapshotManifest,
-) -> Result<()> {
+fn validate_manifest(layout: &StoreLayout, name: &str, manifest: &SnapshotManifest) -> Result<()> {
     if manifest.snapshot != name || manifest.indexes.is_empty() {
-        return Err(AppError::Invalid("invalid or empty snapshot manifest".into()));
+        return Err(AppError::Invalid(
+            "invalid or empty snapshot manifest".into(),
+        ));
     }
     let mut seen_idx = HashSet::new();
     for item in &manifest.indexes {
@@ -811,9 +811,12 @@ fn validate_manifest(
                 )));
             }
             if f.shared {
-                let suffix = f.object_path.strip_prefix(&layout.blobs_prefix()).ok_or_else(|| {
-                    AppError::Invalid(format!("invalid shared blob path '{}'", f.object_path))
-                })?;
+                let suffix = f
+                    .object_path
+                    .strip_prefix(&layout.blobs_prefix())
+                    .ok_or_else(|| {
+                        AppError::Invalid(format!("invalid shared blob path '{}'", f.object_path))
+                    })?;
                 validate_rel_path(suffix)?;
             } else if f.object_path != layout.snapshot_file_path(name, &item.name, &f.rel_path) {
                 return Err(AppError::Invalid(format!(

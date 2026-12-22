@@ -278,7 +278,8 @@ struct UnscoredSinglePrefixWeight {
 
 impl Weight for UnscoredSinglePrefixWeight {
     fn scorer(&self, reader: &SegmentReader, _boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        let terms = expand_prefix_in_segment(reader, self.field, &self.prefix, self.max_expansions)?;
+        let terms =
+            expand_prefix_in_segment(reader, self.field, &self.prefix, self.max_expansions)?;
         if terms.is_empty() {
             return Ok(Box::new(EmptyScorer));
         }
@@ -367,7 +368,11 @@ impl DocSet for UnscoredUnionScorer {
     }
 
     fn size_hint(&self) -> u32 {
-        self.postings.iter().map(|p| p.size_hint()).max().unwrap_or(0)
+        self.postings
+            .iter()
+            .map(|p| p.size_hint())
+            .max()
+            .unwrap_or(0)
     }
 }
 
@@ -642,7 +647,8 @@ impl ScoredPhrasePrefixScorer {
             if sd == doc {
                 matched_suffixes += 1;
                 suffix.positions_with_offset(shift, &mut self.suffix_pos_buf);
-                self.suffix_positions.extend_from_slice(&self.suffix_pos_buf);
+                self.suffix_positions
+                    .extend_from_slice(&self.suffix_pos_buf);
             }
         }
         if matched_suffixes == 0 || self.suffix_positions.is_empty() {
@@ -656,13 +662,21 @@ impl ScoredPhrasePrefixScorer {
         if self.slop == 0 {
             // Decode shifted positions for each phrase term and intersect with suffix_positions.
             let first = &mut self.phrase_terms[0];
-            first.postings.positions_with_offset(first.shift, &mut first.positions);
-            intersect_sorted(&first.positions, &self.suffix_positions, &mut self.intersect_a);
+            first
+                .postings
+                .positions_with_offset(first.shift, &mut first.positions);
+            intersect_sorted(
+                &first.positions,
+                &self.suffix_positions,
+                &mut self.intersect_a,
+            );
             if self.intersect_a.is_empty() {
                 return 0;
             }
             for entry in &mut self.phrase_terms[1..] {
-                entry.postings.positions_with_offset(entry.shift, &mut entry.positions);
+                entry
+                    .postings
+                    .positions_with_offset(entry.shift, &mut entry.positions);
                 intersect_sorted(&self.intersect_a, &entry.positions, &mut self.intersect_b);
                 std::mem::swap(&mut self.intersect_a, &mut self.intersect_b);
                 if self.intersect_a.is_empty() {
@@ -673,7 +687,9 @@ impl ScoredPhrasePrefixScorer {
         } else {
             // Sloppy phrase prefix: load raw (unshifted) positions in query order.
             for entry in &mut self.phrase_terms {
-                entry.postings.positions_with_offset(0, &mut entry.positions);
+                entry
+                    .postings
+                    .positions_with_offset(0, &mut entry.positions);
             }
             self.count_sloppy_matches()
         }
@@ -819,7 +835,9 @@ mod tests {
             (0, Term::from_field_text(field, "digi")),
             (1, Term::from_field_text(field, "power")),
         ]);
-        let hits1 = searcher.search(&q1, &TopDocs::with_limit(5).order_by_score()).unwrap();
+        let hits1 = searcher
+            .search(&q1, &TopDocs::with_limit(5).order_by_score())
+            .unwrap();
         assert_eq!(hits1.len(), 1);
         let base_score = hits1[0].0;
         assert!(
@@ -857,7 +875,9 @@ mod tests {
             0,
             Term::from_field_text(field, "power"),
         )]);
-        let hits1 = searcher.search(&q1, &TopDocs::with_limit(5).order_by_score()).unwrap();
+        let hits1 = searcher
+            .search(&q1, &TopDocs::with_limit(5).order_by_score())
+            .unwrap();
         assert_eq!(hits1.len(), 2);
         assert!(hits1[0].0 > hits1[1].0, "shorter field should score higher");
 
@@ -881,12 +901,16 @@ mod tests {
             (0, Term::from_field_text(field, "digi")),
             (1, Term::from_field_text(field, "power")),
         ]);
-        let hits0 = searcher.search(&q0, &TopDocs::with_limit(5).order_by_score()).unwrap();
+        let hits0 = searcher
+            .search(&q0, &TopDocs::with_limit(5).order_by_score())
+            .unwrap();
         assert_eq!(hits0.len(), 1);
 
         let mut q1 = q0.clone();
         q1.set_slop(1);
-        let hits1 = searcher.search(&q1, &TopDocs::with_limit(5).order_by_score()).unwrap();
+        let hits1 = searcher
+            .search(&q1, &TopDocs::with_limit(5).order_by_score())
+            .unwrap();
         assert_eq!(hits1.len(), 2);
     }
 }

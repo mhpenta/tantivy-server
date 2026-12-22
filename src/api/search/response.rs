@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn collapsed_pages_and_inner_hits_match_library() {
         let child = SearchHit {
-            index: "filings".into(),
+            index: "reports".into(),
             id: "b".into(),
             score: None,
             source: None,
@@ -206,7 +206,7 @@ mod tests {
         };
         for key in [
             CollapseKey::Missing,
-            CollapseKey::Str("10-K".into()),
+            CollapseKey::Str("10-X".into()),
             CollapseKey::I64(42),
             CollapseKey::F64Bits(2.5_f64.to_bits()),
             CollapseKey::DateNs(123_456_789),
@@ -218,10 +218,10 @@ mod tests {
                     hits: vec![child.clone()],
                 };
                 let hit = SearchHit {
-                    index: "filings".into(),
+                    index: "reports".into(),
                     id: "a".into(),
                     score: Some(2.5),
-                    source: Some(json!({"form":"10-K", "sections":[{"text":"café"}]})),
+                    source: Some(json!({"form":"10-X", "sections":[{"text":"café"}]})),
                     sort: None,
                     highlight: None,
                     collapse: Some(CollapsedField {

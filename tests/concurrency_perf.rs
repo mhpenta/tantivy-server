@@ -3,7 +3,9 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 use tantivy::collector::{Count, TopDocs};
-use tantivy::query::{BooleanQuery, ConstScoreQuery, Occur, PhraseQuery, Query, RangeQuery, TermQuery};
+use tantivy::query::{
+    BooleanQuery, ConstScoreQuery, Occur, PhraseQuery, Query, RangeQuery, TermQuery,
+};
 use tantivy::schema::IndexRecordOption;
 use tantivy::Term;
 use tantivy_server::config::{DataConfig, WriterConfig};
@@ -13,7 +15,7 @@ use tantivy_server::engine::writer::RefreshPolicy;
 use tantivy_server::engine::{CreateIndexRequest, Engine};
 use tempfile::TempDir;
 
-const CIKS: &[i64] = &[
+const COMPANY_IDS: &[i64] = &[
     2488, 1108524, 858877, 320193, 1467858, 1513761, 1724965, 1776985, 1692819, 19617, 1655888,
     1705696, 1766363, 1612042, 1889539, 1651308, 789019, 1018724, 1652044, 1045810, 200406, 78003,
     21344, 66740, 50863,
@@ -93,7 +95,7 @@ impl Rng {
     }
 }
 
-async fn build_multi_segment_filings_engine(
+async fn build_multi_segment_reports_engine(
     num_batches: usize,
     docs_per_batch: usize,
 ) -> (TempDir, Arc<Engine>) {
@@ -116,14 +118,14 @@ async fn build_multi_segment_filings_engine(
 
     engine
         .create_index(
-            "filings",
+            "reports",
             CreateIndexRequest {
                 settings: None,
                 mappings: Some(json!({
                     "properties": {
-                        "cik": { "type": "long" },
-                        "filing_date": { "type": "date" },
-                        "fid": { "type": "long", "doc_values": false },
+                        "company_id": { "type": "long" },
+                        "report_date": { "type": "date" },
+                        "report_id": { "type": "long", "doc_values": false },
                         "seq": { "type": "long", "doc_values": false },
                         "start_idx": { "type": "long" },
                         "text_content": { "type": "text" }
@@ -135,25 +137,25 @@ async fn build_multi_segment_filings_engine(
         .await
         .unwrap();
 
-    let managed = engine.get_index("filings").await.unwrap();
+    let managed = engine.get_index("reports").await.unwrap();
     let mut rng = Rng::new(0x00C0_FFEE_2026);
     let mut doc_seq = 0usize;
 
     // Commit multiple batches chronologically so we get multiple segments where early segments
-    // hold older filings (2017..2021) and later segments hold newer filings (2022..2025),
-    // with piecewise-constant `cik` and `filing_date` runs (triggering BlockwiseLinear).
+    // hold older reports (2017..2021) and later segments hold newer reports (2022..2025),
+    // with piecewise-constant `company_id` and `report_date` runs (triggering BlockwiseLinear).
     for batch in 0..num_batches {
         let mut actions = Vec::with_capacity(docs_per_batch);
         let year_base = 2017 + (batch * 8) / num_batches;
         for i in 0..docs_per_batch {
-            // Runs of 24 chunks per filing (same cik & filing_date).
-            let filing_num = i / 24;
-            let chunk_in_filing = i % 24;
-            let cik = CIKS[(filing_num + batch * 3) % CIKS.len()];
-            let year = (year_base + (filing_num % 2)).min(2025);
-            let month = 1 + ((filing_num + batch) % 12);
-            let day = 1 + ((filing_num * 3) % 28);
-            let filing_date = format!("{year:04}-{month:02}-{day:02}T00:00:00Z");
+            // Runs of 24 chunks per report (same company_id & report_date).
+            let report_num = i / 24;
+            let chunk_in_report = i % 24;
+            let company_id = COMPANY_IDS[(report_num + batch * 3) % COMPANY_IDS.len()];
+            let year = (year_base + (report_num % 2)).min(2025);
+            let month = 1 + ((report_num + batch) % 12);
+            let day = 1 + ((report_num * 3) % 28);
+            let report_date = format!("{year:04}-{month:02}-{day:02}T00:00:00Z");
 
             // Compose realistic passage text with 5 words + 1 phrase.
             let mut text = String::with_capacity(140);
@@ -163,29 +165,26 @@ async fn build_multi_segment_filings_engine(
                 }
                 text.push_str(WORDS[rng.usize(WORDS.len())]);
             }
-            if chunk_in_filing % 3 == 0 {
+            if chunk_in_report % 3 == 0 {
                 text.push(' ');
                 text.push_str(PHRASES[rng.usize(PHRASES.len())]);
             }
-            text.push_str(" quarterly filing disclosure.");
+            text.push_str(" quarterly report disclosure.");
 
             doc_seq += 1;
             actions.push(BulkAction::Index {
-                id: format!("f{batch}_{filing_num}-{chunk_in_filing}-{doc_seq}"),
+                id: format!("f{batch}_{report_num}-{chunk_in_report}-{doc_seq}"),
                 source: json!({
-                    "cik": cik,
-                    "filing_date": filing_date,
-                    "fid": (batch * 10_000 + filing_num) as i64,
+                    "company_id": company_id,
+                    "report_date": report_date,
+                    "report_id": (batch * 10_000 + report_num) as i64,
                     "seq": 1i64,
-                    "start_idx": (chunk_in_filing * 800) as i64,
+                    "start_idx": (chunk_in_report * 800) as i64,
                     "text_content": text,
                 }),
             });
         }
-        managed
-            .bulk(actions, RefreshPolicy::WaitFor)
-            .await
-            .unwrap();
+        managed.bulk(actions, RefreshPolicy::WaitFor).await.unwrap();
     }
 
     (dir, engine)
@@ -194,7 +193,7 @@ async fn build_multi_segment_filings_engine(
 #[derive(Clone)]
 struct GeneratedQuery {
     all_company: bool,
-    cik: Option<i64>,
+    company_id: Option<i64>,
     gte: String,
     lte: String,
     sorted_desc: bool,
@@ -211,11 +210,11 @@ fn generate_workload(seed: u64, count: usize) -> Vec<GeneratedQuery> {
         let lte = format!("2099-12-{lte_day:02}");
         let all_company = rng.f64() < 0.15;
         let mut filters = vec![json!({
-            "range": { "filing_date": { "gte": gte, "lte": lte } }
+            "range": { "report_date": { "gte": gte, "lte": lte } }
         })];
-        let cik = if !all_company {
-            let c = CIKS[rng.usize(CIKS.len())];
-            filters.push(json!({ "term": { "cik": c } }));
+        let company_id = if !all_company {
+            let c = COMPANY_IDS[rng.usize(COMPANY_IDS.len())];
+            filters.push(json!({ "term": { "company_id": c } }));
             Some(c)
         } else {
             None
@@ -246,7 +245,7 @@ fn generate_workload(seed: u64, count: usize) -> Vec<GeneratedQuery> {
         let mut body = json!({
             "size": 10,
             "track_total_hits": true,
-            "_source": ["cik", "filing_date"],
+            "_source": ["company_id", "report_date"],
             "highlight": { "fields": { "text_content": {} } },
             "query": {
                 "bool": {
@@ -256,12 +255,12 @@ fn generate_workload(seed: u64, count: usize) -> Vec<GeneratedQuery> {
             }
         });
         if sorted_desc {
-            body["sort"] = json!([{ "filing_date": { "order": "desc" } }]);
+            body["sort"] = json!([{ "report_date": { "order": "desc" } }]);
         }
 
         out.push(GeneratedQuery {
             all_company,
-            cik,
+            company_id,
             gte,
             lte,
             sorted_desc,
@@ -303,7 +302,7 @@ async fn run_concurrent_level(
                 let q = &qs[i % qs.len()];
                 let t0 = Instant::now();
                 let resp = eng
-                    .search_es(&["filings".to_string()], &q.body)
+                    .search_es(&["reports".to_string()], &q.body)
                     .await
                     .expect("search should succeed");
                 local_latencies_us.push((q.all_company, t0.elapsed().as_micros()));
@@ -313,14 +312,14 @@ async fn run_concurrent_level(
                 let mut prev_date: Option<&str> = None;
                 for h in hits {
                     let src = &h["_source"];
-                    if let Some(expected_cik) = q.cik {
+                    if let Some(expected_company_id) = q.company_id {
                         assert_eq!(
-                            src["cik"].as_i64(),
-                            Some(expected_cik),
-                            "cik filter violation"
+                            src["company_id"].as_i64(),
+                            Some(expected_company_id),
+                            "company_id filter violation"
                         );
                     }
-                    let dt = src["filing_date"].as_str().unwrap();
+                    let dt = src["report_date"].as_str().unwrap();
                     let day = &dt[..10];
                     assert!(
                         day >= q.gte.as_str() && day <= q.lte.as_str(),
@@ -368,8 +367,8 @@ async fn run_concurrent_level(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_mixed_workload_scales_and_preserves_correctness() {
-    let (_dir, engine) = build_multi_segment_filings_engine(6, 4_000).await;
-    let managed = engine.get_index("filings").await.unwrap();
+    let (_dir, engine) = build_multi_segment_reports_engine(6, 4_000).await;
+    let managed = engine.get_index("reports").await.unwrap();
     let (searcher, _, _) = managed.searcher_index_and_cache().await.unwrap();
     let num_segments = searcher.segment_readers().len();
     assert!(
@@ -380,16 +379,16 @@ async fn concurrent_mixed_workload_scales_and_preserves_correctness() {
     // Warm up FastFieldCache once across all segments (date range + sort).
     let warmup_q = json!({
         "size": 5,
-        "sort": [{ "filing_date": { "order": "desc" } }],
+        "sort": [{ "report_date": { "order": "desc" } }],
         "query": {
             "bool": {
-                "filter": [{ "range": { "filing_date": { "gte": "2017-01-01", "lte": "2099-12-31" } } }],
+                "filter": [{ "range": { "report_date": { "gte": "2017-01-01", "lte": "2099-12-31" } } }],
                 "must": [{ "match": { "text_content": "revenue" } }]
             }
         }
     });
     engine
-        .search_es(&["filings".to_string()], &warmup_q)
+        .search_es(&["reports".to_string()], &warmup_q)
         .await
         .unwrap();
 
@@ -397,12 +396,12 @@ async fn concurrent_mixed_workload_scales_and_preserves_correctness() {
     let q_range_first = json!({
         "size": 10,
         "track_total_hits": true,
-        "_source": ["cik", "filing_date"],
+        "_source": ["company_id", "report_date"],
         "query": {
             "bool": {
                 "filter": [
-                    { "range": { "filing_date": { "gte": "2021-01-01", "lte": "2099-12-05" } } },
-                    { "term": { "cik": 1766363 } }
+                    { "range": { "report_date": { "gte": "2021-01-01", "lte": "2099-12-05" } } },
+                    { "term": { "company_id": 1766363 } }
                 ],
                 "must": [{ "match": { "text_content": "clinical severance fuel" } }]
             }
@@ -411,23 +410,23 @@ async fn concurrent_mixed_workload_scales_and_preserves_correctness() {
     let q_term_first = json!({
         "size": 10,
         "track_total_hits": true,
-        "_source": ["cik", "filing_date"],
+        "_source": ["company_id", "report_date"],
         "query": {
             "bool": {
                 "filter": [
-                    { "term": { "cik": 1766363 } },
-                    { "range": { "filing_date": { "gte": "2021-01-01", "lte": "2099-12-05" } } }
+                    { "term": { "company_id": 1766363 } },
+                    { "range": { "report_date": { "gte": "2021-01-01", "lte": "2099-12-05" } } }
                 ],
                 "must": [{ "match": { "text_content": "clinical severance fuel" } }]
             }
         }
     });
     let r1 = engine
-        .search_es(&["filings".to_string()], &q_range_first)
+        .search_es(&["reports".to_string()], &q_range_first)
         .await
         .unwrap();
     let r2 = engine
-        .search_es(&["filings".to_string()], &q_term_first)
+        .search_es(&["reports".to_string()], &q_term_first)
         .await
         .unwrap();
     assert_eq!(r1["hits"]["total"], r2["hits"]["total"]);
@@ -508,12 +507,12 @@ async fn concurrent_mixed_workload_scales_and_preserves_correctness() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn optimized_query_matches_native_tantivy_parity() {
-    let (_dir, engine) = build_multi_segment_filings_engine(5, 1_500).await;
-    let managed = engine.get_index("filings").await.unwrap();
+    let (_dir, engine) = build_multi_segment_reports_engine(5, 1_500).await;
+    let managed = engine.get_index("reports").await.unwrap();
     let (searcher, index, cache) = managed.searcher_index_and_cache().await.unwrap();
 
-    let cik_field = managed.schema.field_handle("cik").unwrap();
-    let date_field = managed.schema.field_handle("filing_date").unwrap();
+    let company_id_field = managed.schema.field_handle("company_id").unwrap();
+    let date_field = managed.schema.field_handle("report_date").unwrap();
     let text_field = managed.schema.field_handle("text_content").unwrap();
 
     let mut rng = Rng::new(42);
@@ -521,19 +520,17 @@ async fn optimized_query_matches_native_tantivy_parity() {
         let gte_year = 2018 + rng.usize(6);
         let gte_str = format!("{gte_year:04}-01-01");
         let lte_str = "2024-06-15".to_string();
-        let gte_dt =
-            tantivy_server::engine::schema::parse_date_str(&gte_str, false).unwrap();
-        let lte_dt =
-            tantivy_server::engine::schema::parse_date_str(&lte_str, true).unwrap();
+        let gte_dt = tantivy_server::engine::schema::parse_date_str(&gte_str, false).unwrap();
+        let lte_dt = tantivy_server::engine::schema::parse_date_str(&lte_str, true).unwrap();
 
         let single_co = i % 4 != 0;
-        let cik = CIKS[rng.usize(CIKS.len())];
+        let company_id = COMPANY_IDS[rng.usize(COMPANY_IDS.len())];
         let w1 = WORDS[rng.usize(WORDS.len())];
         let w2 = WORDS[rng.usize(WORDS.len())];
         let w3 = WORDS[rng.usize(WORDS.len())];
 
         let mut filters = vec![json!({
-            "range": { "filing_date": { "gte": gte_str, "lte": lte_str } }
+            "range": { "report_date": { "gte": gte_str, "lte": lte_str } }
         })];
         let mut native_clauses: Vec<(Occur, Box<dyn Query>)> = vec![(
             Occur::Must,
@@ -547,12 +544,12 @@ async fn optimized_query_matches_native_tantivy_parity() {
         )];
 
         if single_co {
-            filters.push(json!({ "term": { "cik": cik } }));
+            filters.push(json!({ "term": { "company_id": company_id } }));
             native_clauses.push((
                 Occur::Must,
                 Box::new(ConstScoreQuery::new(
                     Box::new(TermQuery::new(
-                        Term::from_field_i64(cik_field, cik),
+                        Term::from_field_i64(company_id_field, company_id),
                         IndexRecordOption::Basic,
                     )),
                     0.0,
@@ -637,10 +634,16 @@ async fn optimized_query_matches_native_tantivy_parity() {
         let native_query = BooleanQuery::new(native_clauses);
 
         let (opt_top, opt_cnt) = searcher
-            .search(&*compiled.query, &(TopDocs::with_limit(10).order_by_score(), Count))
+            .search(
+                &*compiled.query,
+                &(TopDocs::with_limit(10).order_by_score(), Count),
+            )
             .unwrap();
         let (nat_top, nat_cnt) = searcher
-            .search(&native_query, &(TopDocs::with_limit(10).order_by_score(), Count))
+            .search(
+                &native_query,
+                &(TopDocs::with_limit(10).order_by_score(), Count),
+            )
             .unwrap();
 
         assert_eq!(opt_cnt, nat_cnt, "count mismatch on query {i}: {es_query}");
@@ -661,23 +664,39 @@ async fn optimized_query_matches_native_tantivy_parity() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "release benchmark for the aggregation collectors"]
 async fn benchmark_aggregations() {
-    let (_dir, engine) = build_multi_segment_filings_engine(6, 4_000).await;
-    let names = ["filings".to_owned()];
+    let (_dir, engine) = build_multi_segment_reports_engine(6, 4_000).await;
+    let names = ["reports".to_owned()];
     for (name, aggs, repeats) in [
-        ("terms", json!({"companies":{"terms":{"field":"cik","size":10,"order":{"_count":"desc"}}}}), 250),
-        ("dates", json!({
-            "months":{"date_histogram":{"field":"filing_date","calendar_interval":"month",
-                "extended_bounds":{"min":"2017-01-01","max":"2025-12-31"},"format":"yyyy-MM"}},
-            "periods":{"date_range":{"field":"filing_date","ranges":[{"to":"2022-01-01"},{"from":"2022-01-01"}]}}
-        }), 75),
-        ("stored", json!({"company":{
-            "filter":{"term":{"cik":2488}},
-            "aggs":{"chunks":{"stats":{"field":"seq"}},"documents":{"terms":{"field":"fid","size":10}}}
-        }}), 50),
-        ("top_hits", json!({
-            "positions":{"stats":{"field":"start_idx"}},
-            "recent":{"top_hits":{"from":1,"size":3,"sort":[{"filing_date":"desc"}],"_source":["cik"]}}
-        }), 150),
+        (
+            "terms",
+            json!({"companies":{"terms":{"field":"company_id","size":10,"order":{"_count":"desc"}}}}),
+            250,
+        ),
+        (
+            "dates",
+            json!({
+                "months":{"date_histogram":{"field":"report_date","calendar_interval":"month",
+                    "extended_bounds":{"min":"2017-01-01","max":"2025-12-31"},"format":"yyyy-MM"}},
+                "periods":{"date_range":{"field":"report_date","ranges":[{"to":"2022-01-01"},{"from":"2022-01-01"}]}}
+            }),
+            75,
+        ),
+        (
+            "stored",
+            json!({"company":{
+                "filter":{"term":{"company_id":2488}},
+                "aggs":{"chunks":{"stats":{"field":"seq"}},"documents":{"terms":{"field":"report_id","size":10}}}
+            }}),
+            50,
+        ),
+        (
+            "top_hits",
+            json!({
+                "positions":{"stats":{"field":"start_idx"}},
+                "recent":{"top_hits":{"from":1,"size":3,"sort":[{"report_date":"desc"}],"_source":["company_id"]}}
+            }),
+            150,
+        ),
     ] {
         let body = json!({"size":0,"aggs":aggs});
         let expected = engine.search_es(&names, &body).await.unwrap();

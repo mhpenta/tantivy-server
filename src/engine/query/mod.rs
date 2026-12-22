@@ -612,13 +612,15 @@ pub(crate) fn build_exact_term(
             Ok(Some(Term::from_field_text(handle, &s)))
         }
         FieldKind::I64 => {
-            let n = value_as_i64(val)
-                .ok_or_else(|| AppError::Invalid(format!("invalid integer term for '{field_name}': {val}")))?;
+            let n = value_as_i64(val).ok_or_else(|| {
+                AppError::Invalid(format!("invalid integer term for '{field_name}': {val}"))
+            })?;
             Ok(Some(Term::from_field_i64(handle, n)))
         }
         FieldKind::F64 => {
-            let n = value_as_f64(val)
-                .ok_or_else(|| AppError::Invalid(format!("invalid float term for '{field_name}': {val}")))?;
+            let n = value_as_f64(val).ok_or_else(|| {
+                AppError::Invalid(format!("invalid float term for '{field_name}': {val}"))
+            })?;
             Ok(Some(Term::from_field_f64(handle, n)))
         }
         FieldKind::Bool => {
@@ -687,9 +689,9 @@ fn parse_min_should_match(
                 }
                 Ok(((clause_count as f64) * (p / 100.0)).floor() as usize)
             } else {
-                let n: i64 = trimmed
-                    .parse()
-                    .map_err(|_| AppError::Invalid(format!("invalid minimum_should_match '{s}'")))?;
+                let n: i64 = trimmed.parse().map_err(|_| {
+                    AppError::Invalid(format!("invalid minimum_should_match '{s}'"))
+                })?;
                 if n < 0 {
                     return Err(AppError::Invalid(
                         "negative minimum_should_match not supported".into(),
@@ -983,7 +985,7 @@ mod tests {
     fn fuzziness_accepts_only_supported_edit_limits() -> Result<()> {
         let auto = Fuzziness::try_from(&json!("AUTO"))?;
         for tokens in [
-            ["", "a", "ab", "sec", "stock", "filing", "revenue"],
+            ["", "a", "ab", "tag", "stock", "report", "revenue"],
             ["", "猫", "éé", "São", "Mærsk", "Zürich", "société"],
         ] {
             assert_eq!(tokens.map(|s| auto.distance(s)), [0, 0, 0, 1, 1, 2, 2]);
@@ -992,7 +994,7 @@ mod tests {
             let fixed = Fuzziness::try_from(&json!(edits))?;
             assert_eq!(fixed, Fuzziness::try_from(&json!(edits.to_string()))?);
             assert_eq!(fixed.distance("猫"), edits);
-            assert_eq!(fixed.distance("filing"), edits);
+            assert_eq!(fixed.distance("report"), edits);
         }
         for invalid in [json!(-1), json!(3), json!(1.5), json!("3"), json!(true)] {
             assert!(Fuzziness::try_from(&invalid).is_err());

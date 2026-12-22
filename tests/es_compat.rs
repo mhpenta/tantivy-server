@@ -97,7 +97,10 @@ async fn send_json(
         Value::Null
     } else {
         serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            panic!("invalid json ({status}): {e} body={}", String::from_utf8_lossy(&bytes))
+            panic!(
+                "invalid json ({status}): {e} body={}",
+                String::from_utf8_lossy(&bytes)
+            )
         })
     };
     (status, json, headers)
@@ -124,7 +127,10 @@ async fn send_raw(
 
 async fn request_ok(app: &axum::Router, method: Method, uri: &str, body: Option<Value>) -> Value {
     let (status, response, _) = send_json(app, method, uri, body).await;
-    assert!(status.is_success(), "{uri} returned {status} with {response}");
+    assert!(
+        status.is_success(),
+        "{uri} returned {status} with {response}"
+    );
     response
 }
 
@@ -289,7 +295,7 @@ async fn resolved_analyzers_and_index_states_keep_their_wire_names() {
 }
 
 #[tokio::test]
-async fn filings_e2e_intervals_aggs_highlight_and_delete_by_query() {
+async fn reports_e2e_intervals_aggs_highlight_and_delete_by_query() {
     let tmp = TempDir::new().unwrap();
     let (app, engine) = test_app(&tmp);
 
@@ -300,20 +306,20 @@ async fn filings_e2e_intervals_aggs_highlight_and_delete_by_query() {
     assert!(headers.get("x-request-id").is_some());
     assert_eq!(root["cluster_name"], "tantivy-server");
 
-    // 2. Create filings index with mixed keyword, numeric, date, and text fields
+    // 2. Create reports index with mixed keyword, numeric, date, and text fields
     let mapping = json!({
         "settings": { "number_of_shards": 1, "number_of_replicas": 0 },
         "mappings": {
             "properties": {
-                "cik": { "type": "long" },
-                "fid": { "type": "long", "doc_values": false },
-                "eid": { "type": "long", "doc_values": false },
+                "company_id": { "type": "long" },
+                "report_id": { "type": "long", "doc_values": false },
+                "section_id": { "type": "long", "doc_values": false },
                 "document_id": {
                     "type": "text", "index": false, "include_term_vectors": false,
                     "fields": { "keyword": { "type": "keyword", "ignore_above": 256, "doc_values": false } }
                 },
-                "filing_date": { "type": "date" },
-                "filing_type": {
+                "report_date": { "type": "date" },
+                "report_type": {
                     "type": "text", "index": false, "include_term_vectors": false,
                     "fields": { "keyword": { "type": "keyword", "ignore_above": 256, "doc_values": true } }
                 },
@@ -331,41 +337,47 @@ async fn filings_e2e_intervals_aggs_highlight_and_delete_by_query() {
             }
         }
     });
-    let (status, _, _) = send_json(&app, Method::PUT, "/filings", Some(mapping)).await;
+    let (status, _, _) = send_json(&app, Method::PUT, "/reports", Some(mapping)).await;
     assert_eq!(status, StatusCode::OK);
 
     // 3. Bulk ingest passages (including slash-containing IDs like "11/1-0")
     let bulk_payload = [
         r#"{"index":{"_id":"11/1-0"}}"#,
-        r#"{"cik":42,"fid":11,"eid":7,"seq":1,"chunk_idx":0,"start_idx":0,"end_idx":200,"document_id":"7","filing_date":"2024-03-15","filing_type":"10-K","category":"Financial","title":"Annual Report","text_content":"First sentence introduces operations. The International Trade Commission initiated a patent investigation. Under the license agreement we pay tiered royalties every quarter."}"#,
+        r#"{"company_id":42,"report_id":11,"section_id":7,"seq":1,"chunk_idx":0,"start_idx":0,"end_idx":200,"document_id":"7","report_date":"2024-03-15","report_type":"10-X","category":"Financial","title":"Annual Report","text_content":"First sentence introduces operations. The International Trade Commission initiated a patent investigation. Under the license agreement we pay tiered royalties every quarter."}"#,
         r#"{"index":{"_id":"11/1-800"}}"#,
-        r#"{"cik":42,"fid":11,"eid":7,"seq":1,"chunk_idx":1,"start_idx":800,"end_idx":1000,"document_id":"7","filing_date":"2024-03-15","filing_type":"10-K","category":"Financial","title":"Annual Report","text_content":"Management evaluates international operations, trade regulations, and commission expenses separately without forming the phrase."}"#,
+        r#"{"company_id":42,"report_id":11,"section_id":7,"seq":1,"chunk_idx":1,"start_idx":800,"end_idx":1000,"document_id":"7","report_date":"2024-03-15","report_type":"10-X","category":"Financial","title":"Annual Report","text_content":"Management evaluates international operations, trade regulations, and commission expenses separately without forming the phrase."}"#,
         r#"{"index":{"_id":"11/1-1600"}}"#,
-        r#"{"cik":42,"fid":11,"eid":7,"seq":1,"chunk_idx":2,"start_idx":1600,"end_idx":1800,"document_id":"7","filing_date":"2023-08-01","filing_type":"10-Q","category":"Financial","title":"Quarterly Report","text_content":"Stale passage to be cleaned up later."}"#,
+        r#"{"company_id":42,"report_id":11,"section_id":7,"seq":1,"chunk_idx":2,"start_idx":1600,"end_idx":1800,"document_id":"7","report_date":"2023-08-01","report_type":"10-Y","category":"Financial","title":"Quarterly Report","text_content":"Stale passage to be cleaned up later."}"#,
         r#"{"index":{"_id":"99/1-0"}}"#,
-        r#"{"cik":100,"fid":99,"eid":50,"seq":1,"chunk_idx":0,"start_idx":0,"end_idx":150,"document_id":"50","filing_date":"2025-02-10","filing_type":"8-K","category":"News","title":"Current Report","text_content":"We rely on a sole source foundry for advanced silicon wafers and royalties are paid on license shipments under our agreement."}"#,
+        r#"{"company_id":100,"report_id":99,"section_id":50,"seq":1,"chunk_idx":0,"start_idx":0,"end_idx":150,"document_id":"50","report_date":"2025-02-10","report_type":"8-X","category":"News","title":"Current Report","text_content":"We rely on a sole source foundry for advanced silicon wafers and royalties are paid on license shipments under our agreement."}"#,
     ]
     .join("\n")
         + "\n";
 
-    let (status, bulk_resp) = send_raw(&app, Method::POST, "/filings/_bulk?refresh=wait_for", &bulk_payload).await;
+    let (status, bulk_resp) = send_raw(
+        &app,
+        Method::POST,
+        "/reports/_bulk?refresh=wait_for",
+        &bulk_payload,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(bulk_resp["errors"], false);
     assert_eq!(bulk_resp["items"].as_array().unwrap().len(), 4);
 
     // 4. GET document with unescaped slash in ID
-    let (status, doc_resp, _) = send_json(&app, Method::GET, "/filings/_doc/11/1-0", None).await;
+    let (status, doc_resp, _) = send_json(&app, Method::GET, "/reports/_doc/11/1-0", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(doc_resp["found"], true);
-    assert_eq!(doc_resp["_source"]["cik"], 42);
+    assert_eq!(doc_resp["_source"]["company_id"], 42);
 
     // 5. Ordered exact phrase via `intervals` + sentence-boundary highlight (GetHighlightV2)
     let phrase_search = json!({
         "query": {
             "bool": {
                 "must": [
-                    { "term": { "cik": 42 } },
-                    { "range": { "filing_date": { "gte": "2024-01-01", "lte": "2024-12-31" } } },
+                    { "term": { "company_id": 42 } },
+                    { "range": { "report_date": { "gte": "2024-01-01", "lte": "2024-12-31" } } },
                     { "intervals": { "text_content": { "match": { "query": "International Trade Commission", "ordered": true, "max_gaps": 0 } } } }
                 ]
             }
@@ -380,7 +392,8 @@ async fn filings_e2e_intervals_aggs_highlight_and_delete_by_query() {
             "boundary_max_scan": 125
         }
     });
-    let (status, res, _) = send_json(&app, Method::POST, "/filings/_search", Some(phrase_search)).await;
+    let (status, res, _) =
+        send_json(&app, Method::POST, "/reports/_search", Some(phrase_search)).await;
     assert_eq!(status, StatusCode::OK);
     // Must match ONLY 11/1-0 and exclude 11/1-800 where words are separated!
     assert_eq!(res["hits"]["total"]["value"], 1);
@@ -388,7 +401,10 @@ async fn filings_e2e_intervals_aggs_highlight_and_delete_by_query() {
     let hl = res["hits"]["hits"][0]["highlight"]["text_content"][0]
         .as_str()
         .unwrap();
-    assert!(hl.contains("<u>International</u> <u>Trade</u> <u>Commission</u>"), "unexpected highlight: {hl}");
+    assert!(
+        hl.contains("<u>International</u> <u>Trade</u> <u>Commission</u>"),
+        "unexpected highlight: {hl}"
+    );
 
     // 6. Unordered proximity `intervals.all_of` with prefix leaf (matches both doc 11/1-0 and 99/1-0!)
     let prox_search = json!({
@@ -407,9 +423,10 @@ async fn filings_e2e_intervals_aggs_highlight_and_delete_by_query() {
                 }
             }
         },
-        "sort": [{ "filing_date": { "order": "desc" } }, { "start_idx": { "order": "asc" } }]
+        "sort": [{ "report_date": { "order": "desc" } }, { "start_idx": { "order": "asc" } }]
     });
-    let (status, res, _) = send_json(&app, Method::POST, "/filings/_search", Some(prox_search)).await;
+    let (status, res, _) =
+        send_json(&app, Method::POST, "/reports/_search", Some(prox_search)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(res["hits"]["total"]["value"], 2);
     assert_eq!(res["hits"]["hits"][0]["_id"], "99/1-0");
@@ -419,42 +436,50 @@ async fn filings_e2e_intervals_aggs_highlight_and_delete_by_query() {
     let cursor = res["hits"]["hits"][0]["sort"].clone();
     let page2_req = json!({
         "query": { "match_all": {} },
-        "sort": [{ "filing_date": { "order": "desc" } }, { "start_idx": { "order": "asc" } }],
+        "sort": [{ "report_date": { "order": "desc" } }, { "start_idx": { "order": "asc" } }],
         "search_after": cursor,
         "size": 2,
-        "_source": ["cik", "filing_type"]
+        "_source": ["company_id", "report_type"]
     });
-    let (status, page2, _) = send_json(&app, Method::POST, "/filings/_search", Some(page2_req)).await;
+    let (status, page2, _) =
+        send_json(&app, Method::POST, "/reports/_search", Some(page2_req)).await;
     assert_eq!(status, StatusCode::OK);
     let p2_hits = page2["hits"]["hits"].as_array().unwrap();
     assert_eq!(p2_hits.len(), 2);
     assert_eq!(p2_hits[0]["_id"], "11/1-0");
     // Verify _source projection included only requested fields
     assert!(p2_hits[0]["_source"].get("text_content").is_none());
-    assert_eq!(p2_hits[0]["_source"]["cik"], 42);
+    assert_eq!(p2_hits[0]["_source"]["company_id"], 42);
 
-    // 8. Aggregations: terms on cik + cardinality on cik + filter->top_hits per filing_type
+    // 8. Aggregations: terms on company_id + cardinality on company_id + filter->top_hits per report_type
     let agg_req = json!({
         "size": 0,
         "query": { "match_all": {} },
         "aggs": {
-            "companies": { "terms": { "field": "cik", "size": 10, "order": { "_count": "desc" } } },
-            "unique_companies": { "cardinality": { "field": "cik" } },
+            "companies": { "terms": { "field": "company_id", "size": 10, "order": { "_count": "desc" } } },
+            "unique_companies": { "cardinality": { "field": "company_id" } },
             "recent_10K": {
-                "filter": { "term": { "filing_type.keyword": "10-K" } },
+                "filter": { "term": { "report_type.keyword": "10-X" } },
                 "aggs": {
                     "most_recent": {
-                        "top_hits": { "size": 1, "sort": [{ "filing_date": { "order": "desc" } }] }
+                        "top_hits": { "size": 1, "sort": [{ "report_date": { "order": "desc" } }] }
                     }
                 }
             }
         }
     });
-    let (status, agg_res, _) = send_json(&app, Method::POST, "/filings/_search", Some(agg_req)).await;
+    let (status, agg_res, _) =
+        send_json(&app, Method::POST, "/reports/_search", Some(agg_req)).await;
     assert_eq!(status, StatusCode::OK, "agg_res={agg_res}");
     assert_eq!(agg_res["aggregations"]["unique_companies"]["value"], 2);
-    assert_eq!(agg_res["aggregations"]["companies"]["buckets"][0]["key"], 42);
-    assert_eq!(agg_res["aggregations"]["companies"]["buckets"][0]["doc_count"], 3);
+    assert_eq!(
+        agg_res["aggregations"]["companies"]["buckets"][0]["key"],
+        42
+    );
+    assert_eq!(
+        agg_res["aggregations"]["companies"]["buckets"][0]["doc_count"],
+        3
+    );
     assert_eq!(agg_res["aggregations"]["recent_10K"]["doc_count"], 2);
     assert_eq!(
         agg_res["aggregations"]["recent_10K"]["most_recent"]["hits"]["hits"]
@@ -464,13 +489,13 @@ async fn filings_e2e_intervals_aggs_highlight_and_delete_by_query() {
         1
     );
 
-    // 9. Remove stale exhibits during a filing refresh.
+    // 9. Remove stale sections during a report refresh.
     let dbq = json!({
         "query": {
             "bool": {
                 "filter": [
-                    { "term": { "eid": 7 } },
-                    { "term": { "fid": 11 } },
+                    { "term": { "section_id": 7 } },
+                    { "term": { "report_id": 11 } },
                     { "term": { "seq": 1 } }
                 ],
                 "must_not": { "ids": { "values": ["11/1-0", "11/1-800"] } }
@@ -480,21 +505,21 @@ async fn filings_e2e_intervals_aggs_highlight_and_delete_by_query() {
     let (status, dbq_res, _) = send_json(
         &app,
         Method::POST,
-        "/filings/_delete_by_query?refresh=true",
+        "/reports/_delete_by_query?refresh=true",
         Some(dbq),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(dbq_res["deleted"], 1);
 
-    let (status, cnt_res, _) = send_json(&app, Method::GET, "/filings/_count", None).await;
+    let (status, cnt_res, _) = send_json(&app, Method::GET, "/reports/_count", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cnt_res["count"], 3);
 
     // 10. Verify alias routing & persistence across restart
-    let (status, _, _) = send_json(&app, Method::PUT, "/filings/_alias/filings_live", None).await;
+    let (status, _, _) = send_json(&app, Method::PUT, "/reports/_alias/reports_live", None).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, cnt_alias, _) = send_json(&app, Method::GET, "/filings_live/_count", None).await;
+    let (status, cnt_alias, _) = send_json(&app, Method::GET, "/reports_live/_count", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cnt_alias["count"], 3);
 
@@ -502,7 +527,7 @@ async fn filings_e2e_intervals_aggs_highlight_and_delete_by_query() {
 
     // Reopen from disk and verify docs & alias survived!
     let (app2, engine2) = test_app(&tmp);
-    let (status, cnt_reopen, _) = send_json(&app2, Method::GET, "/filings_live/_count", None).await;
+    let (status, cnt_reopen, _) = send_json(&app2, Method::GET, "/reports_live/_count", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cnt_reopen["count"], 3);
     engine2.shutdown().await;
@@ -523,7 +548,7 @@ async fn company_index_nested_lowercase_normalizer_and_phrase_prefix() {
         },
         "mappings": {
             "properties": {
-                "cik": { "type": "long" },
+                "company_id": { "type": "long" },
                 "name": {
                     "type": "text",
                     "fields": {
@@ -557,7 +582,7 @@ async fn company_index_nested_lowercase_normalizer_and_phrase_prefix() {
         Method::PUT,
         "/companies/_doc/320193",
         Some(json!({
-            "cik": 320193,
+            "company_id": 320193,
             "name": "Apple Inc.",
             "sub_industry": "Technology Hardware",
             "tickers": [{ "ticker": "AAPL" }],
@@ -591,7 +616,8 @@ async fn company_index_nested_lowercase_normalizer_and_phrase_prefix() {
         }
     });
 
-    let (status, res, _) = send_json(&app, Method::POST, "/companies/_search", Some(search_req)).await;
+    let (status, res, _) =
+        send_json(&app, Method::POST, "/companies/_search", Some(search_req)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(res["hits"]["total"]["value"], 1);
     assert_eq!(res["hits"]["hits"][0]["_id"], "320193");
@@ -666,7 +692,7 @@ async fn health_checks_concrete_names_and_counts_only_open_shards() {
 async fn get_index_preserves_closed_definitions_and_resolves_aliases() {
     let dir = TempDir::new().unwrap();
     let (app, engine) = test_app(&dir);
-    let mappings = json!({"properties": {"cik": {"type": "long"}}});
+    let mappings = json!({"properties": {"company_id": {"type": "long"}}});
     let (status, _, _) = send_json(
         &app,
         Method::PUT,
@@ -803,7 +829,10 @@ async fn auth_group_commit_lifecycle_and_track_total_hits_false() {
                 .header("authorization", "Bearer secret-token")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    serde_json::to_vec(&json!({ "body": format!("concurrent revenue passage {i}") })).unwrap(),
+                    serde_json::to_vec(
+                        &json!({ "body": format!("concurrent revenue passage {i}") }),
+                    )
+                    .unwrap(),
                 ))
                 .unwrap();
             let resp = app_clone.oneshot(req).await.unwrap();
@@ -861,8 +890,8 @@ async fn calendar_date_histogram_and_doc_values_false_keyword_terms_agg() {
     let mapping = json!({
         "mappings": {
             "properties": {
-                "filing_date": { "type": "date" },
-                "filing_type": {
+                "report_date": { "type": "date" },
+                "report_type": {
                     "type": "text",
                     "index": false,
                     "fields": {
@@ -873,16 +902,22 @@ async fn calendar_date_histogram_and_doc_values_false_keyword_terms_agg() {
             }
         }
     });
-    let (status, _, _) = send_json(&app, Method::PUT, "/filings", Some(mapping)).await;
+    let (status, _, _) = send_json(&app, Method::PUT, "/reports", Some(mapping)).await;
     assert_eq!(status, StatusCode::OK);
 
     let bulk = concat!(
-        r#"{"index":{"_index":"filings","_id":"1"}}"#, "\n",
-        r#"{"filing_date":"2022-03-15","filing_type":"10-K","text_content":"revenue grew"}"#, "\n",
-        r#"{"index":{"_index":"filings","_id":"2"}}"#, "\n",
-        r#"{"filing_date":"2024-02-10","filing_type":"10-K","text_content":"revenue expanded"}"#, "\n",
-        r#"{"index":{"_index":"filings","_id":"3"}}"#, "\n",
-        r#"{"filing_date":"2024-08-05","filing_type":"10-Q","text_content":"revenue beat"}"#, "\n"
+        r#"{"index":{"_index":"reports","_id":"1"}}"#,
+        "\n",
+        r#"{"report_date":"2022-03-15","report_type":"10-X","text_content":"revenue grew"}"#,
+        "\n",
+        r#"{"index":{"_index":"reports","_id":"2"}}"#,
+        "\n",
+        r#"{"report_date":"2024-02-10","report_type":"10-X","text_content":"revenue expanded"}"#,
+        "\n",
+        r#"{"index":{"_index":"reports","_id":"3"}}"#,
+        "\n",
+        r#"{"report_date":"2024-08-05","report_type":"10-Y","text_content":"revenue beat"}"#,
+        "\n"
     );
     let (status, _) = send_raw(&app, Method::POST, "/_bulk?refresh=wait_for", bulk).await;
     assert_eq!(status, StatusCode::OK);
@@ -893,26 +928,32 @@ async fn calendar_date_histogram_and_doc_values_false_keyword_terms_agg() {
         "aggs": {
             "by_year": {
                 "date_histogram": {
-                    "field": "filing_date",
+                    "field": "report_date",
                     "calendar_interval": "year",
                     "format": "yyyy"
                 },
                 "aggs": {
                     "by_type": {
-                        "terms": { "field": "filing_type.keyword", "size": 10 }
+                        "terms": { "field": "report_type.keyword", "size": 10 }
                     }
                 }
             },
             "all_types": {
-                "terms": { "field": "filing_type.keyword", "size": 10 }
+                "terms": { "field": "report_type.keyword", "size": 10 }
             }
         }
     });
-    let (status, res, _) = send_json(&app, Method::POST, "/filings/_search", Some(query)).await;
+    let (status, res, _) = send_json(&app, Method::POST, "/reports/_search", Some(query)).await;
     assert_eq!(status, StatusCode::OK, "response: {res}");
 
-    let years = res["aggregations"]["by_year"]["buckets"].as_array().unwrap();
-    assert_eq!(years.len(), 3, "expected 2022, empty 2023 gap, 2024: {years:?}");
+    let years = res["aggregations"]["by_year"]["buckets"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        years.len(),
+        3,
+        "expected 2022, empty 2023 gap, 2024: {years:?}"
+    );
     assert_eq!(years[0]["key_as_string"], "2022");
     assert_eq!(years[0]["doc_count"], 1);
     assert_eq!(years[1]["key_as_string"], "2023");
@@ -921,10 +962,12 @@ async fn calendar_date_histogram_and_doc_values_false_keyword_terms_agg() {
     assert_eq!(years[2]["doc_count"], 2);
     assert_eq!(years[2]["by_type"]["buckets"].as_array().unwrap().len(), 2);
 
-    let types = res["aggregations"]["all_types"]["buckets"].as_array().unwrap();
-    assert_eq!(types[0]["key"], "10-K");
+    let types = res["aggregations"]["all_types"]["buckets"]
+        .as_array()
+        .unwrap();
+    assert_eq!(types[0]["key"], "10-X");
     assert_eq!(types[0]["doc_count"], 2);
-    assert_eq!(types[1]["key"], "10-Q");
+    assert_eq!(types[1]["key"], "10-Y");
     assert_eq!(types[1]["doc_count"], 1);
 
     engine.shutdown().await;
@@ -950,12 +993,18 @@ async fn es_compat_function_score_min_score_and_multi_match_dismax() {
     assert_eq!(status, StatusCode::OK);
 
     let bulk = concat!(
-        r#"{"index":{"_id":"old_popular"}}"#, "\n",
-        r#"{"title":"search engine","body":"search engine architecture","tag":"featured","popularity":100.0,"published":"2020-01-01"}"#, "\n",
-        r#"{"index":{"_id":"new_normal"}}"#, "\n",
-        r#"{"title":"search engine","body":"search engine notes","tag":"normal","popularity":10.0,"published":"2025-12-01"}"#, "\n",
-        r#"{"index":{"_id":"zero_pop"}}"#, "\n",
-        r#"{"title":"other","body":"search","tag":"normal","popularity":0.0,"published":"2025-12-01"}"#, "\n"
+        r#"{"index":{"_id":"old_popular"}}"#,
+        "\n",
+        r#"{"title":"search engine","body":"search engine architecture","tag":"featured","popularity":100.0,"published":"2020-01-01"}"#,
+        "\n",
+        r#"{"index":{"_id":"new_normal"}}"#,
+        "\n",
+        r#"{"title":"search engine","body":"search engine notes","tag":"normal","popularity":10.0,"published":"2025-12-01"}"#,
+        "\n",
+        r#"{"index":{"_id":"zero_pop"}}"#,
+        "\n",
+        r#"{"title":"other","body":"search","tag":"normal","popularity":0.0,"published":"2025-12-01"}"#,
+        "\n"
     );
     let (status, b) = send_raw(&app, Method::POST, "/articles/_bulk?refresh=wait_for", bulk).await;
     assert_eq!(status, StatusCode::OK);
@@ -1075,11 +1124,18 @@ async fn es_compat_function_score_min_score_and_multi_match_dismax() {
             "tags": { "terms": { "field": "tag", "size": 10 } }
         }
     });
-    let (status, res, _) = send_json(&app, Method::POST, "/articles/_search", Some(min_score_req)).await;
+    let (status, res, _) =
+        send_json(&app, Method::POST, "/articles/_search", Some(min_score_req)).await;
     assert_eq!(status, StatusCode::OK, "res={res}");
     assert_eq!(res["hits"]["total"]["value"], 1);
     assert_eq!(res["hits"]["hits"][0]["_id"], "old_popular");
-    assert_eq!(res["aggregations"]["tags"]["buckets"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        res["aggregations"]["tags"]["buckets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(res["aggregations"]["tags"]["buckets"][0]["key"], "featured");
 
     // 5. multi_match DisMax (best_fields + tie_breaker) vs most_fields
@@ -1232,14 +1288,22 @@ async fn es_compat_collapse_inner_hits_sort_missing_and_track_scores() {
     assert_eq!(status, StatusCode::OK);
 
     let bulk = concat!(
-        r#"{"index":{"_id":"a1"}}"#, "\n",
-        r#"{"company":"ACME","rank":10,"text":"supply chain disruption"}"#, "\n",
-        r#"{"index":{"_id":"a2"}}"#, "\n",
-        r#"{"company":"ACME","rank":20,"text":"supply chain resilience plan"}"#, "\n",
-        r#"{"index":{"_id":"b1"}}"#, "\n",
-        r#"{"company":"BETA","rank":5,"text":"supply chain costs"}"#, "\n",
-        r#"{"index":{"_id":"c_missing_rank"}}"#, "\n",
-        r#"{"company":"GAMMA","text":"supply chain overview"}"#, "\n"
+        r#"{"index":{"_id":"a1"}}"#,
+        "\n",
+        r#"{"company":"ACME","rank":10,"text":"supply chain disruption"}"#,
+        "\n",
+        r#"{"index":{"_id":"a2"}}"#,
+        "\n",
+        r#"{"company":"ACME","rank":20,"text":"supply chain resilience plan"}"#,
+        "\n",
+        r#"{"index":{"_id":"b1"}}"#,
+        "\n",
+        r#"{"company":"BETA","rank":5,"text":"supply chain costs"}"#,
+        "\n",
+        r#"{"index":{"_id":"c_missing_rank"}}"#,
+        "\n",
+        r#"{"company":"GAMMA","text":"supply chain overview"}"#,
+        "\n"
     );
     let (status, _) = send_raw(&app, Method::POST, "/chunks/_bulk?refresh=wait_for", bulk).await;
     assert_eq!(status, StatusCode::OK);
@@ -1261,7 +1325,13 @@ async fn es_compat_collapse_inner_hits_sort_missing_and_track_scores() {
         "sort": ["-rank"],
         "track_scores": true
     });
-    let (status, res, _) = send_json(&app, Method::POST, "/chunks/_search", Some(sort_desc_tracked)).await;
+    let (status, res, _) = send_json(
+        &app,
+        Method::POST,
+        "/chunks/_search",
+        Some(sort_desc_tracked),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "res={res}");
     assert_eq!(res["hits"]["hits"][0]["_id"], "a2");
     assert_eq!(res["hits"]["hits"][3]["_id"], "c_missing_rank");
@@ -1285,11 +1355,15 @@ async fn es_compat_collapse_inner_hits_sort_missing_and_track_scores() {
             "total_docs_per_company": { "terms": { "field": "company", "size": 10 } }
         }
     });
-    let (status, res, _) = send_json(&app, Method::POST, "/chunks/_search", Some(collapse_req)).await;
+    let (status, res, _) =
+        send_json(&app, Method::POST, "/chunks/_search", Some(collapse_req)).await;
     assert_eq!(status, StatusCode::OK, "res={res}");
     // Outer total & aggs remain uncollapsed (4 docs total, 2 for ACME)
     assert_eq!(res["hits"]["total"]["value"], 4);
-    assert_eq!(res["aggregations"]["total_docs_per_company"]["buckets"][0]["doc_count"], 2);
+    assert_eq!(
+        res["aggregations"]["total_docs_per_company"]["buckets"][0]["doc_count"],
+        2
+    );
     // Collapsed hits has 3 groups: ACME (head=a2), BETA (b1), GAMMA (c_missing_rank)
     let hits = res["hits"]["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 3);
@@ -1299,7 +1373,10 @@ async fn es_compat_collapse_inner_hits_sort_missing_and_track_scores() {
     assert_eq!(ih["total"]["value"], 2);
     assert_eq!(ih["hits"][0]["_id"], "a1");
     assert_eq!(ih["hits"][1]["_id"], "a2");
-    assert!(ih["hits"][0]["highlight"]["text"][0].as_str().unwrap().contains("<em>supply</em>"));
+    assert!(ih["hits"][0]["highlight"]["text"][0]
+        .as_str()
+        .unwrap()
+        .contains("<em>supply</em>"));
 
     engine.shutdown().await;
 }
@@ -1319,30 +1396,43 @@ async fn es_compat_scroll_snapshot_date_aggs_multi_index_and_metrics() {
         }
     });
     for idx in ["idx_a", "idx_b"] {
-        let (status, _, _) = send_json(&app, Method::PUT, &format!("/{idx}"), Some(mapping.clone())).await;
+        let (status, _, _) =
+            send_json(&app, Method::PUT, &format!("/{idx}"), Some(mapping.clone())).await;
         assert_eq!(status, StatusCode::OK);
     }
 
     // Index docs including the zero date (0001-01-01T00:00:00Z), empty date string "", non-Z ISO timestamp, and UAX #29 tokens
     let bulk_a = concat!(
-        r#"{"index":{"_id":"1"}}"#, "\n",
-        r#"{"tag":"alpha","published":"2024-01-15T10:00:00","body":"Revenue grew 3.5% to $1,234.56 and we don't stop."}"#, "\n",
-        r#"{"index":{"_id":"2"}}"#, "\n",
-        r#"{"tag":"alpha","published":"2024-06-20","body":"Second alpha document."}"#, "\n",
-        r#"{"index":{"_id":"3"}}"#, "\n",
-        r#"{"tag":"beta","published":"0001-01-01T00:00:00Z","body":"Zero date document."}"#, "\n",
-        r#"{"index":{"_id":"4"}}"#, "\n",
-        r#"{"tag":"beta","published":"","body":"Empty date string document."}"#, "\n"
+        r#"{"index":{"_id":"1"}}"#,
+        "\n",
+        r#"{"tag":"alpha","published":"2024-01-15T10:00:00","body":"Revenue grew 3.5% to $1,234.56 and we don't stop."}"#,
+        "\n",
+        r#"{"index":{"_id":"2"}}"#,
+        "\n",
+        r#"{"tag":"alpha","published":"2024-06-20","body":"Second alpha document."}"#,
+        "\n",
+        r#"{"index":{"_id":"3"}}"#,
+        "\n",
+        r#"{"tag":"beta","published":"0001-01-01T00:00:00Z","body":"Zero date document."}"#,
+        "\n",
+        r#"{"index":{"_id":"4"}}"#,
+        "\n",
+        r#"{"tag":"beta","published":"","body":"Empty date string document."}"#,
+        "\n"
     );
-    let (status, res_a) = send_raw(&app, Method::POST, "/idx_a/_bulk?refresh=wait_for", bulk_a).await;
+    let (status, res_a) =
+        send_raw(&app, Method::POST, "/idx_a/_bulk?refresh=wait_for", bulk_a).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(res_a["errors"], false, "res_a={res_a}");
 
     let bulk_b = concat!(
-        r#"{"index":{"_id":"5"}}"#, "\n",
-        r#"{"tag":"alpha","published":"2025-02-10","body":"Cross index alpha doc."}"#, "\n"
+        r#"{"index":{"_id":"5"}}"#,
+        "\n",
+        r#"{"tag":"alpha","published":"2025-02-10","body":"Cross index alpha doc."}"#,
+        "\n"
     );
-    let (status, res_b) = send_raw(&app, Method::POST, "/idx_b/_bulk?refresh=wait_for", bulk_b).await;
+    let (status, res_b) =
+        send_raw(&app, Method::POST, "/idx_b/_bulk?refresh=wait_for", bulk_b).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(res_b["errors"], false);
 
@@ -1353,7 +1443,9 @@ async fn es_compat_scroll_snapshot_date_aggs_multi_index_and_metrics() {
     });
     let (status, hl_res, _) = send_json(&app, Method::POST, "/idx_a/_search", Some(hl_req)).await;
     assert_eq!(status, StatusCode::OK);
-    let frag = hl_res["hits"]["hits"][0]["highlight"]["body"][0].as_str().unwrap();
+    let frag = hl_res["hits"]["hits"][0]["highlight"]["body"][0]
+        .as_str()
+        .unwrap();
     assert!(frag.contains("<em>1,234.56</em>"), "frag={frag}");
     assert!(frag.contains("<em>don't</em>"), "frag={frag}");
 
@@ -1363,7 +1455,13 @@ async fn es_compat_scroll_snapshot_date_aggs_multi_index_and_metrics() {
         "query": { "match_all": {} },
         "sort": ["_id"]
     });
-    let (status, p1, _) = send_json(&app, Method::POST, "/idx_a/_search?scroll=1m", Some(scroll_start)).await;
+    let (status, p1, _) = send_json(
+        &app,
+        Method::POST,
+        "/idx_a/_search?scroll=1m",
+        Some(scroll_start),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "p1={p1}");
     let scroll_id = p1["_scroll_id"].as_str().unwrap().to_string();
     assert_eq!(p1["hits"]["total"]["value"], 4);
@@ -1380,7 +1478,8 @@ async fn es_compat_scroll_snapshot_date_aggs_multi_index_and_metrics() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    let (status, _, _) = send_json(&app, Method::DELETE, "/idx_a/_doc/4?refresh=wait_for", None).await;
+    let (status, _, _) =
+        send_json(&app, Method::DELETE, "/idx_a/_doc/4?refresh=wait_for", None).await;
     assert_eq!(status, StatusCode::OK);
 
     let (status, p2, _) = send_json(
@@ -1408,7 +1507,13 @@ async fn es_compat_scroll_snapshot_date_aggs_multi_index_and_metrics() {
     assert_eq!(p3["hits"]["hits"].as_array().unwrap().len(), 0);
 
     // Clear scroll -> succeeded: true, num_freed: 1; reusing returns 404
-    let (status, clr, _) = send_json(&app, Method::DELETE, &format!("/_search/scroll/{scroll_id}"), None).await;
+    let (status, clr, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/_search/scroll/{scroll_id}"),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(clr["succeeded"], true);
     assert_eq!(clr["num_freed"], 1);
@@ -1449,7 +1554,8 @@ async fn es_compat_scroll_snapshot_date_aggs_multi_index_and_metrics() {
             }
         }
     });
-    let (status, ma, _) = send_json(&app, Method::POST, "/idx_a,idx_b/_search", Some(multi_agg)).await;
+    let (status, ma, _) =
+        send_json(&app, Method::POST, "/idx_a,idx_b/_search", Some(multi_agg)).await;
     assert_eq!(status, StatusCode::OK, "ma={ma}");
     // alpha appears twice in idx_a and once in idx_b -> merged count = 3
     let tag_buckets = ma["aggregations"]["tags"]["buckets"].as_array().unwrap();
@@ -1458,7 +1564,9 @@ async fn es_compat_scroll_snapshot_date_aggs_multi_index_and_metrics() {
     // value_count on published: 3 in idx_a (docs 1,2,3; 2b has none, 4 deleted) + 1 in idx_b = 4
     assert_eq!(ma["aggregations"]["pub_count"]["value"], 4);
     // date_range merged across both indexes: before_2024=1 (doc 3), in_2024=2 (docs 1,2), from_2025=1 (doc 5)
-    let dr_buckets = ma["aggregations"]["by_period"]["buckets"].as_array().unwrap();
+    let dr_buckets = ma["aggregations"]["by_period"]["buckets"]
+        .as_array()
+        .unwrap();
     assert_eq!(dr_buckets.len(), 3);
     assert_eq!(dr_buckets[0]["key"], "before_2024");
     assert_eq!(dr_buckets[0]["doc_count"], 1);
@@ -1475,9 +1583,23 @@ async fn es_compat_scroll_snapshot_date_aggs_multi_index_and_metrics() {
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    assert!(body.contains("tantivy_server_index_document_count{index=\"idx_a\"}"), "body={body}");
-    assert!(body.contains("tantivy_server_active_scrolls 0"), "body={body}");
+    let body = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        body.contains("tantivy_server_index_document_count{index=\"idx_a\"}"),
+        "body={body}"
+    );
+    assert!(
+        body.contains("tantivy_server_active_scrolls 0"),
+        "body={body}"
+    );
 
     engine.shutdown().await;
 }
@@ -1501,12 +1623,18 @@ async fn es_compat_iana_dst_timezones_and_java_date_formats() {
     // 2024-07-01T03:30:00Z is 2024-06-30 23:30 EDT (-04:00)
     // 2024-07-01T04:30:00Z is 2024-07-01 00:30 EDT (-04:00)
     let bulk = concat!(
-        r#"{"index":{"_id":"w1"}}"#, "\n",
-        r#"{"ts":"2024-01-15T04:30:00Z"}"#, "\n",
-        r#"{"index":{"_id":"s1"}}"#, "\n",
-        r#"{"ts":"2024-07-01T03:30:00Z"}"#, "\n",
-        r#"{"index":{"_id":"s2"}}"#, "\n",
-        r#"{"ts":"2024-07-01T04:30:00Z"}"#, "\n"
+        r#"{"index":{"_id":"w1"}}"#,
+        "\n",
+        r#"{"ts":"2024-01-15T04:30:00Z"}"#,
+        "\n",
+        r#"{"index":{"_id":"s1"}}"#,
+        "\n",
+        r#"{"ts":"2024-07-01T03:30:00Z"}"#,
+        "\n",
+        r#"{"index":{"_id":"s2"}}"#,
+        "\n",
+        r#"{"ts":"2024-07-01T04:30:00Z"}"#,
+        "\n"
     );
     let (status, _) = send_raw(&app, Method::POST, "/events/_bulk?refresh=wait_for", bulk).await;
     assert_eq!(status, StatusCode::OK);
@@ -1539,7 +1667,9 @@ async fn es_compat_iana_dst_timezones_and_java_date_formats() {
     let (status, res, _) = send_json(&app, Method::POST, "/events/_search", Some(req)).await;
     assert_eq!(status, StatusCode::OK, "res={res}");
 
-    let days = res["aggregations"]["by_day_ny"]["buckets"].as_array().unwrap();
+    let days = res["aggregations"]["by_day_ny"]["buckets"]
+        .as_array()
+        .unwrap();
     assert_eq!(days.len(), 3, "days={days:?}");
     // EST (-05:00) in January, EDT (-04:00) in June/July!
     assert_eq!(days[0]["key_as_string"], "2024-01-14 -05:00");
@@ -1551,7 +1681,9 @@ async fn es_compat_iana_dst_timezones_and_java_date_formats() {
 
     // Naive "2024-07-01" in America/New_York is 2024-07-01T00:00:00-04:00 (= 04:00Z),
     // so s1 (03:30Z) falls in before_jul (count=2) and s2 (04:30Z) falls in from_jul (count=1)!
-    let dr = res["aggregations"]["summer_range_ny"]["buckets"].as_array().unwrap();
+    let dr = res["aggregations"]["summer_range_ny"]["buckets"]
+        .as_array()
+        .unwrap();
     assert_eq!(dr[0]["key"], "before_jul");
     assert_eq!(dr[0]["doc_count"], 2);
     assert_eq!(dr[1]["key"], "from_jul");
@@ -1583,10 +1715,14 @@ async fn es_compat_snapshots_incremental_dedup_restore_retention_and_metrics() {
     assert_eq!(status, StatusCode::OK);
 
     let bulk = concat!(
-        r#"{"index":{"_id":"1"}}"#, "\n",
-        r#"{"title":"quarterly revenue report"}"#, "\n",
-        r#"{"index":{"_id":"2"}}"#, "\n",
-        r#"{"title":"annual supply chain filing"}"#, "\n"
+        r#"{"index":{"_id":"1"}}"#,
+        "\n",
+        r#"{"title":"quarterly revenue report"}"#,
+        "\n",
+        r#"{"index":{"_id":"2"}}"#,
+        "\n",
+        r#"{"title":"annual supply chain report"}"#,
+        "\n"
     );
     let (status, _) = send_raw(&app, Method::POST, "/docs/_bulk?refresh=wait_for", bulk).await;
     assert_eq!(status, StatusCode::OK);
@@ -1594,8 +1730,13 @@ async fn es_compat_snapshots_incremental_dedup_restore_retention_and_metrics() {
     // Helper to wait for snapshot completion
     let wait_snapshot = |app: axum::Router, name: String| async move {
         for _ in 0..100 {
-            let (st, body, _) =
-                send_json(&app, Method::GET, &format!("/_snapshot/{name}/_status"), None).await;
+            let (st, body, _) = send_json(
+                &app,
+                Method::GET,
+                &format!("/_snapshot/{name}/_status"),
+                None,
+            )
+            .await;
             if st == StatusCode::OK && body["status"] == "completed" {
                 return body;
             }
@@ -1617,7 +1758,12 @@ async fn es_compat_snapshots_incremental_dedup_restore_retention_and_metrics() {
     let s1 = wait_snapshot(app.clone(), "snap1".into()).await;
     assert_eq!(s1["manifest"]["format_version"], 2);
     assert_eq!(s1["manifest"]["indexes"][0]["document_count"], 2);
-    assert!(s1["manifest"]["indexes"][0]["bytes_uploaded"].as_u64().unwrap() > 0);
+    assert!(
+        s1["manifest"]["indexes"][0]["bytes_uploaded"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
 
     // 2. A second snapshot without changes must reuse immutable Tantivy segments.
     // The literal "%2F" in the name must survive create, status, and restore.
@@ -1627,7 +1773,10 @@ async fn es_compat_snapshots_incremental_dedup_restore_retention_and_metrics() {
     assert_eq!(accepted["status_url"], "/_snapshot/snap%252F2/_status");
     let s2 = wait_snapshot(app.clone(), "snap%252F2".into()).await;
     assert!(
-        s2["manifest"]["indexes"][0]["bytes_reused"].as_u64().unwrap() > 0,
+        s2["manifest"]["indexes"][0]["bytes_reused"]
+            .as_u64()
+            .unwrap()
+            > 0,
         "expected incremental segment dedup: {s2}"
     );
 
@@ -1676,12 +1825,35 @@ async fn es_compat_snapshots_incremental_dedup_restore_retention_and_metrics() {
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let prom = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
-    assert!(prom.contains("tantivy_server_http_requests_total{"), "prom={prom}");
-    assert!(prom.contains("tantivy_server_http_request_duration_seconds_bucket{"), "prom={prom}");
-    assert!(prom.contains("tantivy_server_index_operations_total{index=\"docs\""), "prom={prom}");
-    assert!(prom.contains("tantivy_server_search_total{index=\"docs\"}"), "prom={prom}");
-    assert!(prom.contains("tantivy_server_backup_runs_total{status=\"completed\"} 3"), "prom={prom}");
+    let prom = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        prom.contains("tantivy_server_http_requests_total{"),
+        "prom={prom}"
+    );
+    assert!(
+        prom.contains("tantivy_server_http_request_duration_seconds_bucket{"),
+        "prom={prom}"
+    );
+    assert!(
+        prom.contains("tantivy_server_index_operations_total{index=\"docs\""),
+        "prom={prom}"
+    );
+    assert!(
+        prom.contains("tantivy_server_search_total{index=\"docs\"}"),
+        "prom={prom}"
+    );
+    assert!(
+        prom.contains("tantivy_server_backup_runs_total{status=\"completed\"} 3"),
+        "prom={prom}"
+    );
 
     engine.shutdown().await;
 }
@@ -1778,7 +1950,8 @@ async fn native_v1_api_e2e() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(up["result"], "updated");
 
-    let (status, got, _) = send_json(&app, Method::GET, "/v1/indexes/notes/documents/n1", None).await;
+    let (status, got, _) =
+        send_json(&app, Method::GET, "/v1/indexes/notes/documents/n1", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(got["source"]["body"], "revised final draft");
 
@@ -1847,7 +2020,13 @@ async fn bulk_accepts_payloads_larger_than_axum_2mb_default_limit() {
     }
     assert!(payload.len() > 2 * 1024 * 1024);
 
-    let (status, resp) = send_raw(&app, Method::POST, "/bigbulk/_bulk?refresh=wait_for", &payload).await;
+    let (status, resp) = send_raw(
+        &app,
+        Method::POST,
+        "/bigbulk/_bulk?refresh=wait_for",
+        &payload,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "expected 200 not 413: {resp}");
     assert_eq!(resp["errors"], false);
     assert_eq!(resp["items"].as_array().unwrap().len(), 50);
@@ -1863,17 +2042,17 @@ async fn doc_scoped_fast_field_sort_and_explicit_score_sort_parity() {
     let (status, _, _) = send_json(
         &app,
         Method::PUT,
-        "/filings_sort",
+        "/reports_sort",
         Some(json!({
             "mappings": {
                 "properties": {
-                    "fid": { "type": "long", "doc_values": false },
+                    "report_id": { "type": "long", "doc_values": false },
                     "document_id": {
                         "type": "text",
                         "index": false,
                         "fields": { "keyword": { "type": "keyword", "doc_values": false } }
                     },
-                    "filing_date": { "type": "date" },
+                    "report_date": { "type": "date" },
                     "start_idx": { "type": "long" },
                     "title": { "type": "text", "index": false },
                     "text_content": { "type": "text" }
@@ -1885,7 +2064,7 @@ async fn doc_scoped_fast_field_sort_and_explicit_score_sort_parity() {
     assert_eq!(status, StatusCode::OK);
 
     // Index multiple refreshed batches so Tantivy creates multiple segments.
-    for (batch_idx, fid) in [32019325000079i64, 32019325000080i64, 32019325000081i64]
+    for (batch_idx, report_id) in [32019325000079i64, 32019325000080i64, 32019325000081i64]
         .iter()
         .enumerate()
     {
@@ -1895,13 +2074,13 @@ async fn doc_scoped_fast_field_sort_and_explicit_score_sort_parity() {
                 "{{\"index\":{{\"_id\":\"b{batch_idx}_d{i}\"}}}}\n"
             ));
             ndjson.push_str(&format!(
-                "{{\"fid\":{fid},\"document_id\":\"doc-{fid}\",\"filing_date\":\"2025-10-31\",\"start_idx\":{start_idx},\"title\":\"10-K Chunk {i}\",\"text_content\":\"Apple reported strong gross margin expansion in Q4\"}}\n"
+                "{{\"report_id\":{report_id},\"document_id\":\"doc-{report_id}\",\"report_date\":\"2025-10-31\",\"start_idx\":{start_idx},\"title\":\"10-X Chunk {i}\",\"text_content\":\"Apple reported strong gross margin expansion in Q4\"}}\n"
             ));
         }
         let (status, resp) = send_raw(
             &app,
             Method::POST,
-            "/filings_sort/_bulk?refresh=wait_for",
+            "/reports_sort/_bulk?refresh=wait_for",
             &ndjson,
         )
         .await;
@@ -1913,13 +2092,13 @@ async fn doc_scoped_fast_field_sort_and_explicit_score_sort_parity() {
     let doc_scoped_req = json!({
         "size": 30,
         "from": 0,
-        "_source": ["fid", "document_id", "start_idx", "title"],
+        "_source": ["report_id", "document_id", "start_idx", "title"],
         "sort": [{"start_idx": {"order": "asc"}}],
         "query": {
             "bool": {
                 "filter": [
-                    {"term": {"fid": 32019325000079i64}},
-                    {"range": {"filing_date": {"lte": "2099-01-02"}}}
+                    {"term": {"report_id": 32019325000079i64}},
+                    {"range": {"report_date": {"lte": "2099-01-02"}}}
                 ],
                 "must": [{"query_string": {"default_field": "text_content", "query": "\"gross margin\""}}]
             }
@@ -1928,7 +2107,7 @@ async fn doc_scoped_fast_field_sort_and_explicit_score_sort_parity() {
     let (status, res, _) = send_json(
         &app,
         Method::POST,
-        "/filings_sort/_search",
+        "/reports_sort/_search",
         Some(doc_scoped_req.clone()),
     )
     .await;
@@ -1954,7 +2133,7 @@ async fn doc_scoped_fast_field_sort_and_explicit_score_sort_parity() {
     let (status, res_score, _) = send_json(
         &app,
         Method::POST,
-        "/filings_sort/_search",
+        "/reports_sort/_search",
         Some(score_sort_req),
     )
     .await;
@@ -1971,13 +2150,8 @@ async fn doc_scoped_fast_field_sort_and_explicit_score_sort_parity() {
     let mut after_req = doc_scoped_req.clone();
     after_req["size"] = json!(2);
     after_req["search_after"] = json!([200]);
-    let (status, res_after, _) = send_json(
-        &app,
-        Method::POST,
-        "/filings_sort/_search",
-        Some(after_req),
-    )
-    .await;
+    let (status, res_after, _) =
+        send_json(&app, Method::POST, "/reports_sort/_search", Some(after_req)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(res_after["hits"]["total"]["value"], 4);
     let after_idxs: Vec<i64> = res_after["hits"]["hits"]
@@ -2034,7 +2208,12 @@ async fn structured_json_http_request_logging_is_flat_and_correlated() {
         .header("x-request-id", "trace-req-42")
         .body(Body::empty())
         .unwrap();
-    let resp = app.clone().oneshot(req).with_subscriber(subscriber).await.unwrap();
+    let resp = app
+        .clone()
+        .oneshot(req)
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers().get("x-request-id").unwrap(), "trace-req-42");
 
@@ -2051,7 +2230,10 @@ async fn structured_json_http_request_logging_is_flat_and_correlated() {
     assert_eq!(http_line["route"], "/_cluster/health");
     assert_eq!(http_line["path"], "/_cluster/health");
     assert_eq!(http_line["status"], 200);
-    assert!(http_line.get("duration_ms").and_then(Value::as_u64).is_some());
+    assert!(http_line
+        .get("duration_ms")
+        .and_then(Value::as_u64)
+        .is_some());
     assert!(http_line.get("fields").is_none());
 
     engine.shutdown().await;
@@ -2072,7 +2254,7 @@ async fn match_phrase_prefix_ranks_typed_company_first_over_sub_industry_boost()
         },
         "mappings": {
             "properties": {
-                "cik": { "type": "keyword" },
+                "company_id": { "type": "keyword" },
                 "name": {
                     "type": "text",
                     "fields": {
@@ -2097,28 +2279,88 @@ async fn match_phrase_prefix_ranks_typed_company_first_over_sub_industry_boost()
     let (st, _, _) = send_json(&app, Method::PUT, "/companies", Some(company_mapping)).await;
     assert_eq!(st, StatusCode::OK);
 
-    // Seed companies mirroring Modeledge's dropdown workload: Digi Power X Inc. plus
+    // Seed companies for an autocomplete query: Digi Power X Inc. plus
     // electric/power utilities whose name, former_names, and sub_industry all match "power",
     // along with extra power* terms so prefix expansion mirrors Lucene MultiPhraseQuery IDF.
     let mut bulk = String::new();
     let companies = [
-        ("1854368", "Digi Power X Inc.", "Bitcoin Mining and HPC Data Centers", "DGXX", ""),
-        ("1174169", "Algonquin Power & Utilities Corp.", "Power & Utilities", "AQN", "Algonquin Power Income Fund"),
-        ("1280452", "Monolithic Power Systems Inc", "power electronics", "MPWR", "Monolithic Power"),
-        ("887225", "Korea Electric Power Corporation", "Electric Power Generation", "KEP", "Korea Power"),
-        ("1828723", "Altus Power Inc", "Solar Power Generation", "AMPS", "Altus Power America"),
-        ("4904", "American Electric Power Company Inc.", "Electric Power Generation", "AEP", "American Power"),
-        ("100001", "Powerhouse Energy Group", "Clean Energy", "PHE", ""),
-        ("100002", "Powertech Industrial Systems", "Industrial", "PTI", ""),
-        ("100003", "Powerfleet Logistics Corp", "Telematics", "AIOT", ""),
+        (
+            "1854368",
+            "Digi Power X Inc.",
+            "Bitcoin Mining and HPC Data Centers",
+            "DGXX",
+            "",
+        ),
+        (
+            "1174169",
+            "Algonquin Power & Utilities Corp.",
+            "Power & Utilities",
+            "AQN",
+            "Algonquin Power Income Fund",
+        ),
+        (
+            "1280452",
+            "Monolithic Power Systems Inc",
+            "power electronics",
+            "MPWR",
+            "Monolithic Power",
+        ),
+        (
+            "887225",
+            "Korea Electric Power Corporation",
+            "Electric Power Generation",
+            "KEP",
+            "Korea Power",
+        ),
+        (
+            "1828723",
+            "Altus Power Inc",
+            "Solar Power Generation",
+            "AMPS",
+            "Altus Power America",
+        ),
+        (
+            "4904",
+            "American Electric Power Company Inc.",
+            "Electric Power Generation",
+            "AEP",
+            "American Power",
+        ),
+        (
+            "100001",
+            "Powerhouse Energy Group",
+            "Clean Energy",
+            "PHE",
+            "",
+        ),
+        (
+            "100002",
+            "Powertech Industrial Systems",
+            "Industrial",
+            "PTI",
+            "",
+        ),
+        (
+            "100003",
+            "Powerfleet Logistics Corp",
+            "Telematics",
+            "AIOT",
+            "",
+        ),
         ("100004", "Powerschool Holdings Inc", "EdTech", "PWSC", ""),
         ("100005", "Powerplay Gaming Ltd", "Gaming", "PPLY", ""),
         ("100006", "Powerdyne International", "Machinery", "PWDY", ""),
         ("100007", "Apple Inc.", "Consumer Electronics", "AAPL", ""),
-        ("100008", "Microsoft Corporation", "Enterprise Software", "MSFT", ""),
+        (
+            "100008",
+            "Microsoft Corporation",
+            "Enterprise Software",
+            "MSFT",
+            "",
+        ),
     ];
-    for (cik, name, sub, ticker, former) in companies {
-        bulk.push_str(&format!("{{\"index\":{{\"_id\":\"{cik}\"}}}}\n"));
+    for (company_id, name, sub, ticker, former) in companies {
+        bulk.push_str(&format!("{{\"index\":{{\"_id\":\"{company_id}\"}}}}\n"));
         let former_arr = if former.is_empty() {
             json!([])
         } else {
@@ -2126,7 +2368,7 @@ async fn match_phrase_prefix_ranks_typed_company_first_over_sub_industry_boost()
         };
         bulk.push_str(
             &json!({
-                "cik": cik,
+                "company_id": company_id,
                 "name": name,
                 "sub_industry": sub,
                 "tickers": [{ "ticker": ticker }],
@@ -2160,14 +2402,17 @@ async fn match_phrase_prefix_ranks_typed_company_first_over_sub_industry_boost()
     .await;
     let s1 = r1["hits"]["hits"][0]["_score"].as_f64().unwrap();
     let s2 = r2["hits"]["hits"][0]["_score"].as_f64().unwrap();
-    assert!(s1 > 5.0, "match_phrase_prefix should score via BM25, got {s1}");
+    assert!(
+        s1 > 5.0,
+        "match_phrase_prefix should score via BM25, got {s1}"
+    );
     assert!(
         (s2 - s1 * 2.0).abs() < 1e-3,
         "boost=2 should double match_phrase_prefix score: s1={s1}, s2={s2}"
     );
 
-    // 2. Full Modeledge company dropdown query: "digi power" must rank Digi Power X Inc. #1.
-    let dropdown_query = json!({
+    // 2. Full company autocomplete query: "digi power" must rank Digi Power X Inc. #1.
+    let autocomplete_query = json!({
         "query": {
             "bool": {
                 "should": [
@@ -2192,7 +2437,13 @@ async fn match_phrase_prefix_ranks_typed_company_first_over_sub_industry_boost()
         },
         "size": 10
     });
-    let (st, res, _) = send_json(&app, Method::POST, "/companies/_search", Some(dropdown_query)).await;
+    let (st, res, _) = send_json(
+        &app,
+        Method::POST,
+        "/companies/_search",
+        Some(autocomplete_query),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let hits = res["hits"]["hits"].as_array().unwrap();
     assert!(!hits.is_empty());
@@ -2216,13 +2467,13 @@ async fn source_dates_are_returned_verbatim_as_stored() {
     let mapping = json!({
         "mappings": {
             "properties": {
-                "cik": { "type": "long" },
-                "filing_date": { "type": "date" },
+                "company_id": { "type": "long" },
+                "report_date": { "type": "date" },
                 "text_content": { "type": "text" }
             }
         }
     });
-    let (st, _, _) = send_json(&app, Method::PUT, "/filings", Some(mapping)).await;
+    let (st, _, _) = send_json(&app, Method::PUT, "/reports", Some(mapping)).await;
     assert_eq!(st, StatusCode::OK);
 
     let dates = [
@@ -2234,25 +2485,27 @@ async fn source_dates_are_returned_verbatim_as_stored() {
         let (st, _, _) = send_json(
             &app,
             Method::PUT,
-            &format!("/filings/_doc/{id}?refresh=true"),
-            Some(json!({ "cik": 2488, "filing_date": dt, "text_content": "revenue growth" })),
+            &format!("/reports/_doc/{id}?refresh=true"),
+            Some(
+                json!({ "company_id": 2488, "report_date": dt, "text_content": "revenue growth" }),
+            ),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED);
     }
 
     for (id, expected_dt) in dates {
-        let (st, doc, _) = send_json(&app, Method::GET, &format!("/filings/_doc/{id}"), None).await;
+        let (st, doc, _) = send_json(&app, Method::GET, &format!("/reports/_doc/{id}"), None).await;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(doc["_source"]["filing_date"], expected_dt);
+        assert_eq!(doc["_source"]["report_date"], expected_dt);
     }
 
     let (st, res, _) = send_json(
         &app,
         Method::POST,
-        "/filings/_search",
+        "/reports/_search",
         Some(json!({
-            "query": { "term": { "cik": 2488 } },
+            "query": { "term": { "company_id": 2488 } },
             "sort": [{ "_id": { "order": "asc" } }],
             "size": 10
         })),
@@ -2262,7 +2515,7 @@ async fn source_dates_are_returned_verbatim_as_stored() {
     let hits = res["hits"]["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 3);
     for (i, (_, expected_dt)) in dates.iter().enumerate() {
-        assert_eq!(hits[i]["_source"]["filing_date"], *expected_dt);
+        assert_eq!(hits[i]["_source"]["report_date"], *expected_dt);
     }
 
     engine.shutdown().await;
@@ -2295,9 +2548,9 @@ async fn query_string_supports_wildcards_and_not_strict_errors_and_slop_highligh
     assert_eq!(st, StatusCode::OK);
 
     let docs = [
-        ("1", "Financial", "OpenAI committed to purchase 750MW of inference capacity under the MRA."),
-        ("2", "Financial", "In addition to the Committed Capacity, OpenAI has an option for 1.25GW."),
-        ("3", "Financial", "The OpenAI Warrant covers 33,445,026 shares; warrant exercises reduced dilution."),
+        ("1", "Financial", "AcmeAI committed to purchase 750MW of inference capacity under the MRA."),
+        ("2", "Financial", "In addition to the Committed Capacity, AcmeAI has an option for 1.25GW."),
+        ("3", "Financial", "The AcmeAI Warrant covers 33,445,026 shares; warrant exercises reduced dilution."),
         ("4", "Financial", "Warrants and warranties are governed by the agreement; uncured defaults accrue credits."),
         ("5", "Financial", "We may repay the loan early or make scheduled repayments and repaying offsets."),
         ("6", "Financial", "Only repayments and repaying obligations appear here without the base verb."),
@@ -2357,7 +2610,7 @@ async fn query_string_supports_wildcards_and_not_strict_errors_and_slop_highligh
     let (st, res, _) = search("Warran*").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(res["hits"]["total"]["value"], 2);
-    let (st, res, _) = search("OpenA*").await;
+    let (st, res, _) = search("AcmeA*").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(res["hits"]["total"]["value"], 3);
     let (st, res, _) = search("uncur*").await;
@@ -2382,48 +2635,61 @@ async fn query_string_supports_wildcards_and_not_strict_errors_and_slop_highligh
 
     // 3. Boolean AND NOT, NOT, -, AND -, +... -..., pure NOT
     for (q, expected) in [
-        ("OpenAI AND NOT warrant", 2),
-        ("OpenAI AND NOT zirconium", 3),
-        ("OpenAI NOT warrant", 2),
-        ("OpenAI -warrant", 2),
-        ("OpenAI AND -warrant", 2),
-        ("+OpenAI -warrant", 2),
+        ("AcmeAI AND NOT warrant", 2),
+        ("AcmeAI AND NOT zirconium", 3),
+        ("AcmeAI NOT warrant", 2),
+        ("AcmeAI -warrant", 2),
+        ("AcmeAI AND -warrant", 2),
+        ("+AcmeAI -warrant", 2),
         ("NOT warrant", 6),
         ("Note 8 - Balance", 1), // standalone hyphen does NOT exclude "Balance"
         ("category:Notes Balance", 1),
     ] {
         let (st, res, _) = search(q).await;
         assert_eq!(st, StatusCode::OK, "query={q} body={res}");
-        assert_eq!(res["hits"]["total"]["value"], expected, "query={q} body={res}");
+        assert_eq!(
+            res["hits"]["total"]["value"], expected,
+            "query={q} body={res}"
+        );
     }
 
     // 4. Invalid bracket proximity & malformed syntax MUST return HTTP 400 (never silent "8" hits!)
     for bad in [
-        "[OpenAI capacity]~8",
+        "[AcmeAI capacity]~8",
         "[zirconium horseradish]~8",
-        "[OpenAI capacity]",
-        "OpenAI AND",
-        "OR OpenAI",
-        "(OpenAI",
-        "OpenAI)",
+        "[AcmeAI capacity]",
+        "AcmeAI AND",
+        "OR AcmeAI",
+        "(AcmeAI",
+        "AcmeAI)",
         "\"unterminated phrase",
         "category:",
         "()",
     ] {
         let (st, res, _) = search(bad).await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad}, got {res}");
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {bad}, got {res}"
+        );
         assert_eq!(res["error"]["type"], "parsing_exception");
     }
 
-    // 5. Quoted phrase proximity highlights transposed matches (e.g. "Capacity, OpenAI" for "OpenAI capacity"~2)
-    let (st, res, _) = search("\"OpenAI capacity\"~2").await;
+    // 5. Quoted phrase proximity highlights transposed matches (e.g. "Capacity, AcmeAI" for "AcmeAI capacity"~2)
+    let (st, res, _) = search("\"AcmeAI capacity\"~2").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(res["hits"]["total"]["value"], 1);
     let hl = res["hits"]["hits"][0]["highlight"]["text_content"][0]
         .as_str()
         .expect("transposed phrase-slop hit must include highlight");
-    assert!(hl.contains("<mark>Capacity</mark>"), "missing Capacity mark in: {hl}");
-    assert!(hl.contains("<mark>OpenAI</mark>"), "missing OpenAI mark in: {hl}");
+    assert!(
+        hl.contains("<mark>Capacity</mark>"),
+        "missing Capacity mark in: {hl}"
+    );
+    assert!(
+        hl.contains("<mark>AcmeAI</mark>"),
+        "missing AcmeAI mark in: {hl}"
+    );
 
     engine.shutdown().await;
 }
@@ -2753,4 +3019,70 @@ async fn v1_and_es_share_collapsed_hits_and_keep_their_response_formats() {
     assert_eq!(v1_hit["inner_hits"]["members"]["hits"]["total"]["value"], 2);
     assert_eq!(v1_hit["sort"], es_hit["sort"]);
     engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn cors_allows_only_configured_origins() {
+    use tantivy_server::config::{AuthConfig, CorsConfig};
+
+    for (allowed, expected) in [
+        (vec![], None),
+        (vec!["https://app.example"], None),
+        (vec!["https://other.example"], Some("https://other.example")),
+        (vec!["*"], Some("*")),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data: DataConfig {
+                dir: dir.path().to_string_lossy().to_string(),
+                ..Default::default()
+            },
+            auth: AuthConfig {
+                enabled: true,
+                api_keys: vec!["test-key".into()],
+            },
+            cors: CorsConfig {
+                allowed_origins: allowed.iter().map(|o| o.to_string()).collect(),
+            },
+            ..Default::default()
+        };
+        let engine = Arc::new(Engine::open(cfg.data.clone(), cfg.writer.clone()).unwrap());
+        let app = build_router(AppState {
+            engine: Arc::clone(&engine),
+            config: Arc::new(cfg),
+            metrics: Arc::new(Metrics::new()),
+            snapshots: None,
+            version: "test".to_string(),
+        });
+        let headers = "authorization,content-type,x-request-id";
+        let preflight = Request::options("/")
+            .header("access-control-request-method", "GET")
+            .header("access-control-request-headers", headers);
+        let authenticated = Request::get("/")
+            .header("authorization", "Bearer test-key")
+            .header("content-type", "application/json")
+            .header("x-request-id", "cors-test");
+        for (request, status) in [
+            (preflight, StatusCode::OK),
+            (authenticated, StatusCode::OK),
+            (Request::get("/"), StatusCode::UNAUTHORIZED),
+        ] {
+            let req = request
+                .header("origin", "https://other.example")
+                .body(Body::empty())
+                .unwrap();
+            let method = req.method().clone();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), status, "{method} with {allowed:?}");
+            let origin = resp
+                .headers()
+                .get("access-control-allow-origin")
+                .map(|v| v.to_str().unwrap());
+            assert_eq!(origin, expected, "{method} with {allowed:?}");
+            if method == Method::OPTIONS && expected.is_some() {
+                assert_eq!(resp.headers()["access-control-allow-headers"], headers);
+            }
+        }
+        engine.shutdown().await;
+    }
 }

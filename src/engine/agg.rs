@@ -140,7 +140,7 @@ fn execute_aggregations_inner(
         counted_total = counted_total.or(count);
     }
 
-    // 3. Run stored-`_source` fallback aggregations for fields without fast fields (e.g. `fid`
+    // 3. Run stored-`_source` fallback aggregations for fields without fast fields (e.g. `report_id`
     //    with `doc_values: false`) in a single stored-doc pass.
     if !stored_fallback_aggs.is_empty() {
         let result = stored::execute(&stored_fallback_aggs, shards)?;

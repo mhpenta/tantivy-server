@@ -182,7 +182,10 @@ mod tests {
         });
 
         let raw = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert!(!raw.contains('\x1b'), "unexpected ANSI escape in text log: {raw}");
+        assert!(
+            !raw.contains('\x1b'),
+            "unexpected ANSI escape in text log: {raw}"
+        );
         assert!(raw.contains("tantivy-server listening"));
         assert!(raw.contains("0.0.0.0:9200"));
     }

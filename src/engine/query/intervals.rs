@@ -198,11 +198,7 @@ struct LeafPostings {
 
 impl LeafPostings {
     fn new(postings: Vec<SegmentPostings>) -> Self {
-        let current_doc = postings
-            .iter()
-            .map(|p| p.doc())
-            .min()
-            .unwrap_or(TERMINATED);
+        let current_doc = postings.iter().map(|p| p.doc()).min().unwrap_or(TERMINATED);
         Self {
             postings,
             current_doc,
