@@ -892,6 +892,10 @@ pub(super) struct ShardPlan<'a> {
 
 impl ShardPlan<'_> {
     pub(super) fn agg_context(&self) -> AggContext<'_> {
+        self.agg_context_with_executor(None)
+    }
+
+    fn agg_context_with_executor<'a>(&'a self, executor: Option<&'a Executor>) -> AggContext<'a> {
         AggContext {
             query: self.agg_query.as_deref().unwrap_or(&*self.compiled.query),
             searcher: &self.shard.reader.searcher,
@@ -901,6 +905,7 @@ impl ShardPlan<'_> {
             hl_spec: Some(&self.compiled.highlight),
             force_scoring: self.scoring,
             fast_field_cache: Some(&self.shard.reader.cache),
+            executor,
         }
     }
 
@@ -950,7 +955,6 @@ impl ShardPlan<'_> {
             .aggregations
             .as_ref()
             .filter(|_| self.scope == SearchScope::Single);
-        let agg_ctx = self.agg_context();
         let (_guard, active_searches) = InFlightGuard::enter(&shard.managed.in_flight_searches);
         let num_segments = searcher.segment_readers().len();
         // Use the multi-thread segment executor when concurrency is low so a single
@@ -961,6 +965,7 @@ impl ShardPlan<'_> {
         } else {
             None
         };
+        let agg_ctx = self.agg_context_with_executor(exec_opt.as_ref());
         let parallel_segments = exec_opt.is_some();
 
         // Fast single-pass path for aggregation-only queries (`size: 0` + `aggs` without

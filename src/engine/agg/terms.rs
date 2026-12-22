@@ -2,19 +2,14 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
-use std::sync::Arc;
 
 use serde_json::{Map, Value};
-use tantivy::collector::{Collector, SegmentCollector};
-use tantivy::columnar::{Cardinality, Column, StrColumn};
-use tantivy::query::{EmptyQuery, Query, TermQuery};
-use tantivy::schema::IndexRecordOption;
-use tantivy::{DocId, Score, SegmentOrdinal, SegmentReader, Term};
+use tantivy::columnar::{Cardinality, Column};
+use tantivy::query::Query;
+use tantivy::DocId;
 
-use super::options::{FieldAggregation, TermsOptions};
-use super::{needs_custom_execution, AggContext, PartialAggregation};
-use crate::engine::fast_field_cache::{decode_ordinal, FastFieldCache, LazyColumn};
-use crate::engine::schema::{CompiledSchema, FieldKind};
+use super::options::TermsOptions;
+use super::AggContext;
 use crate::error::Result;
 
 impl TermsOptions<'_> {
@@ -61,126 +56,15 @@ pub(super) fn response(buckets: Vec<Value>, other: u64, error: u64) -> Value {
     Value::Object(out)
 }
 
-enum FastField {
-    Integer,
-    Keyword,
-}
-
-pub(super) struct FastTerms<'a> {
-    field: FastField,
-    options: TermsOptions<'a>,
-}
-
-pub(super) fn fast_terms<'a>(
-    agg: FieldAggregation<'a>,
-    schema: &CompiledSchema,
-    distributed: bool,
-) -> Option<FastTerms<'a>> {
-    let FieldAggregation::Terms(options) = agg else {
-        return None;
-    };
-    if !options.supports_fast_path {
-        return None;
-    }
-    let field = match schema.field_spec(options.field)?.kind {
-        FieldKind::I64 => FastField::Integer,
-        FieldKind::Keyword => FastField::Keyword,
-        _ => return None,
-    };
-    // Leave entirely native subtrees to Tantivy.
-    if !distributed
-        && options
-            .children
-            .is_some_and(|subs| !needs_custom_execution(subs, schema))
-    {
-        return None;
-    }
-    Some(FastTerms { field, options })
-}
-
-impl FastTerms<'_> {
-    pub(super) fn execute(self, shards: &[AggContext<'_>]) -> Result<PartialAggregation<Value>> {
-        let name = self.options.field;
-        let query =
-            |term| Ok(Box::new(TermQuery::new(term, IndexRecordOption::Basic)) as Box<dyn Query>);
-        match self.field {
-            FastField::Integer => {
-                let (counts, total) = collect_counts(shards, |ctx| FastTermsI64Collector {
-                    field: name.to_owned(),
-                    force_scoring: ctx.force_scoring,
-                    fast_field_cache: ctx.fast_field_cache.cloned(),
-                })?;
-                let result =
-                    self.options
-                        .finish(counts.into_iter(), shards, Ord::cmp, |key, ctx| {
-                            let Some(handle) = ctx.schema.field_handle(name) else {
-                                return Ok(Box::new(EmptyQuery));
-                            };
-                            query(Term::from_field_i64(handle, *key))
-                        })?;
-                Ok(PartialAggregation {
-                    value: result,
-                    total: Some(total),
-                })
-            }
-            FastField::Keyword => {
-                let (counts, total) = collect_counts(shards, |ctx| FastTermsStrCollector {
-                    field: name.to_owned(),
-                    force_scoring: ctx.force_scoring,
-                    fast_field_cache: ctx.fast_field_cache.cloned(),
-                })?;
-                let result =
-                    self.options
-                        .finish(counts.into_iter(), shards, Ord::cmp, |key, ctx| {
-                            let Some(handle) = ctx.schema.field_handle(name) else {
-                                return Ok(Box::new(EmptyQuery));
-                            };
-                            query(Term::from_field_text(handle, key))
-                        })?;
-                Ok(PartialAggregation {
-                    value: result,
-                    total: Some(total),
-                })
-            }
-        }
-    }
-}
-
-fn collect_counts<K: Hash + Eq, C: Collector<Fruit = (HashMap<K, u64>, u64)>>(
-    shards: &[AggContext<'_>],
-    collector: impl Fn(AggContext<'_>) -> C,
-) -> Result<(HashMap<K, u64>, u64)> {
-    let collect = |ctx: &AggContext<'_>| ctx.searcher.search(ctx.query, &collector(*ctx));
-    if let [ctx] = shards {
-        return Ok(collect(ctx)?);
-    }
-    Ok(merge_counts(shards.iter().map(collect))?)
-}
-
-fn merge_counts<K: Eq + Hash>(
-    segments: impl IntoIterator<Item = tantivy::Result<(HashMap<K, u64>, u64)>>,
-) -> tantivy::Result<(HashMap<K, u64>, u64)> {
-    let mut segments = segments.into_iter();
-    let (mut merged, mut total) = segments.next().transpose()?.unwrap_or_default();
-    for segment in segments {
-        let (counts, matched) = segment?;
-        total += matched;
-        for (key, count) in counts {
-            *merged.entry(key).or_default() += count;
-        }
-    }
-    Ok((merged, total))
-}
-
 // Use at most 4 KiB of direct counters per segment for compact value ranges.
 // A single hit or a wide range only needs storage for the keys encountered.
-enum TermCounts<T> {
+pub(super) enum TermCounts<T> {
     Dense { first: T, counts: Vec<u64> },
     Sparse(HashMap<T, u64>),
 }
 
 impl<T: Copy + Eq + Hash + Into<i128>> TermCounts<T> {
-    fn new(first: T, last: T, batch_size: usize) -> Self {
+    pub(super) fn new(first: T, last: T, batch_size: usize) -> Self {
         // Widen before subtracting so even the entire i64 range is safe.
         let width = last.into() - first.into() + 1;
         if batch_size > 1 && (1..=512).contains(&width) {
@@ -193,7 +77,7 @@ impl<T: Copy + Eq + Hash + Into<i128>> TermCounts<T> {
         }
     }
 
-    fn into_map(self) -> HashMap<T, u64>
+    pub(super) fn into_map(self) -> HashMap<T, u64>
     where
         T: From<u32> + std::ops::Add<Output = T>,
     {
@@ -213,14 +97,19 @@ impl<T: Copy + Eq + Hash + Into<i128>> TermCounts<T> {
 // Full columns have one value per document and can be read in batches. Other
 // columns can repeat a value, which should count only once per document.
 #[derive(Default)]
-struct TermValues<T> {
+pub(super) struct TermValues<T> {
     val_buf: Vec<T>,
     doc_seen: Vec<T>,
 }
 
 impl<T: Copy + Eq + Hash + Into<i128> + PartialOrd + Debug + Send + Sync + 'static> TermValues<T> {
     #[inline]
-    fn count(&mut self, col: &Column<T>, docs: &[DocId], counts: &mut Option<TermCounts<T>>) {
+    pub(super) fn count(
+        &mut self,
+        col: &Column<T>,
+        docs: &[DocId],
+        counts: &mut Option<TermCounts<T>>,
+    ) {
         if counts.is_none() && col.values.num_vals() == 0 {
             return;
         }
@@ -262,156 +151,6 @@ impl<T: Copy + Eq + Hash + Into<i128> + PartialOrd + Debug + Send + Sync + 'stat
                 }
             }
         }
-    }
-}
-
-struct FastTermsI64Collector {
-    field: String,
-    force_scoring: bool,
-    fast_field_cache: Option<Arc<FastFieldCache>>,
-}
-
-struct FastTermsI64SegmentCollector {
-    col: LazyColumn<Column<i64>>,
-    terms: TermValues<i64>,
-    counts: Option<TermCounts<i64>>,
-    total_matches: u64,
-}
-
-impl Collector for FastTermsI64Collector {
-    type Fruit = (HashMap<i64, u64>, u64);
-    type Child = FastTermsI64SegmentCollector;
-
-    fn for_segment(
-        &self,
-        _segment_local_id: SegmentOrdinal,
-        segment_reader: &SegmentReader,
-    ) -> tantivy::Result<Self::Child> {
-        Ok(FastTermsI64SegmentCollector {
-            col: LazyColumn::new(segment_reader, &self.field, self.fast_field_cache.clone()),
-            terms: TermValues::default(),
-            counts: None,
-            total_matches: 0,
-        })
-    }
-
-    fn requires_scoring(&self) -> bool {
-        self.force_scoring
-    }
-
-    fn merge_fruits(
-        &self,
-        segment_fruits: Vec<tantivy::Result<Self::Fruit>>,
-    ) -> tantivy::Result<Self::Fruit> {
-        merge_counts(segment_fruits)
-    }
-}
-
-impl SegmentCollector for FastTermsI64SegmentCollector {
-    type Fruit = tantivy::Result<(HashMap<i64, u64>, u64)>;
-
-    #[inline]
-    fn collect(&mut self, doc: DocId, _score: Score) {
-        self.collect_block(std::slice::from_ref(&doc));
-    }
-
-    #[inline]
-    fn collect_block(&mut self, docs: &[DocId]) {
-        if docs.is_empty() {
-            return;
-        }
-        self.total_matches += docs.len() as u64;
-        if let Some(col) = self.col.get(|reader, field, cache| match cache {
-            Some(c) => c.get_i64(reader, field),
-            None => reader.fast_fields().column_opt(field),
-        }) {
-            self.terms.count(col, docs, &mut self.counts);
-        }
-    }
-
-    fn harvest(self) -> Self::Fruit {
-        self.col.finish()?;
-        Ok((
-            self.counts.map(TermCounts::into_map).unwrap_or_default(),
-            self.total_matches,
-        ))
-    }
-}
-
-struct FastTermsStrCollector {
-    field: String,
-    force_scoring: bool,
-    fast_field_cache: Option<Arc<FastFieldCache>>,
-}
-
-struct FastTermsStrSegmentCollector {
-    col: LazyColumn<StrColumn>,
-    ordinals: TermValues<u64>,
-    counts: Option<TermCounts<u64>>,
-    total_matches: u64,
-}
-
-impl Collector for FastTermsStrCollector {
-    type Fruit = (HashMap<String, u64>, u64);
-    type Child = FastTermsStrSegmentCollector;
-
-    fn for_segment(
-        &self,
-        _segment_local_id: SegmentOrdinal,
-        segment_reader: &SegmentReader,
-    ) -> tantivy::Result<Self::Child> {
-        Ok(FastTermsStrSegmentCollector {
-            col: LazyColumn::new(segment_reader, &self.field, self.fast_field_cache.clone()),
-            ordinals: TermValues::default(),
-            counts: None,
-            total_matches: 0,
-        })
-    }
-
-    fn requires_scoring(&self) -> bool {
-        self.force_scoring
-    }
-
-    fn merge_fruits(
-        &self,
-        segment_fruits: Vec<tantivy::Result<Self::Fruit>>,
-    ) -> tantivy::Result<Self::Fruit> {
-        merge_counts(segment_fruits)
-    }
-}
-
-impl SegmentCollector for FastTermsStrSegmentCollector {
-    type Fruit = tantivy::Result<(HashMap<String, u64>, u64)>;
-
-    #[inline]
-    fn collect(&mut self, doc: DocId, _score: Score) {
-        self.collect_block(std::slice::from_ref(&doc));
-    }
-
-    #[inline]
-    fn collect_block(&mut self, docs: &[DocId]) {
-        if docs.is_empty() {
-            return;
-        }
-        self.total_matches += docs.len() as u64;
-        if let Some(col) = self.col.get(|reader, field, cache| match cache {
-            Some(c) => c.get_str(reader, field),
-            None => reader.fast_fields().str(field),
-        }) {
-            self.ordinals.count(col.ords(), docs, &mut self.counts);
-        }
-    }
-
-    fn harvest(self) -> Self::Fruit {
-        let (Some(col), Some(counts)) = (self.col.finish()?, self.counts) else {
-            return Ok((HashMap::new(), self.total_matches));
-        };
-        let counts = counts.into_map();
-        let mut out = HashMap::with_capacity(counts.len());
-        for (ord, count) in counts {
-            out.insert(decode_ordinal(&col, ord)?, count);
-        }
-        Ok((out, self.total_matches))
     }
 }
 

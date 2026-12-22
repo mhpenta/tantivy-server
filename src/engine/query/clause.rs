@@ -127,13 +127,9 @@ pub(super) fn compile(
             IntervalOptions::try_from(value)?.compile(mode, hl, ctx)?
         }
         "function_score" => compile_function_score(value, mode, hl, ctx)?,
-        "query_string" => query_string::compile_query_string(
-            QueryStringOptions::parse(value)?,
-            schema,
-            index,
-            mode,
-            hl,
-        )?,
+        "query_string" => {
+            query_string::compile_query_string(QueryStringOptions::parse(value)?, mode, hl, ctx)?
+        }
         other => {
             return Err(AppError::Invalid(format!(
                 "unsupported query clause '{other}'"

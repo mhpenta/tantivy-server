@@ -1,4 +1,8 @@
 //! Aggregations over stored source fields without doc values.
+//!
+//! Uses zero-allocation streaming JSON path extraction (`source_extract`) so
+//! unrelated stored fields such as multi-kilobyte `text_content` are skipped
+//! without allocating a `serde_json::Value` DOM.
 use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -12,10 +16,11 @@ use tantivy::{DocAddress, DocId, Score, SegmentOrdinal, SegmentReader, TantivyDo
 use super::options::{FieldAggregation, MetricKind, NumericMetric, TermsOptions};
 use super::{AggContext, CountedAggregations};
 use crate::engine::query::build_exact_term;
-use crate::engine::schema::value_as_f64;
+use crate::engine::search::run_search_with_executor;
+use crate::engine::source_extract::{visit_source_paths, JsonLeaf};
 use crate::error::{AppError, Result};
 
-const MAX_STORED_AGG_DOCS: usize = 500_000;
+pub(super) const MAX_STORED_AGG_DOCS: usize = 500_000;
 
 struct DocAddressCollector {
     force_scoring: bool,
@@ -88,61 +93,95 @@ impl SegmentCollector for DocAddressSegmentCollector {
     }
 }
 
-// Borrow strings and integers on a hit. Float bits preserve the distinction
-// between -0.0 and 0.0 made by the previous formatted keys, unlike Value::eq.
+// Separate typed maps avoid allocating `serde_json::Value` or `String` on cache hits
+// while preserving the exact type distinctions (including `-0.0` vs `0.0` vs `0` vs `"0"`).
 #[derive(Default)]
 struct StoredBuckets<T> {
-    values: HashMap<Value, T>,
+    strings: HashMap<String, T>,
+    ints: HashMap<i64, T>,
+    uints: HashMap<u64, T>,
     floats: HashMap<u64, T>,
+    bools: [Option<T>; 2],
 }
 
 impl<T: Default> StoredBuckets<T> {
-    fn visit(&mut self, value: &Value, update: impl FnOnce(&mut T)) {
-        if value.is_f64() {
-            let bits = value.as_f64().expect("float").to_bits();
-            update(self.floats.entry(bits).or_default());
-        } else if value.is_string() || value.is_boolean() || value.is_number() {
-            if let Some(slot) = self.values.get_mut(value) {
+    #[inline]
+    fn visit_leaf(&mut self, leaf: JsonLeaf<'_>, update: impl FnOnce(&mut T)) {
+        match leaf {
+            JsonLeaf::Str(s) => {
+                if let Some(slot) = self.strings.get_mut(s) {
+                    update(slot);
+                } else {
+                    let mut slot = T::default();
+                    update(&mut slot);
+                    self.strings.insert(s.to_owned(), slot);
+                }
+            }
+            JsonLeaf::I64(n) => update(self.ints.entry(n).or_default()),
+            JsonLeaf::U64(n) => {
+                if let Ok(i) = i64::try_from(n) {
+                    update(self.ints.entry(i).or_default());
+                } else {
+                    update(self.uints.entry(n).or_default());
+                }
+            }
+            JsonLeaf::F64(f) => update(self.floats.entry(f.to_bits()).or_default()),
+            JsonLeaf::Bool(b) => {
+                let slot = self.bools[usize::from(b)].get_or_insert_with(T::default);
                 update(slot);
-            } else {
-                let mut slot = T::default();
-                update(&mut slot);
-                self.values.insert(value.clone(), slot);
             }
         }
     }
 
     fn len(&self) -> usize {
-        self.values.len() + self.floats.len()
+        self.strings.len()
+            + self.ints.len()
+            + self.uints.len()
+            + self.floats.len()
+            + usize::from(self.bools[0].is_some())
+            + usize::from(self.bools[1].is_some())
     }
 
     fn into_entries(self) -> impl Iterator<Item = (Value, T)> {
-        self.values.into_iter().chain(
-            self.floats
-                .into_iter()
-                .map(|(bits, slot)| (Value::from(f64::from_bits(bits)), slot)),
-        )
+        let strings = self
+            .strings
+            .into_iter()
+            .map(|(s, slot)| (Value::String(s), slot));
+        let ints = self
+            .ints
+            .into_iter()
+            .map(|(n, slot)| (Value::from(n), slot));
+        let uints = self
+            .uints
+            .into_iter()
+            .map(|(n, slot)| (Value::from(n), slot));
+        let floats = self
+            .floats
+            .into_iter()
+            .map(|(bits, slot)| (Value::from(f64::from_bits(bits)), slot));
+        let [b_false, b_true] = self.bools;
+        let bools = b_false
+            .into_iter()
+            .map(|slot| (Value::Bool(false), slot))
+            .chain(b_true.into_iter().map(|slot| (Value::Bool(true), slot)));
+        strings.chain(ints).chain(uints).chain(floats).chain(bools)
     }
 }
 
 enum StoredAggAcc<'a> {
     Cardinality {
-        source_path: Vec<&'a str>,
         seen: StoredBuckets<()>,
     },
     ValueCount {
-        source_path: Vec<&'a str>,
         count: u64,
     },
     Terms {
-        source_path: Vec<&'a str>,
         options: TermsOptions<'a>,
         // Count and last document ordinal avoid a fresh set of keys per document.
         counts: StoredBuckets<(u64, usize)>,
     },
     NumericMetric {
         kind: NumericMetric,
-        source_path: Vec<&'a str>,
         count: u64,
         sum: f64,
         min: Option<f64>,
@@ -154,7 +193,39 @@ pub(super) fn execute(
     aggs: &[(&str, FieldAggregation<'_>)],
     shards: &[AggContext<'_>],
 ) -> Result<CountedAggregations> {
+    let mut shard_addrs = Vec::with_capacity(shards.len());
     let mut total_matches = 0u64;
+    for ctx in shards {
+        let collector = DocAddressCollector {
+            force_scoring: ctx.force_scoring,
+            max_docs: MAX_STORED_AGG_DOCS,
+        };
+        let (addrs, n) =
+            run_search_with_executor(ctx.searcher, ctx.query, &collector, ctx.executor)?;
+        total_matches += n;
+        if total_matches as usize > MAX_STORED_AGG_DOCS {
+            return Err(AppError::Invalid(format!(
+                "stored-field aggregation exceeded {MAX_STORED_AGG_DOCS} matching documents; enable doc_values on the target field"
+            )));
+        }
+        shard_addrs.push(addrs);
+    }
+    execute_with_addrs(aggs, shards, shard_addrs, total_matches)
+}
+
+pub(super) fn execute_with_addrs(
+    aggs: &[(&str, FieldAggregation<'_>)],
+    shards: &[AggContext<'_>],
+    shard_addrs: Vec<Vec<DocAddress>>,
+    total_matches: u64,
+) -> Result<CountedAggregations> {
+    if total_matches as usize > MAX_STORED_AGG_DOCS {
+        return Err(AppError::Invalid(format!(
+            "stored-field aggregation exceeded {MAX_STORED_AGG_DOCS} matching documents; enable doc_values on the target field"
+        )));
+    }
+
+    let mut paths: Vec<&str> = Vec::with_capacity(aggs.len());
     let mut accs: Vec<(&str, StoredAggAcc<'_>)> = Vec::with_capacity(aggs.len());
     for (name, target) in aggs {
         let field = target.field();
@@ -162,26 +233,20 @@ pub(super) fn execute(
             .iter()
             .find_map(|ctx| ctx.schema.field_spec(field))
             .map(|s| s.source_path.as_str())
-            .unwrap_or_else(|| field.strip_suffix(".keyword").unwrap_or(field))
-            .split('.')
-            .collect();
+            .unwrap_or_else(|| field.strip_suffix(".keyword").unwrap_or(field));
+        paths.push(source_path);
         let acc = match *target {
             FieldAggregation::Metric {
                 kind: MetricKind::Cardinality,
                 ..
             } => StoredAggAcc::Cardinality {
-                source_path,
                 seen: StoredBuckets::default(),
             },
             FieldAggregation::Metric {
                 kind: MetricKind::ValueCount,
                 ..
-            } => StoredAggAcc::ValueCount {
-                source_path,
-                count: 0,
-            },
+            } => StoredAggAcc::ValueCount { count: 0 },
             FieldAggregation::Terms(options) => StoredAggAcc::Terms {
-                source_path,
                 options,
                 counts: StoredBuckets::default(),
             },
@@ -190,7 +255,6 @@ pub(super) fn execute(
                 ..
             } => StoredAggAcc::NumericMetric {
                 kind,
-                source_path,
                 count: 0,
                 sum: 0.0,
                 min: None,
@@ -200,79 +264,52 @@ pub(super) fn execute(
         accs.push((name, acc));
     }
 
-    for ctx in shards {
-        let collector = DocAddressCollector {
-            force_scoring: ctx.force_scoring,
-            max_docs: MAX_STORED_AGG_DOCS,
-        };
-        let (addrs, n) = ctx.searcher.search(ctx.query, &collector)?;
-        let start = total_matches as usize;
-        total_matches += n;
-        if total_matches as usize > MAX_STORED_AGG_DOCS {
-            return Err(AppError::Invalid(format!(
-                "stored-field aggregation exceeded {MAX_STORED_AGG_DOCS} matching documents; enable doc_values on the target field"
-            )));
-        }
-
-        for (offset, addr) in addrs.into_iter().enumerate() {
-            let ordinal = start + offset;
+    let mut ordinal = 0usize;
+    for (ctx, addrs) in shards.iter().zip(shard_addrs) {
+        for addr in addrs {
+            let doc_ord = ordinal;
+            ordinal += 1;
             let doc: TantivyDocument = ctx.searcher.doc(addr)?;
             let raw = doc
                 .get_first(ctx.schema.source_field)
                 .and_then(|v| tantivy::schema::Value::as_str(&v))
                 .ok_or_else(|| AppError::Internal("missing stored source".into()))?;
-            let source: Value = serde_json::from_str(raw).map_err(AppError::StoredJson)?;
-            for (_, acc) in &mut accs {
-                match acc {
-                    StoredAggAcc::Cardinality { source_path, seen } => {
-                        visit_json_leaves(&source, source_path, &mut |v| seen.visit(v, |_| {}));
-                    }
-                    StoredAggAcc::ValueCount { source_path, count } => {
-                        visit_json_leaves(&source, source_path, &mut |_| *count += 1);
-                    }
-                    StoredAggAcc::Terms {
-                        source_path,
-                        counts,
-                        ..
-                    } => {
-                        visit_json_leaves(&source, source_path, &mut |v| {
-                            counts.visit(v, |(count, last)| {
-                                if *count == 0 || *last != ordinal {
-                                    *count += 1;
-                                    *last = ordinal;
-                                }
-                            });
-                        });
-                    }
-                    StoredAggAcc::NumericMetric {
-                        source_path,
-                        count,
-                        sum,
-                        min,
-                        max,
-                        ..
-                    } => {
-                        visit_json_leaves(&source, source_path, &mut |v| {
-                            if let Some(f) = value_as_f64(v) {
-                                *count += 1;
-                                *sum += f;
-                                *min = Some(min.map_or(f, |m| m.min(f)));
-                                *max = Some(max.map_or(f, |m| m.max(f)));
-                            }
-                        });
+            visit_source_paths(raw, &paths, &mut |idx, leaf| match &mut accs[idx].1 {
+                StoredAggAcc::Cardinality { seen } => seen.visit_leaf(leaf, |_| {}),
+                StoredAggAcc::ValueCount { count } => *count += 1,
+                StoredAggAcc::Terms { counts, .. } => {
+                    counts.visit_leaf(leaf, |(count, last)| {
+                        if *count == 0 || *last != doc_ord {
+                            *count += 1;
+                            *last = doc_ord;
+                        }
+                    });
+                }
+                StoredAggAcc::NumericMetric {
+                    count,
+                    sum,
+                    min,
+                    max,
+                    ..
+                } => {
+                    if let Some(f) = leaf.as_f64() {
+                        *count += 1;
+                        *sum += f;
+                        *min = Some(min.map_or(f, |m| m.min(f)));
+                        *max = Some(max.map_or(f, |m| m.max(f)));
                     }
                 }
-            }
+            })
+            .map_err(AppError::StoredJson)?;
         }
     }
+
     let mut out = Map::new();
     for (name, acc) in accs {
         let val = match acc {
-            StoredAggAcc::Cardinality { seen, .. } => json!({ "value": seen.len() as u64 }),
-            StoredAggAcc::ValueCount { count, .. } => json!({ "value": count }),
-            StoredAggAcc::Terms {
-                options, counts, ..
-            } => {
+            StoredAggAcc::Cardinality { seen } => json!({ "value": seen.len() as u64 }),
+            StoredAggAcc::ValueCount { count } => json!({ "value": count }),
+            StoredAggAcc::Terms { options, counts } => {
                 let counts = counts
                     .into_entries()
                     .map(|(value, (n, _))| (StoredKey::new(value), n));
@@ -293,7 +330,6 @@ pub(super) fn execute(
                 sum,
                 min,
                 max,
-                ..
             } => {
                 let avg = if count > 0 {
                     Some(sum / (count as f64))
@@ -322,24 +358,6 @@ pub(super) fn execute(
         values: out,
         total: total_matches,
     })
-}
-
-fn visit_json_leaves(val: &Value, parts: &[&str], visit: &mut impl FnMut(&Value)) {
-    match val {
-        Value::Null => {}
-        Value::Array(arr) => {
-            for item in arr {
-                visit_json_leaves(item, parts, visit);
-            }
-        }
-        _ if parts.is_empty() => visit(val),
-        Value::Object(map) => {
-            if let Some(child) = map.get(parts[0]) {
-                visit_json_leaves(child, &parts[1..], visit);
-            }
-        }
-        _ => {}
-    }
 }
 
 // Strings sort by their JSON-escaped spelling, followed by numbers and booleans.
@@ -408,9 +426,13 @@ mod tests {
 
     #[test]
     fn stored_keys_preserve_types_and_signed_zero_in_nested_arrays() {
-        let source = json!({"a":[{"b":[0, -0.0, 0.0, null, false, "0"]},{"b":[["0"], 0]}]});
+        let raw = r#"{"a":[{"b":[0, -0.0, 0.0, null, false, "0"]},{"b":[["0"], 0]}]}"#;
         let mut buckets = StoredBuckets::<usize>::default();
-        visit_json_leaves(&source, &["a", "b"], &mut |v| buckets.visit(v, |n| *n += 1));
+        let paths = ["a.b"];
+        visit_source_paths(raw, &paths, &mut |_, leaf| {
+            buckets.visit_leaf(leaf, |n| *n += 1);
+        })
+        .unwrap();
         assert_eq!(buckets.len(), 5);
         let counts: BTreeMap<_, _> = buckets
             .into_entries()
@@ -421,5 +443,26 @@ mod tests {
         for key in ["-0.0", "0.0", "false"] {
             assert_eq!(counts[key], 1);
         }
+    }
+
+    #[test]
+    fn stored_paths_match_literal_dotted_keys_and_nested_objects() {
+        let raw_literal = r#"{"attr.fid": 61}"#;
+        let raw_nested = r#"{"attr": {"fid": 62}}"#;
+        let raw_both = r#"{"attr.fid": 61, "attr": {"fid": 62}}"#;
+        let paths = ["attr.fid"];
+        let mut buckets = StoredBuckets::<usize>::default();
+        for raw in [raw_literal, raw_nested, raw_both] {
+            visit_source_paths(raw, &paths, &mut |_, leaf| {
+                buckets.visit_leaf(leaf, |n| *n += 1);
+            })
+            .unwrap();
+        }
+        let counts: BTreeMap<_, _> = buckets
+            .into_entries()
+            .map(|(k, n)| (k.to_string(), n))
+            .collect();
+        assert_eq!(counts["61"], 2);
+        assert_eq!(counts["62"], 2);
     }
 }

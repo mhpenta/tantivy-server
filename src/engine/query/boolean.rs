@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 use tantivy::query::{AllQuery, BooleanQuery, ConstScoreQuery, EmptyQuery, Occur, Query};
 use tantivy::Score;
 
+use super::min_should_match::MinShouldMatchQuery;
 use super::{
     apply_boost, clause, compile_clause, options, parse_min_should_match, ClauseContext,
     ClauseMode, CompileContext, HighlightSpec,
@@ -136,12 +137,18 @@ impl BoolOptions<'_> {
                 return Ok(Box::new(EmptyQuery));
             }
             if min_should > 0 {
-                let mut group = BooleanQuery::new(should);
-                group.set_minimum_number_should_match(min_should);
+                let group: Box<dyn Query> = if min_should >= 2 && min_should < should.len() {
+                    let queries = should.into_iter().map(|(_, q)| q).collect();
+                    Box::new(MinShouldMatchQuery::new(queries, min_should))
+                } else {
+                    let mut group = BooleanQuery::new(should);
+                    group.set_minimum_number_should_match(min_should);
+                    Box::new(group)
+                };
                 if clauses.is_empty() {
-                    return Ok(apply_boost(Box::new(group), self.boost));
+                    return Ok(apply_boost(group, self.boost));
                 }
-                clauses.push((Occur::Must, Box::new(group)));
+                clauses.push((Occur::Must, group));
             } else {
                 clauses.extend(should);
             }

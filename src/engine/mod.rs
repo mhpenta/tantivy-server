@@ -12,6 +12,7 @@ mod routing;
 pub mod schema;
 pub mod scroll;
 pub mod search;
+pub(crate) mod source_extract;
 pub mod tokenizer;
 pub mod tz;
 pub mod writer;

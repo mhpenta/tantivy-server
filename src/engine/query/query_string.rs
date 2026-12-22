@@ -4,21 +4,22 @@ use std::ops::Bound;
 use serde_json::Value;
 use tantivy::query::{
     AllQuery, BooleanQuery, DisjunctionMaxQuery, EmptyQuery, FuzzyTermQuery, Occur, Query,
-    RangeQuery, TermQuery,
+    TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{Index, Score, Term};
 
 use crate::engine::highlight::wildcard_matches;
+use crate::engine::query::min_should_match::MinShouldMatchQuery;
 use crate::engine::query::options::{
     Operator, PatternInput, PatternKind, PatternOptions, QueryStringOptions,
 };
-use crate::engine::query::range::build_range_bound_term;
+use crate::engine::query::range::compile_qs_range;
 use crate::engine::query::{
     apply_boost, build_exact_term, compile_exists, compile_pattern, parse_min_should_match,
-    phrase_query, ClauseMode, HighlightSpec,
+    phrase_query, ClauseMode, CompileContext, HighlightSpec,
 };
-use crate::engine::schema::{analyze_terms, CompiledSchema, DayBoundary, FieldKind, FieldSpec};
+use crate::engine::schema::{analyze_terms, CompiledSchema, FieldKind, FieldSpec};
 use crate::error::{AppError, Result};
 
 const MAX_NESTING_DEPTH: usize = 64;
@@ -163,11 +164,11 @@ enum QsToken {
 /// instead of silently dropping tokens.
 pub(super) fn compile_query_string(
     options: QueryStringOptions<'_>,
-    schema: &CompiledSchema,
-    index: &Index,
     mode: ClauseMode,
     hl: &mut HighlightSpec,
+    ctx: CompileContext<'_>,
 ) -> Result<Box<dyn Query>> {
+    let CompileContext { schema, index, .. } = ctx;
     // Validate even when the query simplifies to one leaf or match-all.
     if options.minimum_should_match.is_some() {
         parse_min_should_match(options.minimum_should_match, 0, false)?;
@@ -202,6 +203,7 @@ pub(super) fn compile_query_string(
         pos: 0,
         schema,
         index,
+        ctx,
         default_operator,
         mode,
         hl,
@@ -563,6 +565,7 @@ struct QsParser<'a> {
     pos: usize,
     schema: &'a CompiledSchema,
     index: &'a Index,
+    ctx: CompileContext<'a>,
     default_operator: Operator,
     mode: ClauseMode,
     hl: &'a mut HighlightSpec,
@@ -1011,39 +1014,19 @@ impl<'a> QsParser<'a> {
         lower: &str,
         upper: &str,
     ) -> Result<Box<dyn Query>> {
-        let spec = field.spec;
-        let handle = field.handle;
-        let lower_bound = if lower == "*" {
-            Bound::Unbounded
-        } else {
-            let term = build_range_bound_term(
-                handle,
-                spec.kind,
-                &Value::String(lower.to_string()),
-                DayBoundary::Start,
-            )?;
-            if lower_incl {
-                Bound::Included(term)
-            } else {
-                Bound::Excluded(term)
-            }
+        let lower_val = (lower != "*").then(|| Value::String(lower.to_string()));
+        let upper_val = (upper != "*").then(|| Value::String(upper.to_string()));
+        let lower_bound = match lower_val.as_ref() {
+            None => Bound::Unbounded,
+            Some(v) if lower_incl => Bound::Included(v),
+            Some(v) => Bound::Excluded(v),
         };
-        let upper_bound = if upper == "*" {
-            Bound::Unbounded
-        } else {
-            let term = build_range_bound_term(
-                handle,
-                spec.kind,
-                &Value::String(upper.to_string()),
-                DayBoundary::End,
-            )?;
-            if upper_incl {
-                Bound::Included(term)
-            } else {
-                Bound::Excluded(term)
-            }
+        let upper_bound = match upper_val.as_ref() {
+            None => Bound::Unbounded,
+            Some(v) if upper_incl => Bound::Included(v),
+            Some(v) => Bound::Excluded(v),
         };
-        Ok(Box::new(RangeQuery::new(lower_bound, upper_bound)))
+        compile_qs_range(field.spec, field.handle, lower_bound, upper_bound, self.ctx)
     }
 }
 
@@ -1090,7 +1073,25 @@ impl Operand {
             if count > optional {
                 return Ok(Box::new(EmptyQuery));
             }
-            if count > 0 {
+            if count >= 2 && count < optional {
+                let mut should_queries = Vec::with_capacity(optional);
+                let mut other_clauses = Vec::new();
+                for (occur, sub) in group.clauses() {
+                    if *occur == Occur::Should {
+                        should_queries.push(sub.box_clone());
+                    } else {
+                        other_clauses.push((*occur, sub.box_clone()));
+                    }
+                }
+                let quorum: Box<dyn Query> =
+                    Box::new(MinShouldMatchQuery::new(should_queries, count));
+                self.query = if other_clauses.is_empty() {
+                    quorum
+                } else {
+                    other_clauses.push((Occur::Must, quorum));
+                    Box::new(BooleanQuery::new(other_clauses))
+                };
+            } else if count > 0 {
                 group.set_minimum_number_should_match(count);
             }
         }

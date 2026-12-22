@@ -3,6 +3,8 @@ mod clause;
 pub mod fast_range;
 pub mod function_score;
 pub mod intervals;
+pub mod inverted_range;
+pub mod min_should_match;
 mod options;
 pub mod phrase_prefix;
 mod post_filter;
@@ -24,6 +26,7 @@ use tantivy::{DateTime, Index, Score, Term};
 
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::query::clause::single_entry;
+use crate::engine::query::min_should_match::MinShouldMatchQuery;
 use crate::engine::query::options::{
     MatchInput, MultiMatchOptions, MultiMatchType, Operator, PatternInput, PatternKind,
     PatternOptions, PhraseOptions, TermOptions, TermsOptions,
@@ -132,11 +135,19 @@ impl HighlightSpec {
     }
 }
 
+/// Error surfaced from a scorer during query execution (where `DocSet`/`Scorer`
+/// trait methods cannot return `Result`).
+#[derive(Debug, Clone)]
+pub enum RuntimeQueryError {
+    Invalid(String),
+    Internal(String),
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct CompileContext<'a> {
     pub(crate) schema: &'a CompiledSchema,
     pub(crate) index: &'a Index,
-    pub(crate) runtime_error: &'a Arc<OnceLock<String>>,
+    pub(crate) runtime_error: &'a Arc<OnceLock<RuntimeQueryError>>,
     pub(crate) fast_field_cache: Option<&'a Arc<FastFieldCache>>,
 }
 
@@ -173,7 +184,7 @@ struct ClauseContext {
 pub struct CompiledQuery {
     pub query: Box<dyn Query>,
     pub highlight: HighlightSpec,
-    pub runtime_error: Arc<OnceLock<String>>,
+    pub runtime_error: Arc<OnceLock<RuntimeQueryError>>,
 }
 
 impl CompiledQuery {
@@ -193,10 +204,11 @@ impl CompiledQuery {
     }
 
     pub fn check_runtime_error(&self) -> Result<()> {
-        if let Some(msg) = self.runtime_error.get() {
-            return Err(AppError::Invalid(msg.clone()));
+        match self.runtime_error.get() {
+            Some(RuntimeQueryError::Invalid(msg)) => Err(AppError::Invalid(msg.clone())),
+            Some(RuntimeQueryError::Internal(msg)) => Err(AppError::Internal(msg.clone())),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -549,6 +561,12 @@ fn compile_match_field(
             .map(|(_, word)| (Term::from_field_text(handle, word), rec_opt))
             .collect();
         apply_boost(Box::new(SeekableTermUnionQuery::new(terms)), boost)
+    } else if operator == Operator::Or && min_should >= 2 && min_should < tokens.len() {
+        let queries = tokens.iter().map(|(_, word)| token_query(word)).collect();
+        apply_boost(
+            Box::new(MinShouldMatchQuery::new(queries, min_should)),
+            boost,
+        )
     } else {
         let occur = match operator {
             Operator::And => Occur::Must,

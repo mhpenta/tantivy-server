@@ -10,7 +10,7 @@ use tantivy::aggregation::{AggregationCollector, DistributedAggregationCollector
 use tantivy::collector::Count;
 
 use super::{dates::CalendarInterval, options::MetricKind, terms, AggContext};
-use crate::engine::search::ScoringCollector;
+use crate::engine::search::{run_search_with_executor, ScoringCollector};
 use crate::error::{AppError, Result};
 
 pub(super) fn execute(
@@ -56,20 +56,26 @@ fn collect<C: tantivy::collector::Collector>(
         searcher,
         query: base_query,
         force_scoring,
+        executor,
         ..
     } = ctx;
     let (result, count) = if need_count {
         let (n, result) = if force_scoring {
-            searcher.search(base_query, &ScoringCollector((Count, collector)))
+            run_search_with_executor(
+                searcher,
+                base_query,
+                &ScoringCollector((Count, collector)),
+                executor,
+            )
         } else {
-            searcher.search(base_query, &(Count, collector))
+            run_search_with_executor(searcher, base_query, &(Count, collector), executor)
         }?;
         (result, Some(n as u64))
     } else {
         let result = if force_scoring {
-            searcher.search(base_query, &ScoringCollector(collector))
+            run_search_with_executor(searcher, base_query, &ScoringCollector(collector), executor)
         } else {
-            searcher.search(base_query, &collector)
+            run_search_with_executor(searcher, base_query, &collector, executor)
         }?;
         (result, None)
     };

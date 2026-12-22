@@ -10,6 +10,7 @@ use tantivy::columnar::{Cardinality, Column};
 use tantivy::query::{EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight};
 use tantivy::{DateTime, DocId, DocSet, Score, SegmentReader, TERMINATED};
 
+use super::RuntimeQueryError;
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::schema::FieldKind;
 use crate::error::{AppError, Result};
@@ -342,7 +343,7 @@ pub struct FunctionScoreQuery {
     max_boost: Option<f64>,
     min_score: Option<f64>,
     boost: f64,
-    runtime_error: Arc<OnceLock<String>>,
+    runtime_error: Arc<OnceLock<RuntimeQueryError>>,
     fast_field_cache: Option<Arc<FastFieldCache>>,
 }
 
@@ -410,7 +411,7 @@ struct FunctionScoreWeight {
     max_boost: Option<f64>,
     min_score: Option<f64>,
     boost: f64,
-    runtime_error: Arc<OnceLock<String>>,
+    runtime_error: Arc<OnceLock<RuntimeQueryError>>,
     fast_field_cache: Option<Arc<FastFieldCache>>,
 }
 
@@ -518,14 +519,14 @@ struct FunctionScoreScorer {
     max_boost: Option<f64>,
     min_score: Option<f64>,
     boost: f64,
-    runtime_error: Arc<OnceLock<String>>,
+    runtime_error: Arc<OnceLock<RuntimeQueryError>>,
     current_doc: DocId,
     current_score: Score,
 }
 
 impl FunctionScoreScorer {
     fn record_error(&self, msg: String) {
-        let _ = self.runtime_error.set(msg);
+        let _ = self.runtime_error.set(RuntimeQueryError::Invalid(msg));
     }
 
     fn align_current(&mut self) {

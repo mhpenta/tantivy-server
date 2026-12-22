@@ -1,6 +1,7 @@
 //! Route each aggregation to its collector and scope nested queries to their parent buckets.
 
 mod dates;
+mod fast_batch;
 mod native;
 mod options;
 mod stored;
@@ -12,13 +13,13 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 use tantivy::collector::Count;
 use tantivy::query::{BooleanQuery, Occur, Query};
-use tantivy::{Index, Searcher};
+use tantivy::{Executor, Index, Searcher};
 
 use self::options::FieldAggregation;
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::query::{compile_es_query_with_cache, CompiledQuery, HighlightSpec};
 use crate::engine::schema::CompiledSchema;
-use crate::engine::search::ScoringCollector;
+use crate::engine::search::{run_search_with_executor, ScoringCollector};
 use crate::error::{AppError, Result};
 
 #[derive(Clone, Copy)]
@@ -31,6 +32,7 @@ pub(super) struct AggContext<'a> {
     pub(super) hl_spec: Option<&'a HighlightSpec>,
     pub(super) force_scoring: bool,
     pub(super) fast_field_cache: Option<&'a Arc<FastFieldCache>>,
+    pub(super) executor: Option<&'a Executor>,
 }
 
 // Some aggregation passes can supply the parent count at no extra cost.
@@ -81,7 +83,7 @@ fn execute_aggregations_inner(
         .first()
         .ok_or_else(|| AppError::Invalid("no aggregation targets".into()))?
         .schema;
-    let mut fast_terms_aggs = Vec::new();
+    let mut fast_batch_aggs = Vec::new();
     let mut stored_fallback_aggs = Vec::new();
     let mut native_aggs_json = Map::new();
     let mut custom_aggs = Vec::new();
@@ -104,8 +106,8 @@ fn execute_aggregations_inner(
                 stored_fallback_aggs.push((name.as_str(), agg));
                 continue;
             }
-            if let Some(terms) = terms::fast_terms(agg, schema, shards.len() > 1) {
-                fast_terms_aggs.push((name, terms));
+            if let Some(spec) = fast_batch::classify(agg, obj, schema, shards.len() > 1) {
+                fast_batch_aggs.push((name.as_str(), spec));
                 continue;
             }
         }
@@ -120,13 +122,20 @@ fn execute_aggregations_inner(
 
     let mut out = Map::new();
     let mut counted_total: Option<u64> = None;
+    let mut precollected_stored_addrs = None;
 
-    // 1. Run cached fast-field `terms` aggregations (avoids Tantivy's uncached column opens
-    //    and counts `total_matches` in the same pass).
-    for (name, terms) in fast_terms_aggs {
-        let result = terms.execute(shards)?;
-        counted_total = counted_total.or(result.total);
-        out.insert(name.clone(), result.value);
+    // 1. Run all cached fast-field `terms` and `cardinality` aggregations in a SINGLE pass
+    //    (also capturing `DocAddress`es for any co-occurring stored-source aggregations and
+    //    counting `total_matches` in that same pass).
+    if !fast_batch_aggs.is_empty() {
+        let capture_limit =
+            (!stored_fallback_aggs.is_empty()).then_some(stored::MAX_STORED_AGG_DOCS);
+        let batch = fast_batch::execute(&fast_batch_aggs, shards, capture_limit)?;
+        counted_total = Some(batch.total);
+        out.extend(batch.values);
+        if !stored_fallback_aggs.is_empty() {
+            precollected_stored_addrs = Some((batch.stored_addrs, batch.total));
+        }
     }
 
     // 2. Run native Tantivy aggregations in a single fast-field pass (combined with Count if needed).
@@ -140,10 +149,16 @@ fn execute_aggregations_inner(
         counted_total = counted_total.or(count);
     }
 
-    // 3. Run stored-`_source` fallback aggregations for fields without fast fields (e.g. `report_id`
-    //    with `doc_values: false`) in a single stored-doc pass.
+    // 3. Run stored-`_source` fallback aggregations for fields without fast fields (e.g. `fid`
+    //    or `chunk_idx` with `doc_values: false`) in a single stored-doc pass, reusing any
+    //    `DocAddress`es already captured during step 1.
     if !stored_fallback_aggs.is_empty() {
-        let result = stored::execute(&stored_fallback_aggs, shards)?;
+        let result = match precollected_stored_addrs {
+            Some((addrs, total)) => {
+                stored::execute_with_addrs(&stored_fallback_aggs, shards, addrs, total)?
+            }
+            None => stored::execute(&stored_fallback_aggs, shards)?,
+        };
         counted_total.get_or_insert(result.total);
         out.extend(result.values);
     }
@@ -232,9 +247,14 @@ fn bucket_query(parent: &dyn Query, filter: Box<dyn Query>) -> BooleanQuery {
 fn count_shards(shards: &[AggContext<'_>]) -> Result<u64> {
     shards.iter().try_fold(0, |total, ctx| {
         let count = if ctx.force_scoring {
-            ctx.searcher.search(ctx.query, &ScoringCollector(Count))?
+            run_search_with_executor(
+                ctx.searcher,
+                ctx.query,
+                &ScoringCollector(Count),
+                ctx.executor,
+            )?
         } else {
-            ctx.searcher.search(ctx.query, &Count)?
+            run_search_with_executor(ctx.searcher, ctx.query, &Count, ctx.executor)?
         };
         Ok(total + count as u64)
     })
