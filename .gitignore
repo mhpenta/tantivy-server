@@ -4,3 +4,9 @@ bench/
 /config.yaml
 *.log
 .DS_Store
+
+# Local planning and research notes
+/docs/internal/
+
+# Private Elasticsearch comparison harness and results
+/testing/differential/

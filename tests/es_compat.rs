@@ -305,6 +305,13 @@ async fn reports_e2e_intervals_aggs_highlight_and_delete_by_query() {
     assert_eq!(headers.get("x-elastic-product").unwrap(), "Elasticsearch");
     assert!(headers.get("x-request-id").is_some());
     assert_eq!(root["cluster_name"], "tantivy-server");
+    assert_eq!(root["version"]["number"], "8.13.0");
+    assert_eq!(root["version"]["server_version"], "test");
+    let revision = env!("TANTIVY_SERVER_GIT_REVISION");
+    assert_eq!(root["version"]["build_hash"], revision);
+    let nodes = request_ok(&app, Method::GET, "/_nodes", None).await;
+    assert_eq!(nodes["nodes"]["local"]["build_hash"], revision);
+    assert_eq!(nodes["nodes"]["local"]["version"], "test");
 
     // 2. Create reports index with mixed keyword, numeric, date, and text fields
     let mapping = json!({

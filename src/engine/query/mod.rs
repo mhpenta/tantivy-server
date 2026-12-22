@@ -16,8 +16,8 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 use tantivy::query::{
-    BooleanQuery, BoostQuery, DisjunctionMaxQuery, EmptyQuery, FuzzyTermQuery, Occur, PhraseQuery,
-    Query, RegexQuery, TermQuery, TermSetQuery,
+    BooleanQuery, BoostQuery, DisjunctionMaxQuery, EmptyQuery, ExistsQuery, FuzzyTermQuery, Occur,
+    PhraseQuery, Query, RegexQuery, TermQuery, TermSetQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DateTime, Index, Score, Term};
@@ -31,8 +31,8 @@ use crate::engine::query::options::{
 use crate::engine::query::phrase_prefix::ScoredPhrasePrefixQuery;
 use crate::engine::query::seek_union::SeekableTermUnionQuery;
 use crate::engine::schema::{
-    analyze_terms, parse_date_at, value_as_f64, value_as_i64, value_as_string, CompiledSchema,
-    DayBoundary, FieldKind, FIELD_ID,
+    analyze_terms, parse_date_at, value_as_f64, value_as_i64, value_as_string, Analyzer,
+    CompiledSchema, DayBoundary, FieldKind, FieldSpec, FIELD_ID,
 };
 use crate::error::{AppError, Result};
 
@@ -243,6 +243,22 @@ fn compile_clause(
     Ok(clause::compile(raw, clause, hl, ctx)?.query)
 }
 
+fn unindexed_field(name: &str) -> AppError {
+    AppError::Invalid(format!(
+        "field [{name}] is not indexed. Use an indexed field or subfield."
+    ))
+}
+
+// An unmapped field can legitimately match nothing. A mapped, source-only
+// field cannot be searched, even when another field in a multi_match can.
+fn search_field<'a>(schema: &'a CompiledSchema, name: &str) -> Result<Option<&'a FieldSpec>> {
+    let spec = schema.field_spec(name);
+    if spec.is_some_and(|s| !s.indexed && !s.fast) {
+        return Err(unindexed_field(name));
+    }
+    Ok(spec)
+}
+
 fn compile_term(
     options: TermOptions<'_>,
     schema: &CompiledSchema,
@@ -252,8 +268,12 @@ fn compile_term(
     let TermOptions {
         field: field_name,
         value: term_val,
+        case_insensitive,
         boost,
     } = options;
+    if search_field(schema, field_name)?.is_some_and(|s| !s.indexed) {
+        return Ok(Box::new(EmptyQuery));
+    }
     let Some(term) = build_exact_term(schema, field_name, term_val)? else {
         return Ok(Box::new(EmptyQuery));
     };
@@ -264,9 +284,43 @@ fn compile_term(
         }
     }
 
-    let opt = mode.record_option();
-    let q: Box<dyn Query> = Box::new(TermQuery::new(term, opt));
+    let q: Box<dyn Query> = if case_insensitive {
+        let spec = schema
+            .field_spec(field_name)
+            .filter(|s| matches!(s.kind, FieldKind::Text | FieldKind::Keyword))
+            .ok_or_else(|| {
+                AppError::Invalid("term.case_insensitive requires a text or keyword field".into())
+            })?;
+        let value = term.value();
+        let literal = value.as_str().expect("text or keyword term");
+        // Lowercasing analyzers already store one spelling. Never run a term
+        // through the tokenizer, stop-word filter or stemmer.
+        if spec.lowercases_terms() {
+            let folded = Term::from_field_text(term.field(), &literal.to_ascii_lowercase());
+            Box::new(TermQuery::new(folded, mode.record_option()))
+        } else {
+            ascii_literal_query(term.field(), literal)?
+        }
+    } else {
+        Box::new(TermQuery::new(term, mode.record_option()))
+    };
     Ok(apply_boost(q, boost))
+}
+
+// One whole-term automaton, with no enumeration of case permutations.
+// Unicode regex folding would also equate non-ASCII letters.
+fn ascii_literal_query(field: Field, literal: &str) -> Result<Box<dyn Query>> {
+    const MAX_BYTES: usize = 1024;
+    if literal.len() > MAX_BYTES {
+        return Err(AppError::Invalid(format!(
+            "term.case_insensitive on a case-sensitive field supports up to {MAX_BYTES} bytes"
+        )));
+    }
+    let mut pattern = String::with_capacity(literal.len());
+    for ch in literal.chars() {
+        push_literal(&mut pattern, ch, true);
+    }
+    Ok(Box::new(RegexQuery::from_pattern(&pattern, field)?))
 }
 
 fn compile_terms(options: TermsOptions<'_>, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
@@ -275,6 +329,7 @@ fn compile_terms(options: TermsOptions<'_>, schema: &CompiledSchema) -> Result<B
         values,
         boost,
     } = options;
+    search_field(schema, field)?;
     let mut terms = Vec::with_capacity(values.len());
     for v in values {
         if let Some(t) = build_exact_term(schema, field, v)? {
@@ -301,7 +356,39 @@ fn compile_ids(values: &[Value], schema: &CompiledSchema) -> Result<Box<dyn Quer
 }
 
 fn compile_exists(field_name: &str, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
-    let term = Term::from_field_text(schema.exists_field, field_name);
+    // The physical column records accepted values, including the empty
+    // keyword, and excludes values dropped by ignore_above. Indexed keywords
+    // have this column even when the mapping disables doc_values for sorting.
+    if let Some(field) = schema.field_handle(field_name) {
+        if schema
+            .tantivy_schema
+            .get_field_entry(field)
+            .field_type()
+            .is_fast()
+        {
+            return Ok(Box::new(ExistsQuery::new(field_name.to_owned(), false)));
+        }
+    }
+    let path = match schema.field_spec(field_name) {
+        Some(spec) if spec.indexed => spec.source_path.as_str(),
+        Some(_) => return Ok(Box::new(EmptyQuery)),
+        None if schema.dynamic_field.is_some() => field_name,
+        None => {
+            // Flattened objects have a path marker but no field of their own.
+            let prefix = format!("{field_name}.");
+            if !schema
+                .spec
+                .fields
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(key, _)| key.starts_with(&prefix))
+            {
+                return Ok(Box::new(EmptyQuery));
+            }
+            field_name
+        }
+    };
+    let term = Term::from_field_text(schema.exists_field, path);
     Ok(Box::new(TermQuery::new(term, IndexRecordOption::Basic)))
 }
 
@@ -320,35 +407,37 @@ fn compile_pattern(
             boost,
         },
     } = input;
+    let spec = search_field(schema, field)?;
     let Some(handle) = schema.field_handle(field) else {
         return Ok(Box::new(EmptyQuery));
     };
-    let lower_field = schema
-        .field_spec(field)
-        .is_some_and(|s| s.kind == FieldKind::Text || s.lowercase_normalizer);
-    let pattern = if lower_field || (kind == PatternKind::Prefix && case_insensitive) {
-        Cow::Owned(value.to_lowercase())
-    } else {
-        Cow::Borrowed(value)
-    };
-    let regex = match kind {
-        PatternKind::Prefix => {
-            if mode == ClauseMode::Scoring {
-                hl.add_prefix(field, pattern.to_lowercase());
-            }
-            let flag = if case_insensitive && !lower_field {
-                "(?i)"
-            } else {
-                ""
-            };
-            format!("{flag}{}.*", escape_regex(&pattern))
-        }
-        PatternKind::Wildcard => wildcard_to_regex(&pattern, case_insensitive),
-    };
+    if spec.is_some_and(|s| !s.indexed || !matches!(s.kind, FieldKind::Text | FieldKind::Keyword)) {
+        return Ok(Box::new(EmptyQuery));
+    }
+    let lowercase = spec.is_some_and(|s| s.lowercases_terms());
+    let pattern =
+        if lowercase && (!value.is_ascii() || value.bytes().any(|ch| ch.is_ascii_uppercase())) {
+            Cow::Owned(value.to_lowercase())
+        } else {
+            Cow::Borrowed(value)
+        };
+    let regex = pattern_regex(kind, &pattern, case_insensitive && !lowercase);
     let query = RegexQuery::from_pattern(&regex, handle).map_err(|err| match kind {
         PatternKind::Prefix => AppError::Invalid(format!("invalid prefix pattern: {err}")),
         PatternKind::Wildcard => AppError::Invalid(format!("invalid wildcard: {err}")),
     })?;
+    if mode == ClauseMode::Scoring {
+        // Highlight tokens are lowercased independently of the field's dictionary.
+        let highlight = if lowercase {
+            pattern.into_owned()
+        } else {
+            pattern.to_lowercase()
+        };
+        match kind {
+            PatternKind::Prefix => hl.add_prefix(field, highlight),
+            PatternKind::Wildcard => hl.add_wildcard(field, highlight),
+        }
+    }
     Ok(apply_boost(Box::new(query), boost))
 }
 
@@ -368,7 +457,7 @@ fn compile_match_field(
     } = input;
     let boost = options.boost;
     let operator = options.operator;
-    let Some(spec) = schema.field_spec(field_name) else {
+    let Some(spec) = search_field(schema, field_name)?.filter(|s| s.indexed) else {
         return Ok(Box::new(EmptyQuery));
     };
     let Some(handle) = schema.field_handle(field_name) else {
@@ -376,9 +465,34 @@ fn compile_match_field(
     };
 
     if spec.kind != FieldKind::Text {
+        if options.analyzer.is_some()
+            && !(spec.kind == FieldKind::Keyword && options.analyzer == Some(Analyzer::Raw))
+        {
+            return Err(AppError::Invalid(format!(
+                "match.analyzer requires a text field, use the mapped value for '{field_name}'"
+            )));
+        }
         let Some(term) = build_exact_term(schema, field_name, query_val)? else {
             return Ok(Box::new(EmptyQuery));
         };
+        if let Some(raw) = fuzziness.filter(|v| !v.is_null()) {
+            let limit = Fuzziness::try_from(raw)?;
+            if limit != Fuzziness::Exact {
+                let value = term.value();
+                let literal = value.as_str().ok_or_else(|| {
+                    AppError::Invalid(format!(
+                        "match.fuzziness requires a text or keyword field, got '{field_name}'"
+                    ))
+                })?;
+                let distance = limit.distance(literal);
+                if distance > 0 {
+                    return Ok(apply_boost(
+                        Box::new(FuzzyTermQuery::new(term, distance, true)),
+                        boost,
+                    ));
+                }
+            }
+        }
         let q: Box<dyn Query> = Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs));
         return Ok(apply_boost(q, boost));
     }
@@ -392,7 +506,9 @@ fn compile_match_field(
     };
     let analyzer = options
         .analyzer
-        .unwrap_or_else(|| spec.analyzer.unwrap_or_default().as_str());
+        .or(spec.analyzer)
+        .unwrap_or_default()
+        .as_str();
     let tokens = analyze_terms(index, analyzer, text);
     if tokens.is_empty() {
         return Ok(Box::new(EmptyQuery));
@@ -470,7 +586,7 @@ fn compile_phrase_field(
         analyzer_override,
         max_expansions,
     } = options;
-    let Some(spec) = schema.field_spec(field_name) else {
+    let Some(spec) = search_field(schema, field_name)? else {
         return Ok(Box::new(EmptyQuery));
     };
     let Some(handle) = schema.field_handle(field_name) else {
@@ -755,35 +871,43 @@ impl Fuzziness {
     }
 }
 
+fn push_literal(out: &mut String, ch: char, fold_ascii: bool) {
+    if fold_ascii && ch.is_ascii_alphabetic() {
+        out.extend(['[', ch.to_ascii_lowercase(), ch.to_ascii_uppercase(), ']']);
+        return;
+    }
+    if matches!(
+        ch,
+        '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+    ) {
+        out.push('\\');
+    }
+    out.push(ch);
+}
+
 pub(crate) fn escape_regex(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
-        if matches!(
-            ch,
-            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
-        ) {
-            out.push('\\');
-        }
-        out.push(ch);
+        push_literal(&mut out, ch, false);
     }
     out
 }
 
-pub(crate) fn wildcard_to_regex(pat: &str, case_insensitive: bool) -> String {
-    let mut out = String::with_capacity(pat.len() * 2 + 4);
-    if case_insensitive {
-        out.push_str("(?i)");
-    }
-    for ch in pat.chars() {
-        match ch {
-            '*' => out.push_str(".*"),
-            '?' => out.push('.'),
-            '\\' | '.' | '+' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' => {
-                out.push('\\');
-                out.push(ch);
+fn pattern_regex(kind: PatternKind, pattern: &str, fold_ascii: bool) -> String {
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        match (kind, ch) {
+            (PatternKind::Wildcard, '*') => out.push_str(".*"),
+            (PatternKind::Wildcard, '?') => out.push('.'),
+            (PatternKind::Wildcard, '\\') => {
+                push_literal(&mut out, chars.next().unwrap_or('\\'), fold_ascii)
             }
-            c => out.push(c),
+            _ => push_literal(&mut out, ch, fold_ascii),
         }
+    }
+    if kind == PatternKind::Prefix {
+        out.push_str(".*");
     }
     out
 }
@@ -939,7 +1063,11 @@ mod tests {
                 3,
                 false,
             ),
-            (json!({"query_string": {"query": "Net-Income"}}), 0, false),
+            (
+                json!({"query_string": {"query": "\"Net-Income\""}}),
+                0,
+                false,
+            ),
         ] {
             let hl = highlights(query.clone())?;
             assert!(hl.terms.is_empty());

@@ -18,7 +18,9 @@ The server supports a subset of the Elasticsearch v8 API. It sends the `X-Elasti
 
 ### Elasticsearch client identification
 
-Some Elasticsearch clients check the product identity before sending requests. For compatibility, the server adds `X-Elastic-Product: Elasticsearch` to responses that pass through the request logging middleware. CORS preflight responses bypass that middleware. `GET /` reports version `8.13.0` with the Elasticsearch tagline. To identify this independent implementation, check `version.build_flavor` for `tantivy-server`. The `version.build_hash` field contains this server's own version.
+Some Elasticsearch clients check the product identity before sending requests. For compatibility, the server adds `X-Elastic-Product: Elasticsearch` to responses that pass through the request logging middleware. CORS preflight responses bypass that middleware. `GET /` reports compatibility version `8.13.0`, `version.build_flavor` of `tantivy-server`, the package version in `version.server_version`, and the Git commit in `version.build_hash`.
+
+The same commit appears in `GET /_nodes` under `nodes.local.build_hash`, in the startup log, and in `tantivy-server --version`. The build records Git HEAD, so uncommitted edits have no separate identifier. For builds from a source archive, set `TANTIVY_SERVER_GIT_REVISION` to the full commit hash at compile time. If the revision is unavailable, the server reports `unknown`.
 
 ### Aliases and delete by query
 
@@ -38,11 +40,70 @@ Document and bulk writes default to waiting for a commit and reader reload. With
 
 ## Indexing and query execution
 
-The schema stores `_id` as an exact, sortable string and `_source` as JSON. The `_exists` field records which paths are present. A multi-field mapping can index a single source value as both analyzed text and an exact keyword, such as `category` and `category.keyword`.
+The schema stores `_id` as an exact, sortable string and `_source` as JSON. A multi-field mapping can index a single source value as both analyzed text and an exact keyword, such as `category` and `category.keyword`.
 
 The query compiler resolves fields against each index's schema. The custom `intervals` query uses token positions for ordered phrases and proximity matches. Highlighting reads the original text before source filtering, so a response can include a highlighted passage while omitting the full text from `_source`.
 
-Highlight selection is independent of BM25 document scoring. For a text field with multiple literal terms or phrases, each candidate passage earns `1 / (1 + doc_freq)^RARITY_EXPONENT` once per distinct matched word. The highlighter looks up document frequencies for that field in the same index snapshot used for the search. A single term, a single phrase, or a field with prefix or wildcard patterns skips rarity weighting. Ties favor more complete exact phrases, then more matching tokens, then earlier passages. The selected fragments appear in reading order.
+### Query options and compatibility
+
+Existing searches can return different hits or scores after this change. Check saved queries and delete-by-query filters that supply field selectors, minimum matches, phrase slop or case-insensitive terms. Unsupported options on `query_string`, `match` and `term` can now return HTTP 400 with a `parsing_exception`.
+
+- `query_string.query` must be present and must be a JSON string. The server rejects other types without coercion. It validates `default_operator` even for empty and match-all queries. An explicit empty or whitespace-only string still matches nothing. **Negating that valid empty query in a lone `must_not` selects every document**, including for delete-by-query.
+- Use either `query_string.fields` (a nonempty array such as `["body^2","category"]`) or `default_field`. Field selectors accept `*` and `?`. Each matching indexed field contributes once. Overlapping selectors multiply their finite nonnegative boosts. The highest field score wins for a multi-field clause. An explicit prefix such as `category:(annual OR interim)` overrides the selection for that clause.
+- Explicit value searches on a field with both indexing and doc values disabled return HTTP 400. This includes inline field names and mixed `multi_match` lists. Use the full name of an indexed subfield such as `form.keyword`. Unmapped names still match nothing. Wildcard field expansion skips display-only fields. Presence checks and unused defaults remain valid. Doc-values-only fields retain their existing presence and range support.
+- With no selector, the default is `*`, including indexed keywords and compatible typed fields. The all-fields selector skips incompatible field values. Use explicit names to restrict searches to specific text fields. `*:*` matches all documents.
+- Consecutive plain words are analyzed together per field, even when followed by an exclusion. For example, `10-Q bond -draft` searches an exact keyword for the full positive value `10-Q bond`. On a single standard text field, the positive terms are `10`, `q` and `bond`, combined using `default_operator`. Removed stop words contribute no clauses. Quotes request a phrase. Explicit operators and unary modifiers bind to individual operands, so `+10-Q` requires the result of analyzing that operand.
+- `query_string.minimum_should_match` accepts nonnegative integers, integer strings and percentages. It applies to the outer Boolean query after analysis and stop-word removal, inside any boosts. It counts only optional clauses. A positive integer above the number available produces no matches, even if every remaining clause is required or prohibited. Percentages round down. Negative and conditional thresholds remain unsupported.
+- `query_string.phrase_slop` defaults to zero. A quoted phrase with an inline distance such as `"annual report"~0` overrides that default. Transposing two adjacent words costs two positions. Use ordered intervals to enforce word order. Explicit multi-token phrases require indexed positions.
+- `term.case_insensitive` defaults to false. When true it folds ASCII letters on text and keyword fields, preserving the mapped keyword normalizer. The entire value must match one indexed term. Punctuation and spaces remain literal. Case-sensitive dictionaries use a whole-term automaton limited to 1,024 input bytes.
+- Query-string patterns, `prefix` and `wildcard` use the field's character normalization without tokenization, stemming or stop-word removal. Raw keywords and text with the `keyword` analyzer preserve case. Lowercasing analyzers and normalizers fold case. Structured patterns also support ASCII `case_insensitive`. Prefix values are literal. Escape a literal `*` or `?` in wildcard patterns with a backslash.
+- Structured `prefix` and `wildcard` queries target one named field. Empty or whitespace-only field names return HTTP 400. To search all eligible fields for terms beginning with `openai`, use `{"query_string":{"fields":["*"],"query":"openai*"}}`. To select every document, use `{"match_all":{}}`.
+- Structured patterns accept a string shorthand or an object with a string `value`. A `wildcard` object can use `wildcard` as an alias for `value`. Elasticsearch 8.13 uses the last alias supplied. This server rejects requests containing both keys, even with identical values, so key order cannot change which documents a request selects.
+- Both pattern objects accept a Boolean `case_insensitive`, a finite nonnegative numeric `boost` and a string `_name` for metadata. Unknown options and unsupported settings such as `rewrite` return HTTP 400. Search, count and both delete-by-query routes validate these inputs before field lookup, including inside optional and prohibited clauses.
+- `match.operator` accepts `and` and `or` without regard to case. Use mapped analyzers or supported built-in analyzers for `match`. Fuzzy matching accepts `0`, `1`, `2` or `AUTO` on text and keyword fields. Custom fuzzy expansion limits and nonzero fixed prefixes are unsupported. For client compatibility, `match` still accepts `slop` and `max_expansions` without fuzziness. These have no effect on ordinary matches.
+- Query-string analyzer overrides and slash-delimited regular expressions are unsupported. Use explicit alternatives or wildcards for patterns. Quote or escape a slash-delimited literal. Slashes inside terms such as `10-Q/A` remain literal.
+
+### Minimum matches and exclusions
+
+An unmodified first operand can itself be the root query when no other clause survives analysis. An exclusion that survives analysis creates an outer Boolean query even if its term occurs in zero documents. A nested group or a disjunction across fields counts as one operand there. A standalone term or multi-field disjunction has no Boolean threshold of its own.
+
+With a minimum of two, the following examples illustrate the effect.
+
+| Query | Scope | Result |
+|---|---|---|
+| `10-Q` | One standard text field | The analyzer produces two terms. Both must match. |
+| `10-Q -absent` | One standard text field | The outer query has one optional operand and one prohibition. No document can satisfy two optional clauses. |
+| `10 OR Q -absent` | One standard text field | Two explicit optional clauses must match. |
+| `10 Q -absent` | One standard text field | Consecutive plain words contribute their analyzed terms directly to the outer query. Both must match. |
+| `annual interim report` | Multiple fields | A single disjunction combines the per-field results. The threshold has no effect. |
+| `annual interim report -absent` | Multiple fields | Only one optional clause remains at the root. No document matches. |
+| `annual OR interim OR report -absent` | Multiple fields | At least two of the three explicit operands must match. |
+
+Use explicit `OR` between alternatives when a threshold should count each one separately. If analysis removes all operands, the query matches nothing. If only exclusions survive, the default matches everything outside those exclusions. A positive integer minimum then matches nothing because zero optional clauses remain.
+
+### Structured ranges and delete-by-query
+
+Search, count and delete-by-query share range validation. Choose one lower bound (`gt`, `gte` or `from`) and one upper bound (`lt`, `lte` or `to`). Either side may be omitted. The Elasticsearch 8.13 legacy bounds `from` and `to` include their endpoints by default. Boolean `include_lower` and `include_upper` require the corresponding legacy endpoint. For example, `{"from":1,"include_lower":false,"to":3}` is equivalent to `{"gt":1,"lte":3}`. Date-only endpoints use UTC day boundaries for both spellings.
+
+Bounds must be numbers or strings valid for the mapped type. Omit an endpoint to leave it open. An empty range `{}` tests field presence. A finite nonnegative numeric `boost` adjusts the score. A string `_name` is accepted as metadata. The server does not emit named-query matches.
+
+Unknown options, unsupported `format`, `time_zone` or `relation`, null bounds and conflicting endpoints return HTTP 400. This is stricter than the Elasticsearch 8.13 parser, which can interpret null as an open endpoint and resolve conflicting options in input order. HTTP query objects reject repeated keys before JSON decoding can overwrite a bound. These checks also apply inside Boolean clauses. Invalid ranges fail before the writer receives a delete request. Unmapped fields still undergo option and value-shape validation. Valid ranges on unmapped or fully disabled fields match nothing.
+
+### Field presence and existing indexes
+
+`form.keyword:*`, `form.keyword:[* TO *]`, structured `exists` and a structured range without bounds test the same field. At least one array element must supply an accepted value. Empty strings count. Missing values, nulls, empty arrays and arrays of nulls do not. A field with both indexing and doc values disabled is absent. Keywords apply `ignore_above` per value. The server retains its existing UTF-8 byte limit, which can differ from Elasticsearch's character limit for non-ASCII strings.
+
+Presence checks use the field's existing fast column when available, including indexed keywords with `doc_values: false` and fields with only doc values. Consequently an ignored keyword can be absent even when its text parent exists. Other indexed fields use the `_exists` marker for their source path, so an empty text value or text containing only stop words still counts. Queries never load stored source to decide presence.
+
+The index format is unchanged. Keyword checks work on existing segments. Older documents can have a path marker for an array of nulls, an empty object or a skipped value. On fields without a fast column these markers can still yield false positives until those documents are written again.
+
+### Highlight selection
+
+Highlight selection is independent of BM25 document scoring. Each field defaults to at most five fragments per hit. A field's `number_of_fragments` overrides the request setting. The server clamps explicit limits to 1–20.
+
+Each candidate passage is scored on the matches it displays, including matches shared with an overlapping passage. For a text field with multiple literal terms or phrases, each distinct matched word earns `1 / (1 + doc_freq)^RARITY_EXPONENT`. The highlighter looks up document frequencies in the same index snapshot used for the search. A single term, a single phrase, or a field with prefix or wildcard patterns skips rarity weighting.
+
+The first selection favors higher total weight, then more complete exact phrases, more matching tokens and earlier position. Subsequent selections prioritize the weight of words still missing from the chosen excerpts. Different expansions of one prefix or wildcard count as one query pattern. When new coverage ties, a passage that avoids repeating an already highlighted occurrence wins before the original ranking rules apply. The server returns the selections in reading order.
 
 The Rust constant `RARITY_EXPONENT` in `src/engine/highlight.rs` defaults to `1.0`. Setting it to `0.5` softens the preference for rare words. At `0.0`, each distinct matched word carries equal weight.
 

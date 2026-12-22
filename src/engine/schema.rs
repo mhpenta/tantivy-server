@@ -74,6 +74,15 @@ pub struct FieldSpec {
     pub ignore_above: usize,
 }
 
+impl FieldSpec {
+    // Multi-term patterns use character normalization only. Raw text (the
+    // keyword analyzer) has no lowercase filter, unlike keyword_lowercase.
+    pub(super) fn lowercases_terms(&self) -> bool {
+        self.lowercase_normalizer
+            || (self.kind == FieldKind::Text && self.analyzer != Some(Analyzer::Raw))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexSchemaSpec {
     pub fields: BTreeMap<String, FieldSpec>,
@@ -324,9 +333,9 @@ impl CompiledSchema {
         prefix: &str,
         doc: &mut TantivyDocument,
         exists: &mut HashSet<Cow<'a, str>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let mut present = false;
         for (key, value) in map {
-            // A nonempty array counts as present even if all its elements are null.
             if value.is_null() || matches!(value, Value::Array(items) if items.is_empty()) {
                 continue;
             }
@@ -335,10 +344,12 @@ impl CompiledSchema {
             } else {
                 Cow::Owned(format!("{prefix}.{key}"))
             };
-            self.index_value(&path, value, doc, exists)?;
-            exists.insert(path);
+            if self.index_value(&path, value, doc, exists)? {
+                exists.insert(path);
+                present = true;
+            }
         }
-        Ok(())
+        Ok(present)
     }
 
     fn index_value<'a>(
@@ -347,23 +358,27 @@ impl CompiledSchema {
         value: &'a Value,
         doc: &mut TantivyDocument,
         exists: &mut HashSet<Cow<'a, str>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         match value {
-            Value::Null => Ok(()),
+            Value::Null => Ok(false),
             Value::Array(items) => {
+                let mut present = false;
                 for item in items {
-                    self.index_value(path, item, doc, exists)?;
+                    present |= self.index_value(path, item, doc, exists)?;
                 }
-                Ok(())
+                Ok(present)
             }
             Value::Object(map) => self.index_object(map, path, doc, exists),
             leaf => {
+                // Mark paths only for accepted values. A text value still
+                // exists when analysis will later remove all its tokens.
+                let before = doc.len();
                 if let Some(targets) = self.source_to_specs.get(path) {
                     for (fs, handle) in targets {
                         add_leaf_value(doc, *handle, fs, leaf)?;
                     }
                 }
-                Ok(())
+                Ok(doc.len() > before || self.dynamic_field.is_some())
             }
         }
     }
@@ -1063,10 +1078,7 @@ mod tests {
             .map(|v| v.as_str().unwrap())
             .collect::<Vec<_>>();
         paths.sort_unstable();
-        assert_eq!(
-            paths,
-            ["empty_object", "only_nulls", "reports", "reports.form"]
-        );
+        assert_eq!(paths, ["reports", "reports.form"]);
 
         let forms = doc
             .get_all(schema.field_handle("reports.form").unwrap())

@@ -3,9 +3,110 @@ use axum::extract::{rejection::JsonRejection, FromRequest, FromRequestParts, Que
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::de::{DeserializeOwned, Error, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_json::{map::Entry, Map, Value};
 
 use crate::error::AppError;
+
+// Value normally keeps only the last occurrence of a key. A repeated bound
+// can therefore widen a query before the compiler sees it. Decode the query
+// tree once, checking keys during insertion, including inside bool arrays.
+pub(super) struct QueryValue(pub Value);
+
+impl<'de> Deserialize<'de> for QueryValue {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(QueryVisitor).map(Self)
+    }
+}
+
+struct QueryVisitor;
+
+impl<'de> Visitor<'de> for QueryVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON query value")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Value, M::Error> {
+        read_query_map(map, false).map(Value::Object)
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Value, S::Error> {
+        let mut values = Vec::new();
+        while let Some(QueryValue(value)) = seq.next_element()? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(v.into())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SearchBody(pub Map<String, Value>);
+
+impl<'de> Deserialize<'de> for SearchBody {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct BodyVisitor;
+        impl<'de> Visitor<'de> for BodyVisitor {
+            type Value = SearchBody;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON search body")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<SearchBody, M::Error> {
+                read_query_map(map, true).map(SearchBody)
+            }
+        }
+        d.deserialize_map(BodyVisitor)
+    }
+}
+
+fn read_query_map<'de, M: MapAccess<'de>>(
+    mut map: M,
+    search_body: bool,
+) -> Result<Map<String, Value>, M::Error> {
+    let mut obj = Map::new();
+    while let Some(key) = map.next_key::<String>()? {
+        if search_body && !matches!(key.as_str(), "query" | "post_filter") {
+            obj.insert(key, map.next_value()?);
+            continue;
+        }
+        match obj.entry(key) {
+            Entry::Occupied(e) => {
+                return Err(M::Error::custom(format!(
+                    "duplicate query key '{}'",
+                    e.key()
+                )))
+            }
+            Entry::Vacant(e) => {
+                e.insert(map.next_value::<QueryValue>()?.0);
+            }
+        }
+    }
+    Ok(obj)
+}
 
 /// Keep invalid URL parameters in the same error envelope as invalid JSON.
 pub(super) struct EsQuery<T>(pub(super) T);

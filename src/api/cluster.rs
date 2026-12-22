@@ -8,6 +8,8 @@ use crate::api::{split_index_names, SharedState};
 use crate::engine::index::IndexStatus;
 use crate::error::Result;
 
+const BUILD_HASH: &str = env!("TANTIVY_SERVER_GIT_REVISION");
+
 pub async fn root(State(state): State<SharedState>) -> Json<Value> {
     Json(json!({
         "name": "tantivy-server",
@@ -16,7 +18,8 @@ pub async fn root(State(state): State<SharedState>) -> Json<Value> {
         "version": {
             "number": "8.13.0",
             "build_flavor": "tantivy-server",
-            "build_hash": state.version,
+            "build_hash": BUILD_HASH,
+            "server_version": state.version,
             "lucene_version": "tantivy-0.27"
         }
     }))
@@ -94,7 +97,8 @@ pub async fn nodes(State(state): State<SharedState>) -> Json<Value> {
         "nodes": {
             "local": {
                 "name": "tantivy-server",
-                "version": state.version
+                "version": state.version,
+                "build_hash": BUILD_HASH
             }
         }
     }))

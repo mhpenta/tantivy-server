@@ -21,6 +21,7 @@ use tantivy_server::metrics::Metrics;
 #[derive(Parser, Debug)]
 #[command(
     name = "tantivy-server",
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("TANTIVY_SERVER_GIT_REVISION"), ")"),
     about = "Single-node ES-compatible search server on Tantivy"
 )]
 struct Cli {
@@ -104,7 +105,7 @@ async fn serve(cfg: Config, listener: TcpListener, engine: Arc<Engine>) -> Resul
     }
 
     let router = build_router(state);
-    tracing::info!(%addr, "tantivy-server listening");
+    tracing::info!(%addr, revision = env!("TANTIVY_SERVER_GIT_REVISION"), "tantivy-server listening");
     let result = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
         .await;

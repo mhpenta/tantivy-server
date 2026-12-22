@@ -4,7 +4,8 @@ use tantivy::Term;
 use super::options::{IntervalOptions, Leaf, Proximity, Rule};
 use super::{IntervalLeafTerm, IntervalsQuery};
 use crate::engine::query::{
-    apply_boost, escape_regex, phrase_query, ClauseMode, CompileContext, HighlightSpec,
+    apply_boost, escape_regex, phrase_query, search_field, ClauseMode, CompileContext,
+    HighlightSpec,
 };
 use crate::engine::schema::analyze_terms;
 use crate::error::{AppError, Result};
@@ -17,7 +18,7 @@ impl IntervalOptions<'_> {
         ctx: CompileContext<'_>,
     ) -> Result<Box<dyn Query>> {
         let field = self.field;
-        let Some(spec) = ctx.schema.field_spec(field) else {
+        let Some(spec) = search_field(ctx.schema, field)? else {
             return Ok(Box::new(EmptyQuery));
         };
         let Some(handle) = ctx.schema.field_handle(field) else {

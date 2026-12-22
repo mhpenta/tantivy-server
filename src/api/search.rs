@@ -6,7 +6,7 @@ use serde_json::{json, Map, Value};
 mod response;
 use response::EsSearchResponse;
 
-use super::json::DefaultJson;
+use super::json::{DefaultJson, QueryValue, SearchBody};
 use crate::api::{split_index_names, SharedState};
 use crate::engine::{
     schema::parse_es_duration,
@@ -38,7 +38,7 @@ pub struct ScrollBody {
 pub async fn search_all(
     State(state): State<SharedState>,
     Query(params): Query<SearchQueryParams>,
-    DefaultJson(body): DefaultJson<Map<String, Value>>,
+    DefaultJson(SearchBody(body)): DefaultJson<SearchBody>,
 ) -> Result<Json<EsSearchResponse>> {
     let req = merge_search_body(params, body)?;
     let resp = state.engine.search(&[], req).await?;
@@ -50,7 +50,7 @@ pub async fn search_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
     Query(params): Query<SearchQueryParams>,
-    DefaultJson(body): DefaultJson<Map<String, Value>>,
+    DefaultJson(SearchBody(body)): DefaultJson<SearchBody>,
 ) -> Result<Json<EsSearchResponse>> {
     let names = split_index_names(&index);
     let req = merge_search_body(params, body)?;
@@ -157,7 +157,7 @@ fn clear_scroll_inner(
 
 #[derive(Default, Deserialize)]
 pub(super) struct CountRequest {
-    query: Option<Value>,
+    query: Option<QueryValue>,
 }
 
 #[derive(Deserialize)]
@@ -193,7 +193,10 @@ async fn execute_count(
     params: CountQueryParams,
     body: CountRequest,
 ) -> Result<Json<Value>> {
-    let query = params.q.map(query_string).or(body.query);
+    let query = params
+        .q
+        .map(query_string)
+        .or_else(|| body.query.map(|q| q.0));
     let result = state.engine.count(names, query.as_ref()).await?;
     let total = result.count;
     Ok(Json(json!({

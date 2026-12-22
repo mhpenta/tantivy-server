@@ -19,6 +19,318 @@ async fn remaining(app: &axum::Router) -> Vec<String> {
     ids(app, json!({"match_all":{}})).await
 }
 
+async fn tag_fixture() -> (TempDir, axum::Router, Arc<Engine>) {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    request_ok(
+        &app,
+        Method::PUT,
+        "/docs",
+        Some(json!({
+            "mappings":{"properties":{
+                "tag":{"type":"keyword"},
+                "title":{"type":"text","index":false}
+            }}
+        })),
+    )
+    .await;
+    let data = r#"{"index":{"_id":"a"}}
+{"tag":"Acme"}
+{"index":{"_id":"b"}}
+{"tag":"ACME"}
+{"index":{"_id":"c"}}
+{"tag":"Ac*me"}
+"#;
+    let (_, bulk) = send_raw(&app, Method::POST, "/docs/_bulk?refresh=true", data).await;
+    assert_eq!(bulk["errors"], false, "{bulk}");
+    (dir, app, engine)
+}
+
+async fn assert_selection(app: &axum::Router, query: Value, expected: &[&str]) {
+    assert_eq!(ids(app, query.clone()).await, expected, "{query}");
+    let count = request_ok(
+        app,
+        Method::POST,
+        "/docs/_count",
+        Some(json!({"query":query})),
+    )
+    .await;
+    assert_eq!(count["count"], expected.len(), "{query}");
+}
+
+async fn assert_invalid_text_clause(app: &axum::Router, clause: Value, reason: &str) {
+    for query in [
+        json!({"bool":{"must_not":clause}}),
+        json!({"bool":{"must":[clause]}}),
+        json!({"bool":{"filter":clause}}),
+        // An optional clause must be validated even when it cannot restrict the result.
+        json!({"bool":{"must":{"match_all":{}},"should":[clause]}}),
+        clause,
+    ] {
+        for route in [ES, V1, "/docs/_search", "/docs/_count"] {
+            let body = json!({"query":query});
+            let (status, error, _) = send_json(app, Method::POST, route, Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{route} {query} {error}");
+            assert_eq!(error["error"]["type"], "parsing_exception", "{error}");
+            assert!(
+                error["error"]["reason"].as_str().unwrap().contains(reason),
+                "{route} {query} {error}"
+            );
+            if matches!(route, ES | V1) {
+                request_ok(app, Method::POST, "/docs/_refresh", None).await;
+                assert_selection(app, json!({"match_all":{}}), &["a", "b", "c"]).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_display_only_fields_never_select_or_delete_documents() {
+    let (_dir, app, engine) = tag_fixture().await;
+    for clause in [
+        json!({"query_string":{"query":"Acme","fields":["title"]}}),
+        json!({"query_string":{"query":"Acme","default_field":"title"}}),
+        json!({"query_string":{"query":"title:Acme","default_field":"tag"}}),
+        json!({"multi_match":{"query":"Acme","fields":["title","tag"]}}),
+    ] {
+        assert_invalid_text_clause(&app, clause, "field [title] is not indexed").await;
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_query_strings_never_select_or_delete_documents() {
+    let (_dir, app, engine) = tag_fixture().await;
+    for options in [
+        json!({"query":12}),
+        json!({}),
+        json!({"query":null}),
+        json!({"query":false}),
+        json!({"query":["*"]}),
+        json!({"query":{"value":"*"}}),
+    ] {
+        assert_invalid_text_clause(&app, json!({"query_string":options}), "query_string.query")
+            .await;
+    }
+    for text in ["", "  ", "*", "*:*"] {
+        let clause = json!({"query_string":{"query":text,"default_operator":"bad"}});
+        assert_invalid_text_clause(&app, clause, "default_operator").await;
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn malformed_patterns_never_select_or_delete_documents() {
+    let (_dir, app, engine) = tag_fixture().await;
+    for options in [
+        json!({"value":"*","wildcard":"zzz"}),
+        json!({"wildcard":"zzz","value":"*"}),
+        json!({"wildcard":"*","value":"*"}),
+        json!({"wildcard":null,"value":"*"}),
+    ] {
+        assert_invalid_text_clause(
+            &app,
+            json!({"wildcard":{"tag":options}}),
+            "specify only one",
+        )
+        .await;
+    }
+    for kind in ["wildcard", "prefix"] {
+        for clause in [
+            json!({(kind):{"":"*"}}),
+            json!({(kind):{" \t ":{"value":"Ac"}}}),
+        ] {
+            assert_invalid_text_clause(&app, clause, "field name").await;
+        }
+        for (options, reason) in [
+            (json!({}), "value"),
+            (
+                json!({"value":"*","case_insensitiv":true}),
+                "case_insensitiv",
+            ),
+            (json!({"value":"*","rewrite":"scoring_boolean"}), "rewrite"),
+            (
+                json!({"value":"*","case_insensitive":"true"}),
+                "case_insensitive",
+            ),
+            (
+                json!({"value":"*","case_insensitive":null}),
+                "case_insensitive",
+            ),
+            (
+                json!({"value":"*","case_insensitive":1}),
+                "case_insensitive",
+            ),
+            (json!({"value":"*","boost":"2"}), "boost"),
+            (json!({"value":"*","boost":false}), "boost"),
+            (json!({"value":"*","boost":null}), "boost"),
+            (json!({"value":"*","boost":-1}), "boost"),
+            (json!({"value":"*","boost":1e100}), "boost"),
+            (json!({"value":"*","_name":[]}), "_name"),
+        ] {
+            assert_invalid_text_clause(&app, json!({(kind):{"tag":options}}), reason).await;
+        }
+        for bad in [
+            json!(null),
+            json!(1),
+            json!(true),
+            json!(["*"]),
+            json!({"pattern":"*"}),
+        ] {
+            let object = json!({(kind):{"tag":{"value":bad}}});
+            assert_invalid_text_clause(&app, object, "value").await;
+            if !bad.is_object() {
+                assert_invalid_text_clause(&app, json!({(kind):{"tag":bad}}), kind).await;
+            }
+            if kind == "wildcard" {
+                let alias = json!({"wildcard":{"tag":{"wildcard":bad}}});
+                assert_invalid_text_clause(&app, alias, "wildcard").await;
+            }
+        }
+    }
+    let alias = json!({"prefix":{"tag":{"value":"Ac","wildcard":"*"}}});
+    assert_invalid_text_clause(&app, alias, "wildcard").await;
+    let unmapped = json!({"wildcard":{"unmapped":{"wildcard":"*","bogus":true}}});
+    assert_invalid_text_clause(&app, unmapped, "bogus").await;
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn valid_text_queries_delete_exactly_the_search_and_count_matches() {
+    for (query, matched) in [
+        (json!({"query_string":{"query":""}}), vec![]),
+        (json!({"query_string":{"query":"  \t "}}), vec![]),
+        (json!({"query_string":{"query":"tag:Acme"}}), vec!["a"]),
+        (json!({"wildcard":{"tag":"Ac*"}}), vec!["a", "c"]),
+        (
+            json!({"bool":{"must":{"wildcard":{"tag":{"value":"AC?E"}}}}}),
+            vec!["b"],
+        ),
+        (
+            json!({"bool":{"filter":{"wildcard":{"tag":{"wildcard":"aC?e","case_insensitive":true}}}}}),
+            vec!["a", "b"],
+        ),
+        (
+            json!({"bool":{"should":[{"wildcard":{"tag":r"Ac\*me"}}]}}),
+            vec!["c"],
+        ),
+        (
+            json!({"bool":{"must_not":{"query_string":{"query":"tag:ACME"}}}}),
+            vec!["a", "c"],
+        ),
+        (
+            json!({"prefix":{"tag":{"value":"acm","case_insensitive":true}}}),
+            vec!["a", "b"],
+        ),
+        (json!({"prefix":{"tag":"Ac*"}}), vec!["c"]),
+    ] {
+        let survivors: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .filter(|id| !matched.contains(id))
+            .collect();
+        for route in [ES, V1] {
+            let (_dir, app, engine) = tag_fixture().await;
+            assert_selection(&app, query.clone(), &matched).await;
+            let result = request_ok(&app, Method::POST, route, Some(json!({"query":query}))).await;
+            assert_eq!(result["deleted"], matched.len(), "{route} {query}");
+            assert_selection(&app, json!({"match_all":{}}), &survivors).await;
+            engine.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn repeated_range_keys_are_rejected_before_json_can_overwrite_them() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    seed(&app, "docs").await;
+    for route in [ES, V1, "/docs/_search", "/docs/_count", "/v1/search"] {
+        // Use raw JSON because a Value would already have discarded the first upper bound.
+        let body = r#"{"query":{"bool":{"filter":[{"range":{"company_id":{"lte":1,"lte":3}}}]}}}"#;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(route)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{route} {error}");
+        assert_eq!(error["error"]["type"], "parsing_exception", "{error}");
+        let reason = error["error"]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("duplicate") && reason.contains("lte"),
+            "{error}"
+        );
+        request_ok(&app, Method::POST, "/docs/_refresh", None).await;
+        assert_eq!(remaining(&app).await, ["a", "b", "c"]);
+        let count = request_ok(&app, Method::POST, "/docs/_count", None).await;
+        assert_eq!(count["count"], 3);
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn malformed_ranges_never_reach_the_delete_writer() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    seed(&app, "docs").await;
+    let before = remaining(&app).await;
+    assert_eq!(before, ["a", "b", "c"]);
+
+    for (bounds, reason) in [
+        (json!({"gtee":3}), "gtee"),
+        (json!({"gte":1,"ltee":1}), "ltee"),
+        (json!({"gt":0,"format":"yyyy"}), "format"),
+        (json!({"time_zone":"+01:00"}), "time_zone"),
+        (json!({"relation":"WITHIN"}), "relation"),
+        (json!({"gte":1,"lt":[]}), "lt"),
+        (json!({"from":1.5}), "i64"),
+        (json!({"lte":"not-a-number"}), "i64"),
+        (json!({"from":null}), "from"),
+        (json!({"gte":1,"gt":2}), "gt"),
+        (json!({"to":1,"lte":3}), "to"),
+        (json!({"from":1,"include_lower":"false"}), "include_lower"),
+        (json!({"include_upper":true}), "include_upper"),
+        (json!({"gte":1,"boost":-1}), "boost"),
+        (json!({"gte":1,"_name":{}}), "_name"),
+    ] {
+        let range = json!({"range":{"company_id":bounds}});
+        let nested = json!({"bool":{"must":{"match_all":{}},"should":[
+            {"bool":{"filter":[range]}}
+        ]}});
+        let excluded = json!({"bool":{"must_not":range}});
+        for query in [range, nested, excluded] {
+            for route in [ES, V1, "/docs/_search"] {
+                let body = json!({"query":query});
+                let (status, error, _) = send_json(&app, Method::POST, route, Some(body)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{route} {query} {error}");
+                assert_eq!(error["error"]["type"], "parsing_exception", "{error}");
+                assert!(
+                    error["error"]["reason"].as_str().unwrap().contains(reason),
+                    "{query} {error}"
+                );
+                if route != "/docs/_search" {
+                    request_ok(&app, Method::POST, "/docs/_refresh", None).await;
+                    assert_eq!(remaining(&app).await, before, "{route} {query}");
+                    let count = request_ok(&app, Method::POST, "/docs/_count", None).await;
+                    assert_eq!(count["count"], before.len(), "{route} {query}");
+                }
+            }
+        }
+    }
+    // A valid, exclusive legacy bound must delete only the selected document.
+    let body = json!({"query":{"range":{"company_id":{
+        "include_lower":false,"from":1,"to":3,"include_upper":false
+    }}}});
+    let response = request_ok(&app, Method::POST, ES, Some(body)).await;
+    assert_eq!(response["deleted"], 1);
+    assert_eq!(remaining(&app).await, ["a", "c"]);
+    engine.shutdown().await;
+}
+
 #[tokio::test]
 async fn scored_deletes_remove_exactly_the_search_matches() {
     let scored = json!({"function_score":{"query":{"match":{"body":"risk"}},"min_score":0.6}});

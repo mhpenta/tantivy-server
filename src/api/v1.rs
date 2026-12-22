@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::bulk::record_bulk_operation;
 use super::document::{DeleteByQuery, DeleteParams};
-use super::json::{AppJson, DefaultJson, EsQuery};
+use super::json::{AppJson, DefaultJson, EsQuery, SearchBody};
 use crate::api::{write_result_label, SharedState};
 use crate::engine::index::{BulkAction, BulkItemResult, IndexInfo, IndexStatus};
 use crate::engine::writer::RefreshPolicy;
@@ -323,7 +323,7 @@ pub(super) struct V1Search {
     #[serde(default)]
     indexes: Vec<String>,
     #[serde(flatten)]
-    body: serde_json::Map<String, Value>,
+    body: SearchBody,
 }
 
 #[derive(Serialize)]
@@ -399,7 +399,7 @@ pub async fn search(
     State(state): State<SharedState>,
     DefaultJson(req): DefaultJson<V1Search>,
 ) -> Result<Json<V1SearchResponse>> {
-    let request = SearchRequest::from_body(Value::Object(req.body))?;
+    let request = SearchRequest::from_body(Value::Object(req.body.0))?;
     let response = state.engine.search(&req.indexes, request).await?;
     state.metrics.record_search(&req.indexes);
     Ok(Json(response.into()))

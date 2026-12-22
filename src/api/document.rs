@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::bulk::{record_bulk_operation, EsBulkItem};
-use super::json::{EsJson, EsQuery};
+use super::json::{EsJson, EsQuery, QueryValue};
 use crate::api::{write_result_label, SharedState};
 use crate::engine::writer::RefreshPolicy;
 use crate::engine::{
@@ -334,7 +334,7 @@ fn parse_bulk(body: Bytes, default_index: Option<String>) -> Result<BulkRequest>
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DeleteByQuery {
-    query: Value,
+    query: QueryValue,
     // Only omission means unlimited. In particular, reject explicit JSON null.
     #[serde(default, deserialize_with = "parse_delete_limit")]
     max_docs: Option<NonZeroU64>,
@@ -371,7 +371,7 @@ impl DeleteByQuery {
         engine
             .delete_by_query_with_limit(
                 index,
-                &self.query,
+                &self.query.0,
                 params.max_docs.or(self.max_docs),
                 refresh,
             )

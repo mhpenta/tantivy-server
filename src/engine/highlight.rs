@@ -1,5 +1,7 @@
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::str::FromStr;
 use std::sync::OnceLock;
 
@@ -17,6 +19,7 @@ use crate::error::{AppError, Result};
 // 1 gives Quickwit's 1 / (1 + df). Lower toward 0 to soften the preference
 // for rare words without changing document scores or the set of matches.
 const RARITY_EXPONENT: f64 = 1.0;
+const DEFAULT_NUMBER_OF_FRAGMENTS: usize = 5;
 
 type TermWeights = BTreeMap<String, f64>;
 pub(super) type HighlightWeights = BTreeMap<String, OnceLock<TermWeights>>;
@@ -249,7 +252,7 @@ impl HighlightRequest {
                     number_of_fragments: opts
                         .number_of_fragments
                         .or(defaults.number_of_fragments)
-                        .unwrap_or(3)
+                        .unwrap_or(DEFAULT_NUMBER_OF_FRAGMENTS)
                         .clamp(1, 20),
                     boundary_scanner: match opts.boundary_scanner {
                         Some(s) => s.parse()?,
@@ -329,12 +332,28 @@ struct TokenMatch {
     phrase_end: usize,
 }
 
-struct Fragment {
+struct Fragment<'a> {
     start: usize,
     end: usize,
+    hits: Range<usize>,
+    terms: Vec<&'a str>,
     coverage: f64,
     exact_phrases: usize,
-    count: usize,
+    // Only these two values change as we select other fragments.
+    new_coverage: f64,
+    repeats_hit: bool,
+}
+
+impl Fragment<'_> {
+    fn priority(&self, other: &Self) -> Ordering {
+        self.new_coverage
+            .total_cmp(&other.new_coverage)
+            .then_with(|| other.repeats_hit.cmp(&self.repeats_hit))
+            .then_with(|| self.coverage.total_cmp(&other.coverage))
+            .then_with(|| self.exact_phrases.cmp(&other.exact_phrases))
+            .then_with(|| self.hits.len().cmp(&other.hits.len()))
+            .then_with(|| other.start.cmp(&self.start))
+    }
 }
 
 struct TokSpan {
@@ -381,7 +400,7 @@ fn highlight_text(
         .and_then(|fields| fields.get(field))
         .and_then(OnceLock::get)
         .filter(|w| !w.is_empty());
-    let matched_term = |word: &str| weights?.get_key_value(word).map(|(term, _)| term.as_str());
+    let standalone = |word: &str| matching_term(word, field_terms, field_prefixes, field_wildcards);
     let mut matches = Vec::new();
     let mut tok = Uax29Tokenizer;
 
@@ -402,32 +421,31 @@ fn highlight_text(
         }
         let mut marked = vec![TokenMatch::default(); tokens.len()];
 
-        // 1. Standalone terms, prefixes, and wildcards (e.g. from non-phrase clauses in a bool/OR query).
-        if field_terms.is_some() || field_prefixes.is_some() || field_wildcards.is_some() {
-            for (idx, tk) in tokens.iter().enumerate() {
-                if is_matched_word(&tk.lower, field_terms, field_prefixes, field_wildcards) {
-                    marked[idx].matched = true;
-                }
-            }
-        }
-
-        // 2. Ordered phrases (with optional slop / final prefix).
         for phrase in phrases {
             mark_phrase_matches(&tokens, phrase, &mut marked);
         }
 
-        for (idx, mark) in marked.into_iter().enumerate() {
-            if mark.matched {
+        for (token, mark) in tokens.iter().zip(marked) {
+            let term = standalone(&token.lower);
+            if mark.matched || term.is_some() {
                 matches.push(Span {
-                    start: tokens[idx].start,
-                    end: tokens[idx].end,
-                    term: matched_term(&tokens[idx].lower),
+                    start: token.start,
+                    end: token.end,
+                    term: term.or_else(|| {
+                        weights?
+                            .get_key_value(&token.lower)
+                            .map(|(t, _)| t.as_str())
+                    }),
                     phrase_end: mark.phrase_end,
                 });
             }
         }
     } else {
         // Fast streaming path when no phrase matchers exist for this field.
+        // A single literal needs only occurrence counts.
+        let track_terms = field_prefixes.is_some()
+            || field_wildcards.is_some()
+            || field_terms.is_some_and(|terms| terms.len() > 1);
         let mut stream = tok.token_stream(text);
         while stream.advance() {
             let t = stream.token();
@@ -440,83 +458,113 @@ fn highlight_text(
             } else {
                 Cow::Owned(t.text.to_lowercase())
             };
-            if is_matched_word(&word, field_terms, field_prefixes, field_wildcards) {
+            if let Some(term) = standalone(&word) {
                 matches.push(Span {
                     start: t.offset_from,
                     end: t.offset_to,
-                    term: matched_term(&word),
+                    term: track_terms.then_some(term),
                     phrase_end: 0,
                 });
             }
         }
     }
 
-    if matches.is_empty() {
-        return Vec::new();
-    }
-
-    // Count each distinct term once. Repeated mentions break ties instead of
-    // drowning out a passage that covers more of the query.
-    let mut windows = Vec::new();
-    let mut distinct = BTreeSet::new();
-    let mut i = 0usize;
-    while i < matches.len() {
-        let anchor = &matches[i];
-        let half = cfg.fragment_size / 2;
-        let raw_start = floor_char_boundary(text, anchor.start.saturating_sub(half));
-        let raw_end = ceil_char_boundary(text, (raw_start + cfg.fragment_size).min(text.len()));
-
-        let (win_start, win_end) = snap_boundaries(text, raw_start, raw_end, cfg);
-
-        distinct.clear();
-        let mut window = Fragment {
-            start: win_start,
-            end: win_end,
-            coverage: 0.0,
-            exact_phrases: 0,
-            count: 0,
-        };
-        let mut j = i;
-        while j < matches.len() && matches[j].start < win_end {
-            let hit = &matches[j];
-            if hit.start >= win_start && hit.end <= win_end {
-                window.count += 1;
-                if let Some(term) = hit.term {
-                    distinct.insert(term);
-                }
-                if hit.phrase_end != 0 && hit.phrase_end <= win_end {
-                    window.exact_phrases += 1;
-                }
-            }
-            j += 1;
-        }
-        if let Some(weights) = weights {
-            // Sorted summation keeps ties independent of word order.
-            window.coverage = distinct.iter().map(|term| weights[*term]).sum();
-        }
-        windows.push(window);
-        i = j.max(i + 1);
-    }
-
-    windows.sort_by(|a, b| {
-        b.coverage
-            .total_cmp(&a.coverage)
-            .then_with(|| b.exact_phrases.cmp(&a.exact_phrases))
-            .then_with(|| b.count.cmp(&a.count))
-            .then_with(|| a.start.cmp(&b.start))
-    });
-    windows.truncate(cfg.number_of_fragments);
-    windows.sort_by_key(|w| w.start);
-
-    let mut fragments = Vec::with_capacity(windows.len());
-    for window in windows {
-        let frag = render_fragment(text, window.start, window.end, &matches, cfg);
+    let candidates = fragment_candidates(text, &matches, cfg, weights);
+    let selected = select_fragments(candidates, cfg.number_of_fragments, weights);
+    let mut fragments = Vec::with_capacity(selected.len());
+    for window in selected {
+        let frag = render_fragment(text, window.start, window.end, &matches[window.hits], cfg);
         let trimmed = frag.trim();
         if !trimmed.is_empty() {
             fragments.push(trimmed.to_string());
         }
     }
     fragments
+}
+
+fn fragment_candidates<'a>(
+    text: &str,
+    matches: &[Span<'a>],
+    cfg: &HighlightFieldConfig,
+    weights: Option<&TermWeights>,
+) -> Vec<Fragment<'a>> {
+    let mut windows = Vec::new();
+    let mut next = 0;
+    while let Some(anchor) = matches.get(next) {
+        let half = cfg.fragment_size / 2;
+        let raw_start = floor_char_boundary(text, anchor.start.saturating_sub(half));
+        let raw_end = ceil_char_boundary(text, (raw_start + cfg.fragment_size).min(text.len()));
+        let (start, end) = snap_boundaries(text, raw_start, raw_end, cfg);
+
+        // The anchor advances past the previous window, but the new window can
+        // reach back into it. Score and render the same slice of matches.
+        let first = matches.partition_point(|m| m.end <= start);
+        let past = matches.partition_point(|m| m.start < end);
+        let visible = &matches[first..past];
+        next = past.max(next + 1);
+
+        // Sum once per distinct word in a deterministic order.
+        let mut terms: Vec<_> = visible.iter().filter_map(|m| m.term).collect();
+        terms.sort_unstable();
+        terms.dedup();
+        let coverage = weights.map_or(0.0, |w| terms.iter().map(|term| w[*term]).sum());
+        let exact_phrases = visible
+            .iter()
+            .filter(|m| m.start >= start && m.phrase_end != 0 && m.phrase_end <= end)
+            .count();
+        windows.push(Fragment {
+            start,
+            end,
+            hits: first..past,
+            terms,
+            coverage,
+            exact_phrases,
+            new_coverage: coverage,
+            repeats_hit: false,
+        });
+    }
+    windows
+}
+
+fn select_fragments<'a>(
+    mut candidates: Vec<Fragment<'a>>,
+    limit: usize,
+    weights: Option<&TermWeights>,
+) -> Vec<Fragment<'a>> {
+    // Candidates are already in reading order when they all fit.
+    if candidates.len() <= limit {
+        return candidates;
+    }
+
+    let mut selected = Vec::with_capacity(limit);
+    let mut covered = BTreeSet::new();
+    while selected.len() < limit {
+        let (best, _) = candidates
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.priority(b))
+            .expect("more candidates than requested fragments");
+        let winner = candidates.swap_remove(best);
+        if selected.len() + 1 < limit {
+            covered.extend(winner.terms.iter().copied());
+            for candidate in &mut candidates {
+                // Shared context is fine. Prefer a different occurrence of a word.
+                candidate.repeats_hit |= candidate.hits.start < winner.hits.end
+                    && winner.hits.start < candidate.hits.end;
+                // Patterns have no document frequency. Count an unseen pattern once.
+                candidate.new_coverage = candidate
+                    .terms
+                    .iter()
+                    .copied()
+                    .filter(|term| !covered.contains(term))
+                    .map(|term| weights.map_or(1.0, |w| w[term]))
+                    .sum();
+            }
+        }
+        selected.push(winner);
+    }
+    selected.sort_by_key(|w| w.start);
+    selected
 }
 
 fn mark_phrase_matches(tokens: &[TokSpan], phrase: &HighlightPhrase, marked: &mut [TokenMatch]) {
@@ -654,32 +702,22 @@ fn mark_phrase_matches(tokens: &[TokSpan], phrase: &HighlightPhrase, marked: &mu
     }
 }
 
-fn is_matched_word(
+// Return the query term, so different expansions of a prefix count together.
+fn matching_term<'a>(
     word: &str,
-    terms: Option<&std::collections::HashSet<String>>,
-    prefixes: Option<&Vec<String>>,
-    wildcards: Option<&Vec<String>>,
-) -> bool {
-    if let Some(ts) = terms {
-        if ts.contains(word) {
-            return true;
-        }
-    }
-    if let Some(ps) = prefixes {
-        if ps.iter().any(|p| word.starts_with(p.as_str())) {
-            return true;
-        }
-    }
-    if let Some(ws) = wildcards {
-        if ws.iter().any(|pat| wildcard_matches(pat, word)) {
-            return true;
-        }
-    }
-    false
+    terms: Option<&'a std::collections::HashSet<String>>,
+    prefixes: Option<&'a Vec<String>>,
+    wildcards: Option<&'a Vec<String>>,
+) -> Option<&'a str> {
+    terms
+        .and_then(|terms| terms.get(word))
+        .or_else(|| prefixes?.iter().find(|p| word.starts_with(p.as_str())))
+        .or_else(|| wildcards?.iter().find(|p| wildcard_matches(p, word)))
+        .map(String::as_str)
 }
 
 /// Glob wildcard matcher (`*` matches 0+ chars, `?` matches 1 char) for highlight spans.
-fn wildcard_matches(mut pattern: &str, mut text: &str) -> bool {
+pub(super) fn wildcard_matches(mut pattern: &str, mut text: &str) -> bool {
     // Both cursors always point at Unicode scalar boundaries. After a '*'
     // retry the suffix with one more character consumed by that star.
     let mut star = None;
@@ -817,12 +855,6 @@ fn render_fragment(
     let mut out = String::with_capacity(win_end - win_start + 32);
     let mut cursor = win_start;
     for m in matches {
-        if m.end <= win_start {
-            continue;
-        }
-        if m.start >= win_end {
-            break;
-        }
         let s = m.start.max(win_start);
         let e = m.end.min(win_end);
         if s > cursor {
@@ -887,6 +919,66 @@ mod tests {
         assert!(" word ".parse::<BoundaryScanner>().is_err());
         assert!("none".parse::<BoundaryScanner>().is_err());
         Ok(())
+    }
+
+    #[test]
+    fn omitted_limit_returns_up_to_five_fragments() {
+        let mut spec = HighlightSpec::default();
+        spec.add_term("body", "revenue".into());
+        let req = HighlightRequest::from_es_value(&json!({
+            "fields": {"body": {"fragment_size": 40}}
+        }))
+        .unwrap();
+        let text = format!("revenue {}", "neutral ".repeat(10)).repeat(7);
+        let result = req.highlight_source(&json!({"body": text}), &spec).unwrap();
+        assert_eq!(result["body"].len(), 5);
+    }
+
+    #[test]
+    fn two_expansions_of_one_prefix_leave_room_for_another_term() {
+        let mut spec = HighlightSpec::default();
+        spec.add_prefix("body", "restructur".into());
+        spec.add_term("body", "revenue".into());
+        let gap = "neutral ".repeat(10);
+        let text = format!("Restructured twice. {gap} Restructuring costs. {gap} Revenue grew.");
+        let req = HighlightRequest::from_es_value(&json!({
+            "fields":{"body":{"fragment_size":48,"number_of_fragments":2}}
+        }))
+        .unwrap();
+        let result = req.highlight_source(&json!({"body":text}), &spec).unwrap();
+        assert!(result["body"][0].contains("<em>Restructured</em>"));
+        assert!(result["body"][1].contains("<em>Revenue</em>"));
+    }
+
+    #[test]
+    fn overlapping_windows_score_all_visible_hits_and_prefer_fresh_occurrences() {
+        let mut spec = HighlightSpec::default();
+        spec.add_term("body", "red".into());
+        // The first window covers hits at 0 and 30. The second covers 30, 44
+        // and 56, so it wins even though only two of those hits are new.
+        let text = format!(
+            "red {}red {}red {}red {}last red",
+            "x ".repeat(13),
+            "x ".repeat(5),
+            "x ".repeat(4),
+            "x ".repeat(30)
+        );
+        let highlight = |limit| {
+            let req = HighlightRequest::from_es_value(&json!({
+                "fields":{"body":{"fragment_size":40,"number_of_fragments":limit}}
+            }))
+            .unwrap();
+            req.highlight_source(&json!({"body":text}), &spec)
+                .unwrap()
+                .remove("body")
+                .unwrap()
+        };
+        let best = highlight(1);
+        assert_eq!(best[0].matches("<em>red</em>").count(), 3);
+        let two = highlight(2);
+        assert_eq!(two[0], best[0]);
+        assert!(two[1].contains("last <em>red</em>"));
+        assert_eq!(highlight(3).len(), 3);
     }
 
     #[test]
