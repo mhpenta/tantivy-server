@@ -1,6 +1,7 @@
 mod boolean;
 mod clause;
 pub mod fast_range;
+mod fast_range_filter;
 pub mod function_score;
 pub mod intervals;
 pub mod inverted_range;
@@ -9,6 +10,7 @@ mod named;
 mod options;
 pub mod phrase_prefix;
 mod post_filter;
+mod pruning_phrase;
 pub mod query_string;
 mod range;
 pub mod seek_union;
@@ -684,6 +686,8 @@ fn phrase_query(
         query.set_max_expansions(limit);
         query.set_slop(slop);
         Box::new(query)
+    } else if slop == 0 && terms.len() >= 2 {
+        Box::new(pruning_phrase::PruningPhraseQuery::new_with_offset(terms))
     } else {
         Box::new(PhraseQuery::new_with_offset_and_slop(terms, slop))
     }

@@ -68,6 +68,18 @@ impl CachedFastFieldRangeQuery {
             fast_field_cache,
         }
     }
+
+    pub(super) fn field_name(&self) -> &str {
+        &self.field_name
+    }
+
+    pub(super) fn bounds(&self) -> &CachedRangeBounds {
+        &self.bounds
+    }
+
+    pub(super) fn fast_field_cache(&self) -> &Arc<FastFieldCache> {
+        &self.fast_field_cache
+    }
 }
 
 impl Query for CachedFastFieldRangeQuery {
@@ -215,7 +227,7 @@ fn make_all_scorer_danger(
     (res, scorer)
 }
 
-fn bound_to_inclusive_range<T: MonotonicallyMappableToU64 + PartialOrd + Copy>(
+pub(super) fn bound_to_inclusive_range<T: MonotonicallyMappableToU64 + PartialOrd + Copy>(
     lower: Bound<T>,
     upper: Bound<T>,
     col_min: T,
@@ -352,10 +364,14 @@ impl VecCursor {
 
 struct LazyRangeDocSet<T> {
     value_range: RangeInclusive<T>,
+    start_u64: u64,
+    end_u64: u64,
+    is_full: bool,
     column: Column<T>,
     next_fetch_start: u32,
     fetch_horizon: u32,
     loaded_docs: VecCursor,
+    danger_doc: Option<DocId>,
     last_seek_pos_opt: Option<u32>,
 }
 
@@ -363,12 +379,19 @@ impl<T: MonotonicallyMappableToU64 + PartialOrd + Copy + fmt::Debug + Send + Syn
     LazyRangeDocSet<T>
 {
     fn new_unpositioned(value_range: RangeInclusive<T>, column: Column<T>) -> Self {
+        let start_u64 = value_range.start().to_u64();
+        let end_u64 = value_range.end().to_u64();
+        let is_full = column.get_cardinality() == Cardinality::Full;
         Self {
             value_range,
+            start_u64,
+            end_u64,
+            is_full,
             column,
             next_fetch_start: 0,
             fetch_horizon: DEFAULT_FETCH_HORIZON,
             loaded_docs: VecCursor::new(),
+            danger_doc: None,
             last_seek_pos_opt: None,
         }
     }
@@ -377,6 +400,19 @@ impl<T: MonotonicallyMappableToU64 + PartialOrd + Copy + fmt::Debug + Send + Syn
         let mut ds = Self::new_unpositioned(value_range, column);
         ds.fetch_block();
         ds
+    }
+
+    #[inline]
+    fn matches_doc(&self, doc: DocId) -> bool {
+        if self.is_full {
+            let u = self.column.values.get_val(doc).to_u64();
+            u >= self.start_u64 && u <= self.end_u64
+        } else {
+            self.column.values_for_doc(doc).any(|v| {
+                let u = v.to_u64();
+                u >= self.start_u64 && u <= self.end_u64
+            })
+        }
     }
 
     #[inline]
@@ -438,6 +474,11 @@ impl<T: MonotonicallyMappableToU64 + PartialOrd + Copy + fmt::Debug + Send + Syn
 {
     #[inline]
     fn advance(&mut self) -> DocId {
+        if self.danger_doc.take().is_some() {
+            self.loaded_docs.get_cleared_data();
+            self.fetch_block();
+            return self.loaded_docs.current().unwrap_or(TERMINATED);
+        }
         if let Some(doc_id) = self.loaded_docs.next() {
             return doc_id;
         }
@@ -447,6 +488,9 @@ impl<T: MonotonicallyMappableToU64 + PartialOrd + Copy + fmt::Debug + Send + Syn
 
     #[inline]
     fn doc(&self) -> DocId {
+        if let Some(doc) = self.danger_doc {
+            return doc;
+        }
         self.loaded_docs.current().unwrap_or(TERMINATED)
     }
 
@@ -455,6 +499,7 @@ impl<T: MonotonicallyMappableToU64 + PartialOrd + Copy + fmt::Debug + Send + Syn
         if cur >= target {
             return cur;
         }
+        self.danger_doc = None;
         if target >= self.column.num_docs() {
             self.loaded_docs.get_cleared_data();
             self.next_fetch_start = TERMINATED;
@@ -481,6 +526,7 @@ impl<T: MonotonicallyMappableToU64 + PartialOrd + Copy + fmt::Debug + Send + Syn
     #[inline]
     fn seek_danger(&mut self, target: DocId) -> SeekDangerResult {
         if target >= self.column.num_docs() {
+            self.danger_doc = None;
             return SeekDangerResult::SeekLowerBound(TERMINATED);
         }
         if self.is_last_seek_distance_large(target) {
@@ -488,18 +534,12 @@ impl<T: MonotonicallyMappableToU64 + PartialOrd + Copy + fmt::Debug + Send + Syn
         }
         self.last_seek_pos_opt = Some(target);
 
-        let start_u64 = self.value_range.start().to_u64();
-        let end_u64 = self.value_range.end().to_u64();
-        let is_match = self.column.values_for_doc(target).any(|v| {
-            let u = v.to_u64();
-            u >= start_u64 && u <= end_u64
-        });
-        if is_match {
-            let buf = self.loaded_docs.get_cleared_data();
-            buf.push(target);
+        if self.matches_doc(target) {
+            self.danger_doc = Some(target);
             self.next_fetch_start = target + 1;
             SeekDangerResult::Found
         } else {
+            self.danger_doc = None;
             SeekDangerResult::SeekLowerBound(target + 1)
         }
     }

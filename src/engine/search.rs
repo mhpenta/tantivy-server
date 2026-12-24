@@ -21,6 +21,7 @@ use crate::engine::query::{CompiledQuery, HighlightSpec};
 use crate::engine::schema::{CompiledSchema, FieldKind, FIELD_ID};
 use crate::error::{AppError, Result};
 
+mod fast_sort;
 mod source;
 pub use source::SourceFilter;
 
@@ -846,12 +847,56 @@ pub(super) fn execute_single_index_hits(
         });
     }
 
-    // General path: explicit sort, multi-field sort, `track_scores`, and/or `search_after`.
-    // Uses a Tantivy `Collector` with lazy cached fast-field opening, SIMD block-at-a-time
-    // `for_each_no_score` when scoring is disabled, and a bounded per-segment top-K heap.
+    // Fast path: single-field `i64` / `date` sort without scoring or `search_after`.
+    // Uses 64-doc batch fast-field lookups, raw monotonic `u64` comparisons, and
+    // cross-segment `AtomicU64` threshold pruning.
     let expose_score = track_scores || SortSpec::includes_score(sort_specs);
     let compute_score = expose_score || force_scoring_for_filter;
     let limit = from + size;
+
+    if !compute_score && search_after.is_none() {
+        if let Some(fast_collector) = fast_sort::FastNumericSortCollector::try_new(
+            sort_specs,
+            limit,
+            track_total_hits,
+            fast_field_cache.cloned(),
+        ) {
+            let t_search = Instant::now();
+            let (candidates, total_matches) =
+                run_search_with_executor(searcher, query, &fast_collector, executor)?;
+            let search_ms = t_search.elapsed().as_millis() as u64;
+
+            let total = if track_total_hits {
+                total_matches
+            } else {
+                candidates.len() as u64
+            };
+            let t_hydrate = Instant::now();
+            let mut hits = Vec::with_capacity(size.min(candidates.len()));
+            for cand in candidates.into_iter().skip(from).take(size) {
+                let sort_out = if has_explicit_sort {
+                    Some(cand.keys.into_vec())
+                } else {
+                    None
+                };
+                hits.push(hydrate_hit(ctx.hit, cand.addr, None, sort_out, None, None)?);
+            }
+            let hydrate_ms = t_hydrate.elapsed().as_millis() as u64;
+            return Ok(HitResult {
+                hits,
+                total,
+                max_score: None,
+                timings: HitPhaseTimings {
+                    search_ms,
+                    hydrate_ms,
+                },
+            });
+        }
+    }
+
+    // General path: explicit sort, multi-field sort, `track_scores`, and/or `search_after`.
+    // Uses a Tantivy `Collector` with lazy cached fast-field opening, SIMD block-at-a-time
+    // `for_each_no_score` when scoring is disabled, and a bounded per-segment top-K heap.
 
     let collector = SortedTopDocsCollector {
         limit,

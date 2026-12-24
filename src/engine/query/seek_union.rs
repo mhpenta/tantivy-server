@@ -1,6 +1,6 @@
 use tantivy::query::{
-    AllScorer, ConstScorer, EmptyScorer, EnableScoring, Explanation, Query, Scorer, TermQuery,
-    Weight,
+    AllScorer, BooleanQuery, ConstScorer, EmptyScorer, EnableScoring, Explanation, Query, Scorer,
+    TermQuery, Weight,
 };
 use tantivy::schema::IndexRecordOption;
 use tantivy::{
@@ -29,6 +29,18 @@ impl SeekableTermUnionQuery {
             .map(|(term, option)| TermQuery::new(term, option))
             .collect();
         Self { queries }
+    }
+
+    /// Converts back into a native Tantivy `BooleanQuery` union when this query is no
+    /// longer inside an inverted-index conjunction, restoring Block-Max WAND pruning
+    /// (`for_each_pruning`) and SIMD `BufferedUnionScorer` (`for_each` / `for_each_no_score`).
+    pub(crate) fn into_boolean_query(self) -> BooleanQuery {
+        BooleanQuery::union(
+            self.queries
+                .into_iter()
+                .map(|q| Box::new(q) as Box<dyn Query>)
+                .collect(),
+        )
     }
 }
 
