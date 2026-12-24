@@ -292,6 +292,37 @@ pub(super) struct BatchResult {
     pub(super) stored_addrs: Vec<Vec<DocAddress>>,
 }
 
+/// Build a single-shard [`MultiFastAggCollector`] for standalone or fused execution.
+pub(super) fn build_collector(
+    aggs: &[(&str, FastAggSpec<'_>)],
+    ctx: AggContext<'_>,
+    multi_shard: bool,
+    capture_addrs_limit: Option<usize>,
+) -> MultiFastAggCollector {
+    MultiFastAggCollector {
+        specs: aggs.iter().map(|(_, s)| CollectorSpec::from(*s)).collect(),
+        force_scoring: ctx.force_scoring,
+        fast_field_cache: ctx.fast_field_cache.cloned(),
+        decode_str_cardinality: multi_shard || ctx.searcher.segment_readers().len() > 1,
+        capture_addrs_limit,
+    }
+}
+
+/// Format a single-shard [`MultiFastAggFruit`] into the Elasticsearch response map.
+pub(super) fn finish_single_shard(
+    aggs: &[(&str, FastAggSpec<'_>)],
+    ctx: AggContext<'_>,
+    fruit: MultiFastAggFruit,
+    capture_addrs: bool,
+) -> Result<BatchResult> {
+    let shard_addrs = if capture_addrs {
+        vec![fruit.addrs]
+    } else {
+        Vec::new()
+    };
+    finish_slots(aggs, &[ctx], fruit.slots, fruit.total_matches, shard_addrs)
+}
+
 /// Execute all batched fast aggregations (and optionally capture `DocAddress`es for
 /// stored-source fallback aggregations) in a single search pass per shard.
 pub(super) fn execute(
@@ -309,13 +340,7 @@ pub(super) fn execute(
     });
 
     for ctx in shards {
-        let collector = MultiFastAggCollector {
-            specs: aggs.iter().map(|(_, s)| CollectorSpec::from(*s)).collect(),
-            force_scoring: ctx.force_scoring,
-            fast_field_cache: ctx.fast_field_cache.cloned(),
-            decode_str_cardinality: multi_shard || ctx.searcher.segment_readers().len() > 1,
-            capture_addrs_limit,
-        };
+        let collector = build_collector(aggs, *ctx, multi_shard, capture_addrs_limit);
         let fruit = run_search_with_executor(ctx.searcher, ctx.query, &collector, ctx.executor)?;
         total_matches += fruit.total_matches;
         if capture_addrs_limit.is_some() {
@@ -324,6 +349,16 @@ pub(super) fn execute(
         merge_slot_vecs(&mut merged, fruit.slots);
     }
 
+    finish_slots(aggs, shards, merged, total_matches, shard_addrs)
+}
+
+fn finish_slots(
+    aggs: &[(&str, FastAggSpec<'_>)],
+    shards: &[AggContext<'_>],
+    merged: Vec<MergedSlot>,
+    total_matches: u64,
+    shard_addrs: Vec<Vec<DocAddress>>,
+) -> Result<BatchResult> {
     let mut out = Map::with_capacity(aggs.len());
     let term_query =
         |term| Ok(Box::new(TermQuery::new(term, IndexRecordOption::Basic)) as Box<dyn Query>);
@@ -588,13 +623,13 @@ fn merge_slot_vecs(acc: &mut [MergedSlot], next: Vec<MergedSlot>) {
     }
 }
 
-struct MultiFastAggFruit {
+pub(super) struct MultiFastAggFruit {
     slots: Vec<MergedSlot>,
     total_matches: u64,
     addrs: Vec<DocAddress>,
 }
 
-struct MultiFastAggCollector {
+pub(super) struct MultiFastAggCollector {
     specs: Vec<CollectorSpec>,
     force_scoring: bool,
     fast_field_cache: Option<Arc<FastFieldCache>>,
@@ -897,12 +932,16 @@ impl SegmentSlot {
     }
 }
 
-struct MultiFastAggSegmentCollector {
+const DOC_BUF_LEN: usize = 64;
+
+pub(super) struct MultiFastAggSegmentCollector {
     seg_ord: SegmentOrdinal,
     slots: Vec<SegmentSlot>,
     total_matches: u64,
     addrs: Vec<DocAddress>,
     capture_addrs_limit: Option<usize>,
+    doc_buf: [DocId; DOC_BUF_LEN],
+    doc_buf_len: usize,
 }
 
 impl Collector for MultiFastAggCollector {
@@ -932,6 +971,8 @@ impl Collector for MultiFastAggCollector {
             total_matches: 0,
             addrs: Vec::new(),
             capture_addrs_limit: self.capture_addrs_limit,
+            doc_buf: [0; DOC_BUF_LEN],
+            doc_buf_len: 0,
         })
     }
 
@@ -975,16 +1016,20 @@ impl Collector for MultiFastAggCollector {
     }
 }
 
-impl SegmentCollector for MultiFastAggSegmentCollector {
-    type Fruit = tantivy::Result<MultiFastAggFruit>;
-
+impl MultiFastAggSegmentCollector {
     #[inline]
-    fn collect(&mut self, doc: DocId, _score: Score) {
-        self.collect_block(std::slice::from_ref(&doc));
+    fn flush_doc_buf(&mut self) {
+        let len = self.doc_buf_len;
+        if len == 0 {
+            return;
+        }
+        self.doc_buf_len = 0;
+        let buf = self.doc_buf;
+        self.collect_slice(&buf[..len]);
     }
 
     #[inline]
-    fn collect_block(&mut self, docs: &[DocId]) {
+    fn collect_slice(&mut self, docs: &[DocId]) {
         if docs.is_empty() {
             return;
         }
@@ -1001,8 +1046,30 @@ impl SegmentCollector for MultiFastAggSegmentCollector {
             slot.collect_block(docs);
         }
     }
+}
 
-    fn harvest(self) -> Self::Fruit {
+impl SegmentCollector for MultiFastAggSegmentCollector {
+    type Fruit = tantivy::Result<MultiFastAggFruit>;
+
+    #[inline]
+    fn collect(&mut self, doc: DocId, _score: Score) {
+        self.doc_buf[self.doc_buf_len] = doc;
+        self.doc_buf_len += 1;
+        if self.doc_buf_len == DOC_BUF_LEN {
+            self.flush_doc_buf();
+        }
+    }
+
+    #[inline]
+    fn collect_block(&mut self, docs: &[DocId]) {
+        if self.doc_buf_len > 0 {
+            self.flush_doc_buf();
+        }
+        self.collect_slice(docs);
+    }
+
+    fn harvest(mut self) -> Self::Fruit {
+        self.flush_doc_buf();
         let mut merged = Vec::with_capacity(self.slots.len());
         for slot in self.slots {
             merged.push(slot.harvest()?);

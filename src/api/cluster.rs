@@ -140,22 +140,28 @@ pub async fn stats_index(
 
 fn format_stats(infos: Vec<crate::engine::index::IndexInfo>) -> Value {
     let mut total_docs = 0u64;
+    let mut total_deleted = 0u64;
+    let mut total_segments = 0usize;
     let mut total_bytes = 0u64;
     let mut indices_obj = Map::new();
     for info in infos {
         total_docs += info.doc_count;
+        total_deleted += info.deleted_docs;
+        total_segments += info.segment_count;
         total_bytes += info.disk_size_bytes;
         indices_obj.insert(
             info.name,
             json!({
                 "uuid": info.uuid,
                 "primaries": {
-                    "docs": { "count": info.doc_count, "deleted": 0 },
-                    "store": { "size_in_bytes": info.disk_size_bytes }
+                    "docs": { "count": info.doc_count, "deleted": info.deleted_docs },
+                    "store": { "size_in_bytes": info.disk_size_bytes },
+                    "segments": { "count": info.segment_count }
                 },
                 "total": {
-                    "docs": { "count": info.doc_count, "deleted": 0 },
-                    "store": { "size_in_bytes": info.disk_size_bytes }
+                    "docs": { "count": info.doc_count, "deleted": info.deleted_docs },
+                    "store": { "size_in_bytes": info.disk_size_bytes },
+                    "segments": { "count": info.segment_count }
                 }
             }),
         );
@@ -164,12 +170,14 @@ fn format_stats(infos: Vec<crate::engine::index::IndexInfo>) -> Value {
         "_shards": { "total": indices_obj.len(), "successful": indices_obj.len(), "failed": 0 },
         "_all": {
             "primaries": {
-                "docs": { "count": total_docs, "deleted": 0 },
-                "store": { "size_in_bytes": total_bytes }
+                "docs": { "count": total_docs, "deleted": total_deleted },
+                "store": { "size_in_bytes": total_bytes },
+                "segments": { "count": total_segments }
             },
             "total": {
-                "docs": { "count": total_docs, "deleted": 0 },
-                "store": { "size_in_bytes": total_bytes }
+                "docs": { "count": total_docs, "deleted": total_deleted },
+                "store": { "size_in_bytes": total_bytes },
+                "segments": { "count": total_segments }
             }
         },
         "indices": indices_obj

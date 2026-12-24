@@ -77,6 +77,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/_nodes", get(cluster::nodes))
         .route("/_cat/indices", get(cluster::cat_indices))
         .route("/_stats", get(cluster::stats_all))
+        .route(
+            "/_disk_usage",
+            get(index::disk_usage_all).post(index::disk_usage_all),
+        )
         // Aliases (cluster-level)
         .route("/_alias", get(index::get_aliases_all))
         .route(
@@ -174,6 +178,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/{index}/_close", post(index::close_index))
         .route("/{index}/_refresh", post(index::refresh_index))
         .route("/{index}/_stats", get(cluster::stats_index))
+        .route(
+            "/{index}/_disk_usage",
+            get(index::disk_usage_index).post(index::disk_usage_index),
+        )
         // Index-level aliases
         .route("/{index}/_alias", get(index::get_index_aliases))
         .route("/{index}/_aliases", get(index::get_index_aliases))
@@ -226,12 +234,14 @@ pub fn build_router(state: AppState) -> Router {
             timeout,
         ));
 
-    // Restore is exempt from per-request timeout so multi-GB restores can finish cleanly.
+    // Restore and force-merge are exempt from per-request timeout so large operations finish cleanly.
     Router::new()
         .route(
             "/_snapshot/{snapshot}/_restore",
             post(snapshot::restore_snapshot),
         )
+        .route("/_forcemerge", post(index::forcemerge_all))
+        .route("/{index}/_forcemerge", post(index::forcemerge_index))
         .merge(timed_routes)
         // Middleware stack (bottom layers run outermost / first on incoming requests)
         .layer(CatchPanicLayer::custom(handle_panic))

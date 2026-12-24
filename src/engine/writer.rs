@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
@@ -10,7 +11,6 @@ use tokio::sync::{mpsc, oneshot};
 
 mod mutations;
 use crate::config::WriterConfig;
-use crate::engine::fast_field_cache::FastFieldCache;
 use crate::error::{AppError, Result};
 pub(super) use mutations::MutationResult;
 use mutations::PendingDocuments;
@@ -60,6 +60,13 @@ impl RefreshPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ForceMergeOptions {
+    pub max_num_segments: Option<NonZeroUsize>,
+    pub only_expunge_deletes: bool,
+    pub flush: bool,
+}
+
 pub enum WriteOp {
     Upsert { id_term: Term, doc: TantivyDocument },
     Delete { id_term: Term },
@@ -88,19 +95,13 @@ pub(super) struct WriterHandle {
 struct Worker {
     writer: IndexWriter,
     reader: IndexReader,
-    cache: Arc<FastFieldCache>,
     pending: PendingDocuments,
     dirty: bool,
     waiters: Vec<Waiter>,
 }
 
 impl GroupCommitWriter {
-    pub fn spawn(
-        index: Index,
-        reader: IndexReader,
-        fast_field_cache: Arc<FastFieldCache>,
-        cfg: &WriterConfig,
-    ) -> Result<Self> {
+    pub fn spawn(index: Index, reader: IndexReader, cfg: &WriterConfig) -> Result<Self> {
         let writer = index.writer_with_num_threads(cfg.num_threads(), cfg.heap_bytes())?;
         let (tx, rx) = mpsc::channel::<ActorMessage>(256);
         let commit_interval = cfg.commit_interval();
@@ -110,16 +111,7 @@ impl GroupCommitWriter {
         // never starve Tokio async worker threads.
         let worker = std::thread::Builder::new()
             .name("tantivy-writer".to_string())
-            .spawn(move || {
-                run_writer_loop(
-                    writer,
-                    reader,
-                    fast_field_cache,
-                    rx,
-                    commit_interval,
-                    group_window,
-                )
-            })
+            .spawn(move || run_writer_loop(writer, reader, rx, commit_interval, group_window))
             .map_err(|e| AppError::Internal(format!("spawn writer thread: {e}")))?;
 
         Ok(Self {
@@ -198,6 +190,51 @@ impl WriterHandle {
     pub(super) async fn flush(&self) -> Result<()> {
         self.submit(RefreshPolicy::WaitFor, |_| Ok(())).await
     }
+
+    pub(super) async fn force_merge(&self, opts: ForceMergeOptions) -> Result<()> {
+        self.submit(RefreshPolicy::None, move |worker| {
+            if opts.flush && worker.dirty {
+                worker.commit()?;
+            }
+            let mut metas = worker.writer.index().searchable_segment_metas()?;
+            let to_merge: Vec<_> = if opts.only_expunge_deletes && opts.max_num_segments.is_none() {
+                metas
+                    .into_iter()
+                    .filter(|m| m.num_deleted_docs() > 0)
+                    .map(|m| m.id())
+                    .collect()
+            } else {
+                let target = opts.max_num_segments.map_or(1, NonZeroUsize::get);
+                if metas.len() > target {
+                    metas.sort_by_key(|m| m.num_docs());
+                    let merge_count = metas.len() - target + 1;
+                    metas
+                        .into_iter()
+                        .take(merge_count)
+                        .map(|m| m.id())
+                        .collect()
+                } else if opts.only_expunge_deletes
+                    || (target == 1 && metas.len() == 1 && metas[0].num_deleted_docs() > 0)
+                {
+                    metas
+                        .into_iter()
+                        .filter(|m| m.num_deleted_docs() > 0)
+                        .map(|m| m.id())
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            };
+
+            if !to_merge.is_empty() {
+                worker.writer.merge(&to_merge).wait()?;
+            }
+            let _ = worker.writer.garbage_collect_files().wait()?;
+            worker.reader.reload()?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 impl Worker {
@@ -222,7 +259,6 @@ impl Worker {
         } else {
             self.dirty = false;
             self.pending.clear();
-            self.cache.retain_segments(&self.reader.searcher());
         }
         for reply in self.waiters.drain(..) {
             reply(result.clone().map_err(AppError::Tantivy));
@@ -248,7 +284,6 @@ impl Wake for WriterWake {
 fn run_writer_loop(
     writer: IndexWriter,
     reader: IndexReader,
-    fast_field_cache: Arc<FastFieldCache>,
     mut rx: mpsc::Receiver<ActorMessage>,
     commit_interval: Duration,
     group_window: Duration,
@@ -258,7 +293,6 @@ fn run_writer_loop(
     let mut worker = Worker {
         writer,
         reader,
-        cache: fast_field_cache,
         pending: PendingDocuments::default(),
         dirty: false,
         waiters: Vec::new(),
@@ -401,7 +435,6 @@ mod tests {
         let actor = GroupCommitWriter::spawn(
             index,
             reader.clone(),
-            Arc::new(FastFieldCache::new()),
             &WriterConfig {
                 commit_interval_ms: 60_000,
                 group_commit_window_ms: 1,
@@ -440,7 +473,6 @@ mod tests {
         let actor = GroupCommitWriter::spawn(
             index.clone(),
             reader.clone(),
-            Arc::new(FastFieldCache::new()),
             &WriterConfig {
                 commit_interval_ms: 60_000,
                 ..Default::default()

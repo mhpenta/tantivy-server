@@ -1,10 +1,14 @@
+use std::num::NonZeroUsize;
+
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::json::{DefaultJson, EsJson, EsQuery};
 use crate::api::{split_index_names, SharedState};
+use crate::engine::writer::ForceMergeOptions;
 use crate::engine::{AliasOp, AliasOptions, CreateIndexRequest};
 use crate::error::Result;
 
@@ -92,6 +96,79 @@ pub async fn refresh_index(
     Ok(Json(json!({
         "_shards": { "total": refreshed, "successful": refreshed, "failed": 0 }
     })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForceMergeParams {
+    pub max_num_segments: Option<NonZeroUsize>,
+    #[serde(default)]
+    pub only_expunge_deletes: bool,
+    pub flush: Option<bool>,
+}
+
+impl ForceMergeParams {
+    fn into_options(self) -> ForceMergeOptions {
+        ForceMergeOptions {
+            max_num_segments: self.max_num_segments,
+            only_expunge_deletes: self.only_expunge_deletes,
+            flush: self.flush.unwrap_or(true),
+        }
+    }
+}
+
+pub async fn forcemerge_all(
+    State(state): State<SharedState>,
+    EsQuery(params): EsQuery<ForceMergeParams>,
+) -> Result<Json<Value>> {
+    let merged = state.engine.force_merge(&[], params.into_options()).await?;
+    Ok(Json(json!({
+        "_shards": { "total": merged, "successful": merged, "failed": 0 }
+    })))
+}
+
+pub async fn forcemerge_index(
+    State(state): State<SharedState>,
+    Path(index): Path<String>,
+    EsQuery(params): EsQuery<ForceMergeParams>,
+) -> Result<Json<Value>> {
+    let names = split_index_names(&index);
+    let merged = state
+        .engine
+        .force_merge(&names, params.into_options())
+        .await?;
+    Ok(Json(json!({
+        "_shards": { "total": merged, "successful": merged, "failed": 0 }
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskUsageParams {
+    #[serde(default)]
+    pub run_expensive_tasks: Option<bool>,
+    #[serde(default)]
+    pub flush: bool,
+}
+
+pub async fn disk_usage_all(
+    State(state): State<SharedState>,
+    EsQuery(params): EsQuery<DiskUsageParams>,
+) -> Result<Json<Value>> {
+    let _ = params.run_expensive_tasks;
+    let usage = state.engine.disk_usage(&[], params.flush).await?;
+    Ok(Json(serde_json::to_value(usage)?))
+}
+
+pub async fn disk_usage_index(
+    State(state): State<SharedState>,
+    Path(index): Path<String>,
+    EsQuery(params): EsQuery<DiskUsageParams>,
+) -> Result<Json<Value>> {
+    let _ = params.run_expensive_tasks;
+    let names = split_index_names(&index);
+    let usage = state.engine.disk_usage(&names, params.flush).await?;
+    Ok(Json(serde_json::to_value(usage)?))
 }
 
 pub async fn get_aliases_all(State(state): State<SharedState>) -> Result<Json<Value>> {

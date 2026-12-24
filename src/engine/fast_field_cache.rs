@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 
 use tantivy::columnar::{Column, StrColumn};
 use tantivy::index::SegmentId;
-use tantivy::{DateTime, Result, Searcher, SegmentReader};
+use tantivy::{DateTime, Result, Searcher, SearcherGeneration, SegmentReader, Warmer};
 
 use crate::engine::schema::{CompiledSchema, FieldKind};
 
@@ -48,7 +48,8 @@ enum CachedCol {
 /// Because Tantivy segment `.fast` files are write-once immutable for a given `SegmentId`
 /// (deletes only update the separate `.del` bitset, merges produce fresh `SegmentId`s),
 /// opened `Column<T>` / `StrColumn` handles are immutable and cheap (`Arc`-backed) to clone.
-/// Stale segments are pruned via [`FastFieldCache::retain_segments`] after each reader reload.
+/// Stale segments are pruned via [`FastFieldWarmer`] generational garbage collection
+/// (or [`FastFieldCache::retain_segments`] in standalone tests).
 #[derive(Default)]
 pub struct FastFieldCache {
     entries: RwLock<CacheEntries>,
@@ -176,17 +177,37 @@ impl FastFieldCache {
 
     /// Pre-opens numeric and date fast-field columns across all live segments so the first
     /// range or sort query avoids cold `BlockwiseLinear` footer deserialization latency.
+    /// Skips already-cached entries without disturbing query `hits`/`misses` counters.
     pub fn warm_numeric_and_date_fields(&self, searcher: &Searcher, schema: &CompiledSchema) {
         for (name, spec) in &schema.spec.fields {
             if !spec.fast {
                 continue;
             }
+            let kind = match spec.kind {
+                FieldKind::Date => CacheColKind::Date,
+                FieldKind::I64 => CacheColKind::I64,
+                FieldKind::F64 => CacheColKind::F64,
+                _ => continue,
+            };
             for seg in searcher.segment_readers() {
-                let result = match spec.kind {
-                    FieldKind::Date => self.get_date(seg, name).map(drop),
-                    FieldKind::I64 => self.get_i64(seg, name).map(drop),
-                    FieldKind::F64 => self.get_f64(seg, name).map(drop),
-                    _ => continue,
+                let key = (seg.segment_id(), kind);
+                if self.contains(key, name) {
+                    continue;
+                }
+                let result = match kind {
+                    CacheColKind::Date => seg
+                        .fast_fields()
+                        .column_opt(name)
+                        .map(|c| self.insert(key, name, CachedCol::Date(c))),
+                    CacheColKind::I64 => seg
+                        .fast_fields()
+                        .column_opt(name)
+                        .map(|c| self.insert(key, name, CachedCol::I64(c))),
+                    CacheColKind::F64 => seg
+                        .fast_fields()
+                        .column_opt(name)
+                        .map(|c| self.insert(key, name, CachedCol::F64(c))),
+                    _ => Ok(()),
                 };
                 if let Err(error) = result {
                     tracing::warn!(%error, field = %name, "could not warm fast field");
@@ -202,12 +223,33 @@ impl FastFieldCache {
             .iter()
             .map(|r| r.segment_id())
             .collect();
+        self.retain_segment_ids(&live);
+    }
+
+    /// Evicts cached columns not referenced by any live Tantivy `SearcherGeneration`
+    /// (preserving columns still needed by pinned scroll searchers).
+    pub fn retain_generations(&self, live_generations: &[&SearcherGeneration]) {
+        let mut live = HashSet::new();
+        for generation in live_generations {
+            live.extend(generation.segments().keys().copied());
+        }
+        self.retain_segment_ids(&live);
+    }
+
+    fn retain_segment_ids(&self, live: &HashSet<SegmentId>) {
         if let Ok(mut guard) = self.entries.write() {
             guard
                 .columns
                 .retain(|(segment, _), _| live.contains(segment));
             guard.len = guard.columns.values().map(HashMap::len).sum();
         }
+    }
+
+    fn contains(&self, key: (SegmentId, CacheColKind), field: &str) -> bool {
+        self.entries
+            .read()
+            .ok()
+            .is_some_and(|g| g.columns.get(&key).is_some_and(|f| f.contains_key(field)))
     }
 
     pub fn len(&self) -> usize {
@@ -260,6 +302,32 @@ impl FastFieldCache {
     }
 }
 
+/// Tantivy [`Warmer`] that pre-warms numeric and date fast-field columns on newly
+/// committed or merged segments before the updated `Searcher` is published, and
+/// garbage-collects cache entries once no live `SearcherGeneration` references them.
+pub(crate) struct FastFieldWarmer {
+    cache: Arc<FastFieldCache>,
+    schema: Arc<CompiledSchema>,
+}
+
+impl FastFieldWarmer {
+    pub(crate) fn new(cache: Arc<FastFieldCache>, schema: Arc<CompiledSchema>) -> Self {
+        Self { cache, schema }
+    }
+}
+
+impl Warmer for FastFieldWarmer {
+    fn warm(&self, searcher: &Searcher) -> Result<()> {
+        self.cache
+            .warm_numeric_and_date_fields(searcher, &self.schema);
+        Ok(())
+    }
+
+    fn garbage_collect(&self, live_generations: &[&SearcherGeneration]) {
+        self.cache.retain_generations(live_generations);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +374,105 @@ mod tests {
         cache.insert((segment, CacheColKind::Bool), "0", CachedCol::Bool(None));
         assert_eq!(cache.len(), 1);
         assert!(cache.lookup(key, "0").is_none());
+    }
+
+    #[test]
+    fn warmer_prewarms_on_reload_and_gc_preserves_pinned_generations() {
+        use serde_json::json;
+        use std::sync::Weak;
+        use tantivy::merge_policy::NoMergePolicy;
+        use tantivy::{Index, ReloadPolicy, Warmer};
+
+        let mapping = json!({
+            "properties": {
+                "company_id": { "type": "long" },
+                "report_date": { "type": "date" },
+                "form": { "type": "keyword" }
+            }
+        });
+        let schema = Arc::new(CompiledSchema::from_es_definition(None, Some(&mapping)).unwrap());
+        let index = Index::create_in_ram(schema.tantivy_schema.clone());
+        let cache = Arc::new(FastFieldCache::new());
+        let warmer = Arc::new(FastFieldWarmer::new(
+            Arc::clone(&cache),
+            Arc::clone(&schema),
+        ));
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .warmers(vec![Arc::downgrade(&warmer) as Weak<dyn Warmer>])
+            .try_into()
+            .unwrap();
+
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+
+        for batch in 0..2i64 {
+            let doc = schema
+                .build_document(
+                    &format!("d{batch}"),
+                    &json!({
+                        "company_id": 100 + batch,
+                        "report_date": "2024-06-15T00:00:00Z",
+                        "form": "10-K"
+                    }),
+                )
+                .unwrap();
+            writer.add_document(doc).unwrap();
+            writer.commit().unwrap();
+        }
+
+        reader.reload().unwrap();
+        let pinned_searcher = reader.searcher();
+        assert_eq!(pinned_searcher.segment_readers().len(), 2);
+        // Both segments' numeric + date columns (2 fields * 2 segments = 4) are pre-warmed.
+        assert_eq!(cache.len(), 4);
+        assert_eq!(cache.miss_count(), 0);
+
+        for seg in pinned_searcher.segment_readers() {
+            assert!(cache.get_i64(seg, "company_id").unwrap().is_some());
+            assert!(cache.get_date(seg, "report_date").unwrap().is_some());
+        }
+        assert_eq!(cache.miss_count(), 0);
+        assert_eq!(cache.hit_count(), 4);
+
+        // Merge into 1 segment while `pinned_searcher` still holds the old generation.
+        let seg_ids: Vec<_> = index
+            .searchable_segment_metas()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id())
+            .collect();
+        writer.merge(&seg_ids).wait().unwrap();
+        reader.reload().unwrap();
+
+        let merged_searcher = reader.searcher();
+        assert_eq!(merged_searcher.segment_readers().len(), 1);
+        // Old 2 segments (4 entries) are still retained for pinned_searcher, PLUS 2 for merged seg.
+        assert_eq!(cache.len(), 6);
+        assert!(cache
+            .get_i64(merged_searcher.segment_reader(0), "company_id")
+            .unwrap()
+            .is_some());
+        assert_eq!(cache.miss_count(), 0);
+
+        // Dropping the pinned searcher allows Tantivy's background warmer GC thread
+        // (1s interval) to evict the 2 replaced segments without any further commit.
+        drop(pinned_searcher);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while cache.len() != 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(cache.len(), 2);
+        // The merged segment remains warm in the cache with zero misses.
+        assert!(cache
+            .get_i64(merged_searcher.segment_reader(0), "company_id")
+            .unwrap()
+            .is_some());
+        assert!(cache
+            .get_date(merged_searcher.segment_reader(0), "report_date")
+            .unwrap()
+            .is_some());
+        assert_eq!(cache.miss_count(), 0);
     }
 }

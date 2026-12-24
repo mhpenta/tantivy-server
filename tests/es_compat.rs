@@ -3262,5 +3262,179 @@ async fn index_sort_setting_persists_across_reopen_and_matches_unsorted_results(
     engine.shutdown().await;
 }
 
+#[tokio::test]
+async fn forcemerge_disk_usage_and_stats_track_segments_and_deletes() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+
+    let create = json!({
+        "mappings": {
+            "properties": {
+                "company_id": { "type": "long" },
+                "report_date": { "type": "date" },
+                "form": { "type": "keyword" },
+                "text_content": { "type": "text" }
+            }
+        }
+    });
+    let (st, _, _) = send_json(&app, Method::PUT, "/filings", Some(create.clone())).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::PUT, "/closed_idx", Some(create)).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = send_json(&app, Method::POST, "/closed_idx/_close", None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Commit 3 separate batches to produce multiple segments.
+    for batch in 0..3 {
+        let mut ndjson = String::new();
+        for i in 0..5 {
+            let id = format!("b{batch}-d{i}");
+            ndjson.push_str(&format!(
+                "{{\"index\":{{\"_index\":\"filings\",\"_id\":\"{id}\"}}}}\n"
+            ));
+            ndjson.push_str(&format!(
+                "{{\"company_id\":{},\"report_date\":\"2024-0{}-15T00:00:00Z\",\"form\":\"10-K\",\"text_content\":\"quarterly revenue growth filing {id}\"}}\n",
+                100 + batch,
+                batch + 1
+            ));
+        }
+        let (st, bulk) = send_raw(&app, Method::POST, "/_bulk?refresh=true", &ndjson).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(bulk["errors"], false);
+    }
+
+    // Delete 2 documents so deleted_docs > 0.
+    for id in ["b0-d0", "b1-d2"] {
+        let (st, _, _) = send_json(
+            &app,
+            Method::DELETE,
+            &format!("/filings/_doc/{id}?refresh=true"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // Verify /_stats reports live docs, deleted docs, and segment count.
+    let (st, stats, _) = send_json(&app, Method::GET, "/filings/_stats", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let primaries = &stats["indices"]["filings"]["primaries"];
+    assert_eq!(primaries["docs"]["count"], 13);
+    assert_eq!(primaries["docs"]["deleted"], 2);
+    assert!(primaries["segments"]["count"].as_u64().unwrap() >= 2);
+
+    // Verify /_disk_usage reports component and per-field bytes.
+    let (st, du, _) = send_json(&app, Method::GET, "/filings/_disk_usage", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let fdu = &du["filings"];
+    assert_eq!(fdu["num_docs"], 13);
+    assert_eq!(fdu["deleted_docs"], 2);
+    assert!(fdu["segments"].as_u64().unwrap() >= 2);
+    assert!(fdu["store_size_in_bytes"].as_u64().unwrap() > 0);
+    assert!(fdu["components"]["store_in_bytes"].as_u64().unwrap() > 0);
+    assert!(fdu["components"]["fast_fields_in_bytes"].as_u64().unwrap() > 0);
+    assert!(
+        fdu["fields"]["text_content"]["total_in_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        fdu["fields"]["report_date"]["fast_fields_in_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+
+    // Global POST /_disk_usage skips closed indexes.
+    let (st, all_du, _) = send_json(&app, Method::POST, "/_disk_usage", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(all_du.get("filings").is_some());
+    assert!(all_du.get("closed_idx").is_none());
+
+    // Explicit closed index errors with 400.
+    let (st, _, _) = send_json(&app, Method::GET, "/closed_idx/_disk_usage", None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _, _) = send_json(&app, Method::POST, "/closed_idx/_forcemerge", None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Invalid query parameters fail with 400.
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/filings/_forcemerge?max_num_segments=0",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/filings/_forcemerge?unknown_opt=true",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _, _) = send_json(
+        &app,
+        Method::GET,
+        "/filings/_disk_usage?unknown_opt=true",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Expunge deletes only first.
+    let (st, fm, _) = send_json(
+        &app,
+        Method::POST,
+        "/filings/_forcemerge?only_expunge_deletes=true",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fm["_shards"]["successful"], 1);
+    let (st, du_expunged, _) = send_json(&app, Method::GET, "/filings/_disk_usage", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(du_expunged["filings"]["num_docs"], 13);
+    assert_eq!(du_expunged["filings"]["deleted_docs"], 0);
+
+    // Force merge down to 1 segment (also tests global /_forcemerge skipping closed_idx).
+    let (st, fm_all, _) =
+        send_json(&app, Method::POST, "/_forcemerge?max_num_segments=1", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fm_all["_shards"]["total"], 1);
+
+    let (st, du_after, _) = send_json(&app, Method::GET, "/filings/_disk_usage", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(du_after["filings"]["segments"], 1);
+    assert_eq!(du_after["filings"]["num_docs"], 13);
+    assert_eq!(du_after["filings"]["deleted_docs"], 0);
+    assert_eq!(du_after["filings"]["components"]["deletes_in_bytes"], 0);
+
+    // FastFieldWarmer should have pre-warmed the merged segment with 0 misses on immediate sort.
+    let managed = engine.get_index("filings").await.unwrap();
+    let (_, misses_before, _) = managed.fast_field_cache_stats().await.unwrap();
+    let (st, search, _) = send_json(
+        &app,
+        Method::POST,
+        "/filings/_search",
+        Some(json!({
+            "size": 5,
+            "sort": [{ "report_date": { "order": "desc" } }],
+            "query": { "match": { "text_content": "revenue" } }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(search["hits"]["total"]["value"], 13);
+    assert_eq!(search["hits"]["hits"].as_array().unwrap().len(), 5);
+    let (hits_after, misses_after, _) = managed.fast_field_cache_stats().await.unwrap();
+    assert_eq!(misses_after, misses_before);
+    assert!(hits_after > 0);
+
+    engine.shutdown().await;
+}
+
 #[path = "es_compat/research.rs"]
 mod research;

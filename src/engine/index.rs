@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -11,14 +12,17 @@ use serde_json::Value;
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{AllQuery, Query, TermQuery};
 use tantivy::schema::{IndexRecordOption, Value as TantivyValue};
-use tantivy::{Executor, Index, IndexReader, ReloadPolicy, Searcher, TantivyDocument, Term};
+use tantivy::{
+    Executor, Index, IndexReader, ReloadPolicy, Searcher, TantivyDocument, Term, Warmer,
+};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock, RwLockReadGuard};
 
 use crate::config::WriterConfig;
 use crate::engine::agg::{
-    execute_aggregations, execute_aggregations_with_count, AggContext, CountedAggregations,
+    execute_aggregations, execute_aggregations_with_count, execute_hits_and_aggregations,
+    AggContext, CountedAggregations,
 };
-use crate::engine::fast_field_cache::FastFieldCache;
+use crate::engine::fast_field_cache::{FastFieldCache, FastFieldWarmer};
 use crate::engine::query::function_score::MinScoreQuery;
 use crate::engine::query::{compile_es_query_with_cache, compile_query, CompiledQuery};
 use crate::engine::schema::{register_analyzers, CompiledSchema, IndexSchemaSpec};
@@ -28,7 +32,8 @@ use crate::engine::search::{
     HitResult, ScoringCollector, SearchAfter, SearchContext, SortSpec,
 };
 use crate::engine::writer::{
-    GroupCommitWriter, MutationResult, PreparedAction, RefreshPolicy, WriterHandle,
+    ForceMergeOptions, GroupCommitWriter, MutationResult, PreparedAction, RefreshPolicy,
+    WriterHandle,
 };
 use crate::engine::{result::SearchResult, SearchRequest};
 use crate::error::{AppError, Result};
@@ -128,11 +133,44 @@ pub struct IndexInfo {
     pub uuid: String,
     pub state: IndexStatus,
     pub doc_count: u64,
+    pub deleted_docs: u64,
+    pub segment_count: usize,
     pub disk_size_bytes: u64,
     pub created_at: DateTime<Utc>,
     pub aliases: Vec<String>,
     pub settings: Value,
     pub mappings: Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ComponentUsage {
+    pub store_in_bytes: u64,
+    pub postings_in_bytes: u64,
+    pub positions_in_bytes: u64,
+    pub termdict_in_bytes: u64,
+    pub fast_fields_in_bytes: u64,
+    pub fieldnorms_in_bytes: u64,
+    pub deletes_in_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FieldDiskUsage {
+    pub total_in_bytes: u64,
+    pub termdict_in_bytes: u64,
+    pub postings_in_bytes: u64,
+    pub positions_in_bytes: u64,
+    pub fast_fields_in_bytes: u64,
+    pub fieldnorms_in_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IndexDiskUsage {
+    pub store_size_in_bytes: u64,
+    pub num_docs: u64,
+    pub deleted_docs: u64,
+    pub segments: usize,
+    pub components: ComponentUsage,
+    pub fields: BTreeMap<String, FieldDiskUsage>,
 }
 
 #[derive(Debug, Clone)]
@@ -173,7 +211,7 @@ struct OpenHandle {
     writer: GroupCommitWriter,
     // Each opening has a distinct lifetime, even when restoring the same UUID.
     scroll_lifetime: Arc<()>,
-    warmup: Option<std::thread::JoinHandle<()>>,
+    _warmer: Arc<FastFieldWarmer>,
     fast_field_cache: Arc<FastFieldCache>,
 }
 
@@ -188,13 +226,7 @@ impl OpenHandle {
 
     fn shutdown(self) -> Result<()> {
         drop(self.scroll_lifetime);
-        let result = self.writer.shutdown_blocking();
-        if let Some(warmup) = self.warmup {
-            if warmup.join().is_err() {
-                tracing::warn!("fast-field warmup panicked");
-            }
-        }
-        result
+        self.writer.shutdown_blocking()
     }
 }
 
@@ -242,6 +274,17 @@ impl Lifecycle {
 impl IndexState {
     fn info(&self, disk_size_bytes: u64, searcher: Option<&Searcher>) -> IndexInfo {
         let meta = &self.meta;
+        let (doc_count, deleted_docs, segment_count) = match searcher {
+            Some(s) => {
+                let deleted = s
+                    .segment_readers()
+                    .iter()
+                    .map(|r| r.num_deleted_docs() as u64)
+                    .sum();
+                (s.num_docs(), deleted, s.segment_readers().len())
+            }
+            None => (0, 0, 0),
+        };
         IndexInfo {
             name: meta.name.clone(),
             uuid: meta.uuid.clone(),
@@ -250,7 +293,9 @@ impl IndexState {
             } else {
                 IndexStatus::Closed
             },
-            doc_count: searcher.map_or(0, Searcher::num_docs),
+            doc_count,
+            deleted_docs,
+            segment_count,
             disk_size_bytes,
             created_at: meta.created_at,
             aliases: meta.aliases.clone(),
@@ -499,6 +544,19 @@ impl ManagedIndex {
     pub async fn flush(&self) -> Result<()> {
         let writer = self.clone_writer().await?;
         writer.flush().await
+    }
+
+    pub async fn force_merge(&self, opts: ForceMergeOptions) -> Result<()> {
+        let writer = self.clone_writer().await?;
+        writer.force_merge(opts).await
+    }
+
+    pub async fn disk_usage(&self, flush: bool) -> Result<IndexDiskUsage> {
+        if flush {
+            self.flush().await?;
+        }
+        let searcher = self.read_handle().await?.reader.searcher();
+        crate::blocking(move || compute_disk_usage(&searcher)).await
     }
 
     /// Flush pending commits, pin a live `Searcher` snapshot, and copy all
@@ -1087,20 +1145,38 @@ impl ShardPlan<'_> {
             });
         }
 
-        let HitResult {
-            hits,
-            total,
-            max_score,
-            timings: hit_timings,
-        } = execute_single_index_hits(ctx, exec_opt.as_ref())?;
-        compiled.check_runtime_error()?;
+        let (
+            HitResult {
+                hits,
+                total,
+                max_score,
+                timings: hit_timings,
+            },
+            aggs,
+            aggs_ms,
+        ) = if let Some(aggs_map) = aggs_owned.filter(|aggs| {
+            ctx.size > 0 && self.collapse.is_none() && self.agg_query.is_none() && !aggs.is_empty()
+        }) {
+            let t_fused = Instant::now();
+            let (hit_res, aggs) =
+                execute_hits_and_aggregations(ctx, aggs_map, agg_ctx, exec_opt.as_ref())?;
+            let fused_ms = t_fused.elapsed().as_millis() as u64;
+            let extra_aggs_ms = fused_ms
+                .saturating_sub(hit_res.timings.search_ms)
+                .saturating_sub(hit_res.timings.hydrate_ms);
+            (hit_res, Some(aggs), extra_aggs_ms)
+        } else {
+            let hit_res = execute_single_index_hits(ctx, exec_opt.as_ref())?;
+            compiled.check_runtime_error()?;
 
-        let t_aggs = Instant::now();
-        let aggs = match aggs_owned {
-            Some(a) if !a.is_empty() => Some(execute_aggregations(a, &[agg_ctx])?),
-            _ => None,
+            let t_aggs = Instant::now();
+            let aggs = match aggs_owned {
+                Some(a) if !a.is_empty() => Some(execute_aggregations(a, &[agg_ctx])?),
+                _ => None,
+            };
+            let aggs_ms = t_aggs.elapsed().as_millis() as u64;
+            (hit_res, aggs, aggs_ms)
         };
-        let aggs_ms = t_aggs.elapsed().as_millis() as u64;
 
         compiled.check_runtime_error()?;
 
@@ -1163,39 +1239,85 @@ fn open_handle(
 ) -> Result<OpenHandle> {
     let index = Index::open_in_dir(dir)?;
     register_analyzers(&index);
+    let fast_field_cache = Arc::new(FastFieldCache::new());
+    let warmer = Arc::new(FastFieldWarmer::new(
+        Arc::clone(&fast_field_cache),
+        Arc::clone(schema),
+    ));
     let reader = index
         .reader_builder()
         .reload_policy(ReloadPolicy::Manual)
+        .warmers(vec![Arc::downgrade(&warmer) as Weak<dyn Warmer>])
         .try_into()?;
-    let fast_field_cache = Arc::new(FastFieldCache::new());
-    let writer = GroupCommitWriter::spawn(
-        index.clone(),
-        reader.clone(),
-        Arc::clone(&fast_field_cache),
-        writer_cfg,
-    )?;
-    // Pre-warm without delaying startup. A failed warmup only affects latency.
-    let warm_searcher = reader.searcher();
-    let warmup = if warm_searcher.segment_readers().is_empty() {
-        None
-    } else {
-        let warm_cache = Arc::clone(&fast_field_cache);
-        let warm_schema = Arc::clone(schema);
-        std::thread::Builder::new()
-            .name("tantivy-ff-warm".to_string())
-            .spawn(move || {
-                warm_cache.warm_numeric_and_date_fields(&warm_searcher, &warm_schema);
-            })
-            .inspect_err(|error| tracing::warn!(%error, "could not start fast-field warmup"))
-            .ok()
-    };
+    let writer = GroupCommitWriter::spawn(index.clone(), reader.clone(), writer_cfg)?;
     Ok(OpenHandle {
         index,
         reader,
         writer,
         scroll_lifetime: Arc::new(()),
-        warmup,
+        _warmer: warmer,
         fast_field_cache,
+    })
+}
+
+fn compute_disk_usage(searcher: &Searcher) -> Result<IndexDiskUsage> {
+    let usage = searcher.space_usage()?;
+    let mut components = ComponentUsage::default();
+    let mut fields: BTreeMap<String, FieldDiskUsage> = BTreeMap::new();
+    let deleted_docs: u64 = searcher
+        .segment_readers()
+        .iter()
+        .map(|r| r.num_deleted_docs() as u64)
+        .sum();
+
+    for seg in usage.segments() {
+        components.store_in_bytes += seg.store().total().get_bytes();
+        components.postings_in_bytes += seg.postings().total().get_bytes();
+        components.positions_in_bytes += seg.positions().total().get_bytes();
+        components.termdict_in_bytes += seg.termdict().total().get_bytes();
+        components.fast_fields_in_bytes += seg.fast_fields().total().get_bytes();
+        components.fieldnorms_in_bytes += seg.fieldnorms().total().get_bytes();
+        components.deletes_in_bytes += seg.deletes().get_bytes();
+
+        for f in seg.termdict().fields() {
+            let b = f.total().get_bytes();
+            let entry = fields.entry(f.field_name().to_owned()).or_default();
+            entry.termdict_in_bytes += b;
+            entry.total_in_bytes += b;
+        }
+        for f in seg.postings().fields() {
+            let b = f.total().get_bytes();
+            let entry = fields.entry(f.field_name().to_owned()).or_default();
+            entry.postings_in_bytes += b;
+            entry.total_in_bytes += b;
+        }
+        for f in seg.positions().fields() {
+            let b = f.total().get_bytes();
+            let entry = fields.entry(f.field_name().to_owned()).or_default();
+            entry.positions_in_bytes += b;
+            entry.total_in_bytes += b;
+        }
+        for f in seg.fast_fields().fields() {
+            let b = f.total().get_bytes();
+            let entry = fields.entry(f.field_name().to_owned()).or_default();
+            entry.fast_fields_in_bytes += b;
+            entry.total_in_bytes += b;
+        }
+        for f in seg.fieldnorms().fields() {
+            let b = f.total().get_bytes();
+            let entry = fields.entry(f.field_name().to_owned()).or_default();
+            entry.fieldnorms_in_bytes += b;
+            entry.total_in_bytes += b;
+        }
+    }
+
+    Ok(IndexDiskUsage {
+        store_size_in_bytes: usage.total().get_bytes(),
+        num_docs: searcher.num_docs(),
+        deleted_docs,
+        segments: usage.segments().len(),
+        components,
+        fields,
     })
 }
 

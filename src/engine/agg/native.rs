@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Map, Value};
 use tantivy::aggregation::agg_req::Aggregations;
 use tantivy::aggregation::agg_result::{
-    AggregationResult, BucketEntries, BucketResult, MetricResult,
+    AggregationResult, AggregationResults, BucketEntries, BucketResult, MetricResult,
 };
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
 use tantivy::aggregation::{AggregationCollector, DistributedAggregationCollector};
@@ -12,6 +12,21 @@ use tantivy::collector::Count;
 use super::{dates::CalendarInterval, options::MetricKind, terms, AggContext};
 use crate::engine::search::{run_search_with_executor, ScoringCollector};
 use crate::error::{AppError, Result};
+
+pub(super) fn build_collector(definitions: Map<String, Value>) -> Result<AggregationCollector> {
+    let tantivy_aggs: Aggregations = serde_json::from_value(Value::Object(definitions))
+        .map_err(|e| AppError::Invalid(format!("invalid aggregation definition: {e}")))?;
+    Ok(AggregationCollector::from_aggs(
+        tantivy_aggs,
+        Default::default(),
+    ))
+}
+
+pub(super) fn write_results(result: AggregationResults, out: &mut Map<String, Value>) {
+    for (name, aggregation) in result.0 {
+        out.insert(name, format_tantivy_agg_result(aggregation));
+    }
+}
 
 pub(super) fn execute(
     definitions: Map<String, Value>,
@@ -41,9 +56,7 @@ pub(super) fn execute(
             need_count.then_some(total),
         )
     };
-    for (name, aggregation) in result.0 {
-        out.insert(name, format_tantivy_agg_result(aggregation));
-    }
+    write_results(result, out);
     Ok(count)
 }
 

@@ -22,7 +22,10 @@ use self::options::FieldAggregation;
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::query::{compile_query, CompiledQuery};
 use crate::engine::schema::CompiledSchema;
-use crate::engine::search::{run_search_with_executor, ScoringCollector};
+use crate::engine::search::{
+    execute_single_index_hits, execute_single_index_hits_with_collector, run_search_with_executor,
+    HitResult, ScoringCollector, SearchContext,
+};
 use crate::error::{AppError, Result};
 
 #[derive(Clone, Copy)]
@@ -84,19 +87,25 @@ pub(super) fn execute_aggregations_with_count(
     })
 }
 
-fn execute_aggregations_inner(
-    aggs_raw: &Map<String, Value>,
+struct ClassifiedAggs<'a> {
+    fast_batch: Vec<(&'a str, fast_batch::FastAggSpec<'a>)>,
+    stored_fallback: Vec<(&'a str, FieldAggregation<'a>)>,
+    native_json: Map<String, Value>,
+    custom: Vec<(&'a String, &'a Map<String, Value>)>,
+}
+
+fn classify_aggregations<'a>(
+    aggs_raw: &'a Map<String, Value>,
     shards: &[AggContext<'_>],
-    need_count: bool,
-) -> Result<PartialAggregation<Map<String, Value>>> {
+) -> Result<ClassifiedAggs<'a>> {
     let first_schema = shards
         .first()
         .ok_or_else(|| AppError::Invalid("no aggregation targets".into()))?
         .schema;
-    let mut fast_batch_aggs = Vec::new();
-    let mut stored_fallback_aggs = Vec::new();
-    let mut native_aggs_json = Map::new();
-    let mut custom_aggs = Vec::new();
+    let mut fast_batch = Vec::new();
+    let mut stored_fallback = Vec::new();
+    let mut native_json = Map::new();
+    let mut custom = Vec::new();
 
     for (name, def) in aggs_raw {
         let obj = def
@@ -108,27 +117,131 @@ fn execute_aggregations_inner(
             first_schema
         };
         if is_custom(obj) {
-            custom_aggs.push((name, obj));
+            custom.push((name, obj));
             continue;
         }
         if let Some(agg) = FieldAggregation::parse(obj) {
             if agg.needs_source(schema) {
-                stored_fallback_aggs.push((name.as_str(), agg));
+                stored_fallback.push((name.as_str(), agg));
                 continue;
             }
             if let Some(spec) = fast_batch::classify(agg, obj, schema, shards.len() > 1) {
-                fast_batch_aggs.push((name.as_str(), spec));
+                fast_batch.push((name.as_str(), spec));
                 continue;
             }
         }
         if native::supports(obj) {
-            native_aggs_json.insert(name.clone(), native::normalize(def)?);
+            native_json.insert(name.clone(), native::normalize(def)?);
         } else {
             return Err(AppError::Invalid(format!(
                 "unsupported aggregation '{name}'"
             )));
         }
     }
+
+    Ok(ClassifiedAggs {
+        fast_batch,
+        stored_fallback,
+        native_json,
+        custom,
+    })
+}
+
+/// Execute single-shard hits (`size > 0`, no `collapse`, no `post_filter`) and fast/native
+/// aggregations in a SINGLE Tantivy search pass via tuple collectors, then run any remaining
+/// stored-source fallback or custom aggregations.
+pub(super) fn execute_hits_and_aggregations(
+    ctx: SearchContext<'_>,
+    aggs_raw: &Map<String, Value>,
+    agg_ctx: AggContext<'_>,
+    executor: Option<&Executor>,
+) -> Result<(HitResult, Map<String, Value>)> {
+    let shards = [agg_ctx];
+    let ClassifiedAggs {
+        fast_batch,
+        stored_fallback,
+        native_json,
+        custom,
+    } = classify_aggregations(aggs_raw, &shards)?;
+
+    let mut out = Map::with_capacity(aggs_raw.len());
+    let mut precollected_stored_addrs = None;
+    let capture_limit = (!stored_fallback.is_empty()).then_some(stored::MAX_STORED_AGG_DOCS);
+
+    let hit_result = match (!fast_batch.is_empty(), !native_json.is_empty()) {
+        (true, true) => {
+            let fast_col = fast_batch::build_collector(&fast_batch, agg_ctx, false, capture_limit);
+            let native_col = native::build_collector(native_json)?;
+            let (hits, (fast_fruit, native_res)) =
+                execute_single_index_hits_with_collector(ctx, (fast_col, native_col), executor)?;
+            let batch = fast_batch::finish_single_shard(
+                &fast_batch,
+                agg_ctx,
+                fast_fruit,
+                capture_limit.is_some(),
+            )?;
+            out.extend(batch.values);
+            if !stored_fallback.is_empty() {
+                precollected_stored_addrs = Some((batch.stored_addrs, batch.total));
+            }
+            native::write_results(native_res, &mut out);
+            hits
+        }
+        (true, false) => {
+            let fast_col = fast_batch::build_collector(&fast_batch, agg_ctx, false, capture_limit);
+            let (hits, fast_fruit) =
+                execute_single_index_hits_with_collector(ctx, fast_col, executor)?;
+            let batch = fast_batch::finish_single_shard(
+                &fast_batch,
+                agg_ctx,
+                fast_fruit,
+                capture_limit.is_some(),
+            )?;
+            out.extend(batch.values);
+            if !stored_fallback.is_empty() {
+                precollected_stored_addrs = Some((batch.stored_addrs, batch.total));
+            }
+            hits
+        }
+        (false, true) => {
+            let native_col = native::build_collector(native_json)?;
+            let (hits, native_res) =
+                execute_single_index_hits_with_collector(ctx, native_col, executor)?;
+            native::write_results(native_res, &mut out);
+            hits
+        }
+        (false, false) => execute_single_index_hits(ctx, executor)?,
+    };
+
+    if !stored_fallback.is_empty() {
+        let result = match precollected_stored_addrs {
+            Some((addrs, total)) => {
+                stored::execute_with_addrs(&stored_fallback, &shards, addrs, total)?
+            }
+            None => stored::execute(&stored_fallback, &shards)?,
+        };
+        out.extend(result.values);
+    }
+
+    for (name, def) in custom {
+        let result = execute_custom_agg(def, &shards)?;
+        out.insert(name.clone(), result.value);
+    }
+
+    Ok((hit_result, out))
+}
+
+fn execute_aggregations_inner(
+    aggs_raw: &Map<String, Value>,
+    shards: &[AggContext<'_>],
+    need_count: bool,
+) -> Result<PartialAggregation<Map<String, Value>>> {
+    let ClassifiedAggs {
+        fast_batch: fast_batch_aggs,
+        stored_fallback: stored_fallback_aggs,
+        native_json: native_aggs_json,
+        custom: custom_aggs,
+    } = classify_aggregations(aggs_raw, shards)?;
 
     let mut out = Map::new();
     let mut counted_total: Option<u64> = None;

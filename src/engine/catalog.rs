@@ -14,10 +14,11 @@ use uuid::Uuid;
 
 use super::{
     index::{
-        self, save_metadata, IndexDefinition, IndexInfo, IndexMetadata, ManagedIndex,
-        META_FILE_NAME,
+        self, save_metadata, IndexDefinition, IndexDiskUsage, IndexInfo, IndexMetadata,
+        ManagedIndex, META_FILE_NAME,
     },
     schema::{extract_index_sort, register_analyzers, CompiledSchema},
+    writer::ForceMergeOptions,
     Engine,
 };
 use crate::config::{DataConfig, WriterConfig};
@@ -638,6 +639,37 @@ impl Engine {
             index.flush().await?;
         }
         Ok(targets.len())
+    }
+
+    pub async fn force_merge(&self, names: &[String], opts: ForceMergeOptions) -> Result<usize> {
+        let targets = self.search_targets(names).await?;
+        let wildcard = names.is_empty() || matches!(names, [name] if name == "_all" || name == "*");
+        let mut merged = 0usize;
+        for index in &targets {
+            if wildcard && !index.is_open().await {
+                continue;
+            }
+            index.force_merge(opts).await?;
+            merged += 1;
+        }
+        Ok(merged)
+    }
+
+    pub async fn disk_usage(
+        &self,
+        names: &[String],
+        flush: bool,
+    ) -> Result<BTreeMap<String, IndexDiskUsage>> {
+        let targets = self.search_targets(names).await?;
+        let wildcard = names.is_empty() || matches!(names, [name] if name == "_all" || name == "*");
+        let mut out = BTreeMap::new();
+        for index in &targets {
+            if wildcard && !index.is_open().await {
+                continue;
+            }
+            out.insert(index.name.clone(), index.disk_usage(flush).await?);
+        }
+        Ok(out)
     }
 
     pub async fn open_index(&self, name: &str) -> Result<IndexInfo> {

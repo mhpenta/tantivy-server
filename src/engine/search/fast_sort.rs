@@ -26,10 +26,62 @@ use crate::engine::schema::FieldKind;
 
 const BATCH_LEN: usize = 64;
 
+type ColumnOpener<T> =
+    fn(&SegmentReader, &str, Option<&FastFieldCache>) -> tantivy::Result<Option<Column<T>>>;
+
 #[derive(Clone, Copy)]
 pub(super) enum NumericSortKind {
     I64,
     Date,
+}
+
+struct GlobalCutoff {
+    desc: bool,
+    can_prune: bool,
+    ready: AtomicBool,
+    cutoff: AtomicU64,
+}
+
+impl GlobalCutoff {
+    fn new(desc: bool, missing: SortMissing) -> Self {
+        Self {
+            desc,
+            can_prune: missing == SortMissing::Last,
+            ready: AtomicBool::new(false),
+            cutoff: AtomicU64::new(if desc { 0 } else { u64::MAX }),
+        }
+    }
+
+    #[inline]
+    fn load(&self) -> Option<u64> {
+        if self.can_prune && self.ready.load(AtomicOrdering::Acquire) {
+            Some(self.cutoff.load(AtomicOrdering::Relaxed))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn publish(&self, val: u64) {
+        if !self.can_prune {
+            return;
+        }
+        if self.desc {
+            self.cutoff.fetch_max(val, AtomicOrdering::Release);
+        } else {
+            self.cutoff.fetch_min(val, AtomicOrdering::Release);
+        }
+        self.ready.store(true, AtomicOrdering::Release);
+    }
+
+    #[inline]
+    fn seg_pruned(&self, seg_best: u64, cutoff: u64) -> bool {
+        if self.desc {
+            seg_best < cutoff
+        } else {
+            seg_best > cutoff
+        }
+    }
 }
 
 pub(super) struct FastNumericSortCollector {
@@ -43,8 +95,7 @@ pub(super) struct FastNumericSortCollector {
     pub index_sorted: bool,
     pub fast_field_cache: Option<Arc<FastFieldCache>>,
     pub sort_specs: Arc<[SortSpec]>,
-    global_ready: AtomicBool,
-    global_cutoff: AtomicU64,
+    global: Arc<GlobalCutoff>,
 }
 
 impl FastNumericSortCollector {
@@ -74,7 +125,6 @@ impl FastNumericSortCollector {
         };
         let index_sorted =
             index_sort.is_some_and(|s| s.field == *name && s.order.is_desc() == *desc);
-        let init_cutoff = if *desc { 0 } else { u64::MAX };
         Some(Self {
             field: name.clone(),
             kind: num_kind,
@@ -85,8 +135,7 @@ impl FastNumericSortCollector {
             index_sorted,
             fast_field_cache,
             sort_specs: Arc::from(sort_specs),
-            global_ready: AtomicBool::new(false),
-            global_cutoff: AtomicU64::new(init_cutoff),
+            global: Arc::new(GlobalCutoff::new(*desc, *missing)),
         })
     }
 
@@ -107,39 +156,18 @@ impl FastNumericSortCollector {
     }
 
     #[inline]
-    fn can_prune_with_global(&self) -> bool {
-        self.missing == SortMissing::Last
-    }
-
-    #[inline]
     fn load_global_cutoff(&self) -> Option<u64> {
-        if self.can_prune_with_global() && self.global_ready.load(AtomicOrdering::Acquire) {
-            Some(self.global_cutoff.load(AtomicOrdering::Relaxed))
-        } else {
-            None
-        }
+        self.global.load()
     }
 
     #[inline]
     fn publish_global_cutoff(&self, val: u64) {
-        if !self.can_prune_with_global() {
-            return;
-        }
-        if self.desc {
-            self.global_cutoff.fetch_max(val, AtomicOrdering::Release);
-        } else {
-            self.global_cutoff.fetch_min(val, AtomicOrdering::Release);
-        }
-        self.global_ready.store(true, AtomicOrdering::Release);
+        self.global.publish(val);
     }
 
     #[inline]
     fn seg_pruned_by_cutoff(&self, seg_best: u64, cutoff: u64) -> bool {
-        if self.desc {
-            seg_best < cutoff
-        } else {
-            seg_best > cutoff
-        }
+        self.global.seg_pruned(seg_best, cutoff)
     }
 
     fn collect_typed_segment<T>(
@@ -147,7 +175,7 @@ impl FastNumericSortCollector {
         weight: &dyn Weight,
         segment_ord: SegmentOrdinal,
         reader: &SegmentReader,
-        open: impl Fn(&SegmentReader) -> tantivy::Result<Option<Column<T>>>,
+        open: ColumnOpener<T>,
         to_sort_value: impl Fn(u64) -> SortValue,
     ) -> tantivy::Result<FastSortFruit>
     where
@@ -165,9 +193,10 @@ impl FastNumericSortCollector {
         // is true we defer column opening until the first matching batch so segments
         // with zero matches never open fast-field columns unnecessarily.
         let mut opened_col: Option<Option<Column<T>>> = None;
+        let cache = self.fast_field_cache.as_deref();
         if !self.track_total_hits {
             if let Some(cutoff) = self.load_global_cutoff() {
-                let col_opt = open(reader)?;
+                let col_opt = open(reader, &self.field, cache)?;
                 let pruned = match &col_opt {
                     None => true,
                     Some(col) if col.num_docs() == 0 => true,
@@ -184,6 +213,7 @@ impl FastNumericSortCollector {
                     return Ok(FastSortFruit {
                         candidates: Vec::new(),
                         total_matches: 0,
+                        error: None,
                     });
                 }
                 opened_col = Some(col_opt);
@@ -195,7 +225,7 @@ impl FastNumericSortCollector {
         if self.index_sorted {
             let col_opt = match opened_col {
                 Some(col_opt) => col_opt,
-                None => open(reader)?,
+                None => open(reader, &self.field, cache)?,
             };
             if let Some(col) = col_opt
                 .as_ref()
@@ -213,179 +243,18 @@ impl FastNumericSortCollector {
         }
 
         let alive = reader.alive_bitset();
-        let mut total_matches = 0u64;
-        let mut heap = RawTopK::new(self.limit, self.desc, self.missing);
-        let mut skip_values = false;
-        let mut col_err: Option<TantivyError> = None;
-        let mut seg_best: Option<u64> = None;
-        let mut is_full = false;
-        let mut local_cutoff: Option<u64> = self.load_global_cutoff();
-        let mut vals = [T::default(); BATCH_LEN];
-        let mut opt_vals: [Option<T>; BATCH_LEN] = [None; BATCH_LEN];
+        let mut state = TypedFastSortSegment::new(
+            segment_ord,
+            reader.clone(),
+            self.field.clone(),
+            self.fast_field_cache.clone(),
+            self.desc,
+            self.missing,
+            self.limit,
+            Arc::clone(&self.global),
+            opened_col,
+        );
         let mut alive_buf = [0u32; BATCH_LEN];
-
-        let mut process_batch = |docs: &[DocId]| {
-            if docs.is_empty() || col_err.is_some() {
-                return;
-            }
-            total_matches += docs.len() as u64;
-            if skip_values {
-                return;
-            }
-
-            if opened_col.is_none() {
-                match open(reader) {
-                    Ok(col_opt) => {
-                        if let Some(col) = &col_opt {
-                            is_full = col.get_cardinality() == Cardinality::Full;
-                            if col.num_docs() > 0 {
-                                seg_best = Some(if self.desc {
-                                    col.max_value().to_u64()
-                                } else {
-                                    col.min_value().to_u64()
-                                });
-                            }
-                        }
-                        opened_col = Some(col_opt);
-                    }
-                    Err(e) => {
-                        col_err = Some(e);
-                        return;
-                    }
-                }
-            } else if seg_best.is_none() {
-                if let Some(Some(col)) = &opened_col {
-                    is_full = col.get_cardinality() == Cardinality::Full;
-                    if col.num_docs() > 0 {
-                        seg_best = Some(if self.desc {
-                            col.max_value().to_u64()
-                        } else {
-                            col.min_value().to_u64()
-                        });
-                    }
-                }
-            }
-
-            if let Some(gc) = self.load_global_cutoff() {
-                local_cutoff = Some(match local_cutoff {
-                    Some(lc) if self.desc => lc.max(gc),
-                    Some(lc) => lc.min(gc),
-                    None => gc,
-                });
-            }
-
-            let Some(Some(col)) = &opened_col else {
-                // Entire segment is missing this field.
-                if self.can_prune_with_global() && local_cutoff.is_some() {
-                    skip_values = true;
-                    return;
-                }
-                for &doc in docs {
-                    heap.push(RawEntry::missing(doc));
-                }
-                if heap.is_full() {
-                    skip_values = true;
-                }
-                return;
-            };
-
-            if let (Some(sb), Some(lc)) = (seg_best, local_cutoff) {
-                if (is_full || self.can_prune_with_global()) && self.seg_pruned_by_cutoff(sb, lc) {
-                    skip_values = true;
-                    return;
-                }
-            }
-
-            if is_full {
-                for chunk in docs.chunks(BATCH_LEN) {
-                    let n = chunk.len();
-                    col.values.get_vals(chunk, &mut vals[..n]);
-                    if let Some(lc) = local_cutoff {
-                        if self.desc {
-                            for i in 0..n {
-                                let u = vals[i].to_u64();
-                                if u < lc {
-                                    continue;
-                                }
-                                if heap.push(RawEntry::present(u, chunk[i])) {
-                                    if let Some(worst) = heap.full_present_worst() {
-                                        if worst > lc {
-                                            local_cutoff = Some(worst);
-                                            self.publish_global_cutoff(worst);
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            for i in 0..n {
-                                let u = vals[i].to_u64();
-                                if u > lc {
-                                    continue;
-                                }
-                                if heap.push(RawEntry::present(u, chunk[i])) {
-                                    if let Some(worst) = heap.full_present_worst() {
-                                        if worst < lc {
-                                            local_cutoff = Some(worst);
-                                            self.publish_global_cutoff(worst);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        for i in 0..n {
-                            let u = vals[i].to_u64();
-                            if heap.push(RawEntry::present(u, chunk[i])) {
-                                if let Some(worst) = heap.full_present_worst() {
-                                    local_cutoff = Some(worst);
-                                    self.publish_global_cutoff(worst);
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                for chunk in docs.chunks(BATCH_LEN) {
-                    let n = chunk.len();
-                    opt_vals[..n].fill(None);
-                    col.first_vals(chunk, &mut opt_vals[..n]);
-                    for i in 0..n {
-                        let entry = match opt_vals[i] {
-                            Some(v) => {
-                                let u = v.to_u64();
-                                if let Some(lc) = local_cutoff {
-                                    if self.can_prune_with_global()
-                                        && ((self.desc && u < lc) || (!self.desc && u > lc))
-                                    {
-                                        continue;
-                                    }
-                                }
-                                RawEntry::present(u, chunk[i])
-                            }
-                            None => {
-                                if self.can_prune_with_global() && local_cutoff.is_some() {
-                                    continue;
-                                }
-                                RawEntry::missing(chunk[i])
-                            }
-                        };
-                        if heap.push(entry) {
-                            if let Some(worst) = heap.full_present_worst() {
-                                let improved = match local_cutoff {
-                                    None => true,
-                                    Some(lc) if self.desc => worst > lc,
-                                    Some(lc) => worst < lc,
-                                };
-                                if improved {
-                                    local_cutoff = Some(worst);
-                                    self.publish_global_cutoff(worst);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        };
 
         weight.for_each_no_score(reader, &mut |docs| {
             if let Some(alive_bs) = alive {
@@ -398,39 +267,19 @@ impl FastNumericSortCollector {
                         }
                     }
                     if len > 0 {
-                        process_batch(&alive_buf[..len]);
+                        state.process_batch(&alive_buf[..len], open);
                     }
                 }
             } else {
-                process_batch(docs);
+                state.process_batch(docs, open);
             }
         })?;
 
-        if let Some(err) = col_err {
+        let fruit = state.finish(&to_sort_value);
+        if let Some(err) = fruit.error {
             return Err(err);
         }
-
-        let candidates = heap
-            .into_vec()
-            .into_iter()
-            .map(|entry| {
-                let key = if entry.missing {
-                    SortValue::Missing
-                } else {
-                    to_sort_value(entry.val)
-                };
-                SortCandidate {
-                    addr: DocAddress::new(segment_ord, entry.doc),
-                    score: 0.0,
-                    keys: SortKeys::Single(key),
-                }
-            })
-            .collect();
-
-        Ok(FastSortFruit {
-            candidates,
-            total_matches,
-        })
+        Ok(fruit)
     }
 
     /// Fast path for segments whose `doc_id` order already matches the requested sort.
@@ -507,6 +356,7 @@ impl FastNumericSortCollector {
             return Ok(FastSortFruit {
                 candidates: Vec::new(),
                 total_matches,
+                error: None,
             });
         }
 
@@ -567,6 +417,7 @@ impl FastNumericSortCollector {
         Ok(FastSortFruit {
             candidates,
             total_matches,
+            error: None,
         })
     }
 }
@@ -574,33 +425,407 @@ impl FastNumericSortCollector {
 pub(super) struct FastSortFruit {
     candidates: Vec<SortCandidate>,
     total_matches: u64,
+    error: Option<TantivyError>,
 }
 
-pub(super) struct DummySegmentCollector;
+struct TypedFastSortSegment<T>
+where
+    T: MonotonicallyMappableToU64
+        + PartialOrd
+        + Copy
+        + Default
+        + fmt::Debug
+        + Send
+        + Sync
+        + 'static,
+{
+    segment_ord: SegmentOrdinal,
+    reader: SegmentReader,
+    field: String,
+    fast_field_cache: Option<Arc<FastFieldCache>>,
+    desc: bool,
+    global: Arc<GlobalCutoff>,
+    opened_col: Option<Option<Column<T>>>,
+    total_matches: u64,
+    heap: RawTopK,
+    skip_values: bool,
+    col_err: Option<TantivyError>,
+    seg_best: Option<u64>,
+    is_full: bool,
+    local_cutoff: Option<u64>,
+    vals: [T; BATCH_LEN],
+    opt_vals: [Option<T>; BATCH_LEN],
+    doc_buf: [DocId; BATCH_LEN],
+    doc_buf_len: usize,
+}
 
-impl SegmentCollector for DummySegmentCollector {
+impl<T> TypedFastSortSegment<T>
+where
+    T: MonotonicallyMappableToU64
+        + PartialOrd
+        + Copy
+        + Default
+        + fmt::Debug
+        + Send
+        + Sync
+        + 'static,
+{
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        segment_ord: SegmentOrdinal,
+        reader: SegmentReader,
+        field: String,
+        fast_field_cache: Option<Arc<FastFieldCache>>,
+        desc: bool,
+        missing: SortMissing,
+        limit: usize,
+        global: Arc<GlobalCutoff>,
+        opened_col: Option<Option<Column<T>>>,
+    ) -> Self {
+        let local_cutoff = global.load();
+        Self {
+            segment_ord,
+            reader,
+            field,
+            fast_field_cache,
+            desc,
+            global,
+            opened_col,
+            total_matches: 0,
+            heap: RawTopK::new(limit, desc, missing),
+            skip_values: false,
+            col_err: None,
+            seg_best: None,
+            is_full: false,
+            local_cutoff,
+            vals: [T::default(); BATCH_LEN],
+            opt_vals: [None; BATCH_LEN],
+            doc_buf: [0; BATCH_LEN],
+            doc_buf_len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_doc(&mut self, doc: DocId, open: ColumnOpener<T>) {
+        self.doc_buf[self.doc_buf_len] = doc;
+        self.doc_buf_len += 1;
+        if self.doc_buf_len == BATCH_LEN {
+            let buf = self.doc_buf;
+            self.doc_buf_len = 0;
+            self.process_batch(&buf, open);
+        }
+    }
+
+    #[inline]
+    fn flush_buf(&mut self, open: ColumnOpener<T>) {
+        if self.doc_buf_len > 0 {
+            let len = self.doc_buf_len;
+            let buf = self.doc_buf;
+            self.doc_buf_len = 0;
+            self.process_batch(&buf[..len], open);
+        }
+    }
+
+    fn process_batch(&mut self, docs: &[DocId], open: ColumnOpener<T>) {
+        if docs.is_empty() || self.col_err.is_some() {
+            return;
+        }
+        self.total_matches += docs.len() as u64;
+        if self.skip_values {
+            return;
+        }
+
+        if self.opened_col.is_none() {
+            match open(&self.reader, &self.field, self.fast_field_cache.as_deref()) {
+                Ok(col_opt) => {
+                    if let Some(col) = &col_opt {
+                        self.is_full = col.get_cardinality() == Cardinality::Full;
+                        if col.num_docs() > 0 {
+                            self.seg_best = Some(if self.desc {
+                                col.max_value().to_u64()
+                            } else {
+                                col.min_value().to_u64()
+                            });
+                        }
+                    }
+                    self.opened_col = Some(col_opt);
+                }
+                Err(e) => {
+                    self.col_err = Some(e);
+                    return;
+                }
+            }
+        } else if self.seg_best.is_none() {
+            if let Some(Some(col)) = &self.opened_col {
+                self.is_full = col.get_cardinality() == Cardinality::Full;
+                if col.num_docs() > 0 {
+                    self.seg_best = Some(if self.desc {
+                        col.max_value().to_u64()
+                    } else {
+                        col.min_value().to_u64()
+                    });
+                }
+            }
+        }
+
+        if let Some(gc) = self.global.load() {
+            self.local_cutoff = Some(match self.local_cutoff {
+                Some(lc) if self.desc => lc.max(gc),
+                Some(lc) => lc.min(gc),
+                None => gc,
+            });
+        }
+
+        let Some(Some(col)) = &self.opened_col else {
+            if self.global.can_prune && self.local_cutoff.is_some() {
+                self.skip_values = true;
+                return;
+            }
+            for &doc in docs {
+                self.heap.push(RawEntry::missing(doc));
+            }
+            if self.heap.is_full() {
+                self.skip_values = true;
+            }
+            return;
+        };
+
+        if let (Some(sb), Some(lc)) = (self.seg_best, self.local_cutoff) {
+            if (self.is_full || self.global.can_prune) && self.global.seg_pruned(sb, lc) {
+                self.skip_values = true;
+                return;
+            }
+        }
+
+        if self.is_full {
+            for chunk in docs.chunks(BATCH_LEN) {
+                let n = chunk.len();
+                col.values.get_vals(chunk, &mut self.vals[..n]);
+                if let Some(lc) = self.local_cutoff {
+                    if self.desc {
+                        for i in 0..n {
+                            let u = self.vals[i].to_u64();
+                            if u < lc {
+                                continue;
+                            }
+                            if self.heap.push(RawEntry::present(u, chunk[i])) {
+                                if let Some(worst) = self.heap.full_present_worst() {
+                                    if worst > lc {
+                                        self.local_cutoff = Some(worst);
+                                        self.global.publish(worst);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for i in 0..n {
+                            let u = self.vals[i].to_u64();
+                            if u > lc {
+                                continue;
+                            }
+                            if self.heap.push(RawEntry::present(u, chunk[i])) {
+                                if let Some(worst) = self.heap.full_present_worst() {
+                                    if worst < lc {
+                                        self.local_cutoff = Some(worst);
+                                        self.global.publish(worst);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for i in 0..n {
+                        let u = self.vals[i].to_u64();
+                        if self.heap.push(RawEntry::present(u, chunk[i])) {
+                            if let Some(worst) = self.heap.full_present_worst() {
+                                self.local_cutoff = Some(worst);
+                                self.global.publish(worst);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for chunk in docs.chunks(BATCH_LEN) {
+                let n = chunk.len();
+                self.opt_vals[..n].fill(None);
+                col.first_vals(chunk, &mut self.opt_vals[..n]);
+                for i in 0..n {
+                    let entry = match self.opt_vals[i] {
+                        Some(v) => {
+                            let u = v.to_u64();
+                            if let Some(lc) = self.local_cutoff {
+                                if self.global.can_prune
+                                    && ((self.desc && u < lc) || (!self.desc && u > lc))
+                                {
+                                    continue;
+                                }
+                            }
+                            RawEntry::present(u, chunk[i])
+                        }
+                        None => {
+                            if self.global.can_prune && self.local_cutoff.is_some() {
+                                continue;
+                            }
+                            RawEntry::missing(chunk[i])
+                        }
+                    };
+                    if self.heap.push(entry) {
+                        if let Some(worst) = self.heap.full_present_worst() {
+                            let improved = match self.local_cutoff {
+                                None => true,
+                                Some(lc) if self.desc => worst > lc,
+                                Some(lc) => worst < lc,
+                            };
+                            if improved {
+                                self.local_cutoff = Some(worst);
+                                self.global.publish(worst);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self, to_sort_value: &impl Fn(u64) -> SortValue) -> FastSortFruit {
+        if let Some(err) = self.col_err {
+            return FastSortFruit {
+                candidates: Vec::new(),
+                total_matches: self.total_matches,
+                error: Some(err),
+            };
+        }
+        let candidates = self
+            .heap
+            .into_vec()
+            .into_iter()
+            .map(|entry| {
+                let key = if entry.missing {
+                    SortValue::Missing
+                } else {
+                    to_sort_value(entry.val)
+                };
+                SortCandidate {
+                    addr: DocAddress::new(self.segment_ord, entry.doc),
+                    score: 0.0,
+                    keys: SortKeys::Single(key),
+                }
+            })
+            .collect();
+        FastSortFruit {
+            candidates,
+            total_matches: self.total_matches,
+            error: None,
+        }
+    }
+}
+
+fn open_i64(
+    seg: &SegmentReader,
+    field: &str,
+    cache: Option<&FastFieldCache>,
+) -> tantivy::Result<Option<Column<i64>>> {
+    match cache {
+        Some(c) => c.get_i64(seg, field),
+        None => seg.fast_fields().column_opt(field),
+    }
+}
+
+fn open_date(
+    seg: &SegmentReader,
+    field: &str,
+    cache: Option<&FastFieldCache>,
+) -> tantivy::Result<Option<Column<DateTime>>> {
+    match cache {
+        Some(c) => c.get_date(seg, field),
+        None => seg.fast_fields().column_opt(field),
+    }
+}
+
+enum FastNumericSortSegmentInner {
+    I64(TypedFastSortSegment<i64>),
+    Date(TypedFastSortSegment<DateTime>),
+}
+
+pub(super) struct FastNumericSortSegmentCollector(FastNumericSortSegmentInner);
+
+impl SegmentCollector for FastNumericSortSegmentCollector {
     type Fruit = FastSortFruit;
 
-    fn collect(&mut self, _doc: DocId, _score: Score) {}
+    #[inline]
+    fn collect(&mut self, doc: DocId, _score: Score) {
+        match &mut self.0 {
+            FastNumericSortSegmentInner::I64(s) => s.push_doc(doc, open_i64),
+            FastNumericSortSegmentInner::Date(s) => s.push_doc(doc, open_date),
+        }
+    }
 
-    fn harvest(self) -> Self::Fruit {
-        FastSortFruit {
-            candidates: Vec::new(),
-            total_matches: 0,
+    #[inline]
+    fn collect_block(&mut self, docs: &[DocId]) {
+        match &mut self.0 {
+            FastNumericSortSegmentInner::I64(s) => {
+                if s.doc_buf_len > 0 {
+                    s.flush_buf(open_i64);
+                }
+                s.process_batch(docs, open_i64);
+            }
+            FastNumericSortSegmentInner::Date(s) => {
+                if s.doc_buf_len > 0 {
+                    s.flush_buf(open_date);
+                }
+                s.process_batch(docs, open_date);
+            }
+        }
+    }
+
+    fn harvest(mut self) -> Self::Fruit {
+        match &mut self.0 {
+            FastNumericSortSegmentInner::I64(s) => s.flush_buf(open_i64),
+            FastNumericSortSegmentInner::Date(s) => s.flush_buf(open_date),
+        }
+        match self.0 {
+            FastNumericSortSegmentInner::I64(s) => s.finish(&|u| SortValue::I64(i64::from_u64(u))),
+            FastNumericSortSegmentInner::Date(s) => {
+                s.finish(&|u| SortValue::I64(DateTime::from_u64(u).into_timestamp_millis()))
+            }
         }
     }
 }
 
 impl Collector for FastNumericSortCollector {
     type Fruit = (Vec<SortCandidate>, u64);
-    type Child = DummySegmentCollector;
+    type Child = FastNumericSortSegmentCollector;
 
     fn for_segment(
         &self,
-        _segment_local_id: SegmentOrdinal,
-        _segment: &SegmentReader,
+        segment_local_id: SegmentOrdinal,
+        segment: &SegmentReader,
     ) -> tantivy::Result<Self::Child> {
-        Ok(DummySegmentCollector)
+        Ok(FastNumericSortSegmentCollector(match self.kind {
+            NumericSortKind::I64 => FastNumericSortSegmentInner::I64(TypedFastSortSegment::new(
+                segment_local_id,
+                segment.clone(),
+                self.field.clone(),
+                self.fast_field_cache.clone(),
+                self.desc,
+                self.missing,
+                self.limit,
+                Arc::clone(&self.global),
+                None,
+            )),
+            NumericSortKind::Date => FastNumericSortSegmentInner::Date(TypedFastSortSegment::new(
+                segment_local_id,
+                segment.clone(),
+                self.field.clone(),
+                self.fast_field_cache.clone(),
+                self.desc,
+                self.missing,
+                self.limit,
+                Arc::clone(&self.global),
+                None,
+            )),
+        }))
     }
 
     fn requires_scoring(&self) -> bool {
@@ -613,29 +838,17 @@ impl Collector for FastNumericSortCollector {
         segment_ord: SegmentOrdinal,
         reader: &SegmentReader,
     ) -> tantivy::Result<FastSortFruit> {
-        let field = &self.field;
-        let cache = self.fast_field_cache.as_deref();
         match self.kind {
-            NumericSortKind::I64 => self.collect_typed_segment(
-                weight,
-                segment_ord,
-                reader,
-                |seg| match cache {
-                    Some(c) => c.get_i64(seg, field),
-                    None => seg.fast_fields().column_opt(field),
-                },
-                |u| SortValue::I64(i64::from_u64(u)),
-            ),
-            NumericSortKind::Date => self.collect_typed_segment(
-                weight,
-                segment_ord,
-                reader,
-                |seg| match cache {
-                    Some(c) => c.get_date(seg, field),
-                    None => seg.fast_fields().column_opt(field),
-                },
-                |u| SortValue::I64(DateTime::from_u64(u).into_timestamp_millis()),
-            ),
+            NumericSortKind::I64 => {
+                self.collect_typed_segment(weight, segment_ord, reader, open_i64, |u| {
+                    SortValue::I64(i64::from_u64(u))
+                })
+            }
+            NumericSortKind::Date => {
+                self.collect_typed_segment(weight, segment_ord, reader, open_date, |u| {
+                    SortValue::I64(DateTime::from_u64(u).into_timestamp_millis())
+                })
+            }
         }
     }
 
@@ -646,6 +859,9 @@ impl Collector for FastNumericSortCollector {
         let mut total_matches = 0u64;
         let mut non_empty: Vec<Vec<SortCandidate>> = Vec::new();
         for fruit in segment_fruits {
+            if let Some(err) = fruit.error {
+                return Err(err);
+            }
             total_matches += fruit.total_matches;
             if !fruit.candidates.is_empty() {
                 non_empty.push(fruit.candidates);

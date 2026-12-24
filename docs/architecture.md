@@ -14,6 +14,7 @@ The server supports a subset of the Elasticsearch v8 API. It sends the `X-Elasti
 | Scroll | Each keep-alive is limited to five minutes. The server rejects scroll requests with `from > 0`, `search_after`, `collapse`, or aggregations. |
 | Nested documents | The engine flattens objects into dotted fields. Conditions on different fields can match different objects in the same array. |
 | Native API | `/v1/indexes`, `/v1/bulk`, and `/v1/search` use their own request and response formats. |
+| Index maintenance | `POST /{index}/_forcemerge` (or `/_forcemerge`) merges segments and expunges deletes. `GET`/`POST /{index}/_disk_usage` (or `/_disk_usage`) reports Tantivy per-component and per-field storage bytes. |
 | Operations | `/_live` reports liveness, `/_ready` checks readiness, and `/_metrics` exposes Prometheus metrics. |
 
 ### Elasticsearch client identification
@@ -41,6 +42,15 @@ Document and bulk writes default to waiting for a commit and reader reload. With
 ## Indexing and query execution
 
 The schema stores `_id` as an exact, sortable string and `_source` as JSON. A multi-field mapping can index a single source value as both analyzed text and an exact keyword, such as `category` and `category.keyword`.
+
+An index can optionally declare `settings.index.sort` (or flat `index.sort.field` / `index.sort.order`) with a single `long`, `date`, `double`, or `boolean` field that has doc values enabled. Tantivy sorts segments by that field at index and merge time. When a query sorts by that same field with `track_total_hits: false` and no scoring, the fast numeric sort collector stops scanning each segment once it collects `from + size` live hits.
+
+When a single-index search requests both hits (`size > 0`) and aggregations without `collapse` or `post_filter`, the engine composes the hits collector with fast-batch and native aggregation collectors in a single postings traversal. A Tantivy `Warmer` pre-warms numeric and date fast-field columns on newly committed or merged segments before publication and garbage-collects cache entries by live `SearcherGeneration`.
+
+### Segment compaction and storage inspection
+
+- `POST /{index}/_forcemerge` and `POST /_forcemerge` accept `max_num_segments` (positive integer, default `1`), `only_expunge_deletes` (default `false`), and `flush` (default `true`). The route is exempt from the default HTTP request timeout. Explicit closed index targets return HTTP 400; wildcard and global targets skip closed indexes.
+- `GET` or `POST` to `/{index}/_disk_usage` or `/_disk_usage` inspects Tantivy's `Searcher::space_usage()` and returns total `store_size_in_bytes`, `num_docs`, `deleted_docs`, `segments`, per-component bytes (`store`, `postings`, `positions`, `termdict`, `fast_fields`, `fieldnorms`, `deletes`), and per-field totals. `GET /_stats` and `GET /{index}/_stats` also report live `docs.deleted` and `segments.count`.
 
 The query compiler resolves fields against each index's schema. The custom `intervals` query uses token positions for ordered phrases and proximity matches. Highlighting reads the original text before source filtering, so a response can include a highlighted passage while omitting the full text from `_source`.
 

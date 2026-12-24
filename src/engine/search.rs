@@ -755,7 +755,6 @@ pub(super) fn execute_single_index_hits(
         track_scores,
         force_scoring_for_filter,
         sort_specs,
-        has_explicit_sort,
         search_after,
         collapse,
         fast_field_cache,
@@ -816,35 +815,7 @@ pub(super) fn execute_single_index_hits(
             (td, cnt)
         };
         let search_ms = t_search.elapsed().as_millis() as u64;
-
-        let t_hydrate = Instant::now();
-        let max_score = top_docs.first().map(|(s, _)| *s as f64);
-        let mut hits = Vec::with_capacity(size.min(top_docs.len()));
-        for (score, addr) in top_docs.into_iter().skip(from).take(size) {
-            let sort_out = if has_explicit_sort {
-                Some(vec![SortValue::F64(score as f64)])
-            } else {
-                None
-            };
-            hits.push(hydrate_hit(
-                ctx.hit,
-                addr,
-                Some(score as f64),
-                sort_out,
-                None,
-                None,
-            )?);
-        }
-        let hydrate_ms = t_hydrate.elapsed().as_millis() as u64;
-        return Ok(HitResult {
-            hits,
-            total,
-            max_score,
-            timings: HitPhaseTimings {
-                search_ms,
-                hydrate_ms,
-            },
-        });
+        return hydrate_score_hits(ctx, top_docs, total, search_ms);
     }
 
     // Fast path: single-field `i64` / `date` sort without scoring or `search_after`.
@@ -872,26 +843,7 @@ pub(super) fn execute_single_index_hits(
             } else {
                 candidates.len() as u64
             };
-            let t_hydrate = Instant::now();
-            let mut hits = Vec::with_capacity(size.min(candidates.len()));
-            for cand in candidates.into_iter().skip(from).take(size) {
-                let sort_out = if has_explicit_sort {
-                    Some(cand.keys.into_vec())
-                } else {
-                    None
-                };
-                hits.push(hydrate_hit(ctx.hit, cand.addr, None, sort_out, None, None)?);
-            }
-            let hydrate_ms = t_hydrate.elapsed().as_millis() as u64;
-            return Ok(HitResult {
-                hits,
-                total,
-                max_score: None,
-                timings: HitPhaseTimings {
-                    search_ms,
-                    hydrate_ms,
-                },
-            });
+            return hydrate_sorted_hits(ctx, candidates, total, None, false, search_ms);
         }
     }
 
@@ -912,15 +864,171 @@ pub(super) fn execute_single_index_hits(
         run_search_with_executor(searcher, query, &collector, executor)?;
     let search_ms = t_search.elapsed().as_millis() as u64;
 
+    hydrate_sorted_hits(
+        ctx,
+        candidates,
+        total_matches,
+        max_score,
+        expose_score,
+        search_ms,
+    )
+}
+
+/// Executes single-index hits together with an additional Tantivy `Collector` (typically
+/// fast-batch and/or native aggregations) in a single postings traversal.
+///
+/// Caller guarantees `ctx.size > 0` and `ctx.collapse.is_none()`.
+pub(super) fn execute_single_index_hits_with_collector<C: Collector>(
+    ctx: SearchContext<'_>,
+    extra: C,
+    executor: Option<&Executor>,
+) -> Result<(HitResult, C::Fruit)> {
+    let HitContext { searcher, .. } = ctx.hit;
+    let SearchContext {
+        query,
+        from,
+        size,
+        track_total_hits,
+        track_scores,
+        force_scoring_for_filter,
+        sort_specs,
+        search_after,
+        fast_field_cache,
+        ..
+    } = ctx;
+
+    let limit = from + size;
+    let is_pure_score_desc = sort_specs.len() == 1
+        && matches!(sort_specs[0], SortSpec::Score { desc: true })
+        && search_after.is_none();
+
+    if is_pure_score_desc {
+        let t_search = Instant::now();
+        let (top_docs, total, extra_fruit): (Vec<(Score, DocAddress)>, u64, C::Fruit) =
+            if track_total_hits {
+                let ((td, cnt), ef) = run_search_with_executor(
+                    searcher,
+                    query,
+                    &((TopDocs::with_limit(limit).order_by_score(), Count), extra),
+                    executor,
+                )?;
+                (td, cnt as u64, ef)
+            } else {
+                let (td, ef) = run_search_with_executor(
+                    searcher,
+                    query,
+                    &(TopDocs::with_limit(limit).order_by_score(), extra),
+                    executor,
+                )?;
+                let cnt = td.len() as u64;
+                (td, cnt, ef)
+            };
+        let search_ms = t_search.elapsed().as_millis() as u64;
+        let hit_result = hydrate_score_hits(ctx, top_docs, total, search_ms)?;
+        return Ok((hit_result, extra_fruit));
+    }
+
+    let expose_score = track_scores || SortSpec::includes_score(sort_specs);
+    let compute_score = expose_score || force_scoring_for_filter;
+
+    if !compute_score && search_after.is_none() {
+        if let Some(fast_collector) = fast_sort::FastNumericSortCollector::try_new(
+            sort_specs,
+            limit,
+            track_total_hits,
+            fast_field_cache.cloned(),
+            searcher.index().settings().sort_by_field.as_ref(),
+        ) {
+            let t_search = Instant::now();
+            let ((candidates, total_matches), extra_fruit) =
+                run_search_with_executor(searcher, query, &(fast_collector, extra), executor)?;
+            let search_ms = t_search.elapsed().as_millis() as u64;
+            let total = if track_total_hits {
+                total_matches
+            } else {
+                candidates.len() as u64
+            };
+            let hit_result = hydrate_sorted_hits(ctx, candidates, total, None, false, search_ms)?;
+            return Ok((hit_result, extra_fruit));
+        }
+    }
+
+    let collector = SortedTopDocsCollector {
+        limit,
+        sort_specs: Arc::from(sort_specs),
+        search_after: search_after.cloned(),
+        expose_score,
+        compute_score,
+        fast_field_cache: fast_field_cache.cloned(),
+    };
+    let t_search = Instant::now();
+    let ((candidates, total_matches, max_score), extra_fruit) =
+        run_search_with_executor(searcher, query, &(collector, extra), executor)?;
+    let search_ms = t_search.elapsed().as_millis() as u64;
+    let hit_result = hydrate_sorted_hits(
+        ctx,
+        candidates,
+        total_matches,
+        max_score,
+        expose_score,
+        search_ms,
+    )?;
+    Ok((hit_result, extra_fruit))
+}
+
+fn hydrate_score_hits(
+    ctx: SearchContext<'_>,
+    top_docs: Vec<(Score, DocAddress)>,
+    total: u64,
+    search_ms: u64,
+) -> Result<HitResult> {
     let t_hydrate = Instant::now();
-    let mut hits = Vec::with_capacity(size.min(candidates.len()));
-    for cand in candidates.into_iter().skip(from).take(size) {
+    let max_score = top_docs.first().map(|(s, _)| *s as f64);
+    let mut hits = Vec::with_capacity(ctx.size.min(top_docs.len()));
+    for (score, addr) in top_docs.into_iter().skip(ctx.from).take(ctx.size) {
+        let sort_out = if ctx.has_explicit_sort {
+            Some(vec![SortValue::F64(score as f64)])
+        } else {
+            None
+        };
+        hits.push(hydrate_hit(
+            ctx.hit,
+            addr,
+            Some(score as f64),
+            sort_out,
+            None,
+            None,
+        )?);
+    }
+    let hydrate_ms = t_hydrate.elapsed().as_millis() as u64;
+    Ok(HitResult {
+        hits,
+        total,
+        max_score,
+        timings: HitPhaseTimings {
+            search_ms,
+            hydrate_ms,
+        },
+    })
+}
+
+fn hydrate_sorted_hits(
+    ctx: SearchContext<'_>,
+    candidates: Vec<SortCandidate>,
+    total: u64,
+    max_score: Option<f64>,
+    expose_score: bool,
+    search_ms: u64,
+) -> Result<HitResult> {
+    let t_hydrate = Instant::now();
+    let mut hits = Vec::with_capacity(ctx.size.min(candidates.len()));
+    for cand in candidates.into_iter().skip(ctx.from).take(ctx.size) {
         let hit_score = if expose_score {
             Some(cand.score as f64)
         } else {
             None
         };
-        let sort_out = if has_explicit_sort || search_after.is_some() {
+        let sort_out = if ctx.has_explicit_sort || ctx.search_after.is_some() {
             Some(cand.keys.into_vec())
         } else {
             None
@@ -930,10 +1038,9 @@ pub(super) fn execute_single_index_hits(
         )?);
     }
     let hydrate_ms = t_hydrate.elapsed().as_millis() as u64;
-
     Ok(HitResult {
         hits,
-        total: total_matches,
+        total,
         max_score,
         timings: HitPhaseTimings {
             search_ms,

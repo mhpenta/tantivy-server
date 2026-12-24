@@ -608,3 +608,185 @@ async fn composite_merges_keyword_dictionaries_missing_values_and_filing_quarter
         ])
     );
 }
+
+#[tokio::test]
+async fn single_pass_hits_and_aggs_matches_separate_execution() {
+    let dir = TempDir::new().unwrap();
+    let engine = Engine::open(
+        DataConfig {
+            dir: dir.path().to_string_lossy().into(),
+            ..Default::default()
+        },
+        WriterConfig {
+            commit_interval_ms: 50,
+            group_commit_window_ms: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    engine
+        .create_index(
+            "filings",
+            CreateIndexRequest {
+                mappings: Some(json!({
+                    "properties": {
+                        "form": { "type": "keyword" },
+                        "cik": { "type": "long" },
+                        "amount": { "type": "double" },
+                        "day": { "type": "date" },
+                        "stored_tag": { "type": "keyword", "doc_values": false },
+                        "body": { "type": "text" }
+                    }
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let managed = engine.get_index("filings").await.unwrap();
+    // Commit in 2 separate batches so the single-pass tuple collectors exercise segment merging.
+    for (batch, docs) in [
+        vec![
+            ("1", json!({"form":"10-K","cik":10,"amount":100.0,"day":"2024-01-10","stored_tag":"alpha","body":"liquid cooling revenue growth"})),
+            ("2", json!({"form":"10-Q","cik":10,"amount":50.0,"day":"2024-02-15","stored_tag":"beta","body":"liquid cooling capacity expansion"})),
+            ("3", json!({"form":"10-K","cik":20,"amount":200.0,"day":"2024-03-20","stored_tag":"alpha","body":"revenue margin outlook"})),
+        ],
+        vec![
+            ("4", json!({"form":"8-K","cik":30,"amount":25.0,"day":"2024-04-05","stored_tag":"gamma","body":"liquid cooling contract"})),
+            ("5", json!({"form":"10-Q","cik":20,"amount":150.0,"day":"2024-05-12","stored_tag":"beta","body":"liquid cooling data center"})),
+            ("6", json!({"form":"10-K","cik":30,"amount":300.0,"day":"2024-06-18","stored_tag":"alpha","body":"liquid cooling revenue revenue"})),
+        ],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let items = managed
+            .bulk(
+                docs.into_iter()
+                    .map(|(id, source)| BulkAction::Index {
+                        id: id.into(),
+                        source,
+                    })
+                    .collect(),
+                RefreshPolicy::WaitFor,
+            )
+            .await
+            .unwrap();
+        assert!(items.iter().all(|i| i.error.is_none()), "batch {batch}");
+    }
+
+    let aggs = json!({
+        "by_form": { "terms": { "field": "form" } },
+        "unique_ciks": { "cardinality": { "field": "cik" } },
+        "amount_stats": { "stats": { "field": "amount" } },
+        "by_stored": { "terms": { "field": "stored_tag" } },
+        "high_amount": {
+            "filter": { "range": { "amount": { "gte": 100.0 } } },
+            "aggs": { "sum_high": { "sum": { "field": "amount" } } }
+        }
+    });
+
+    let cases = [
+        // 1. Pure BM25 + track_total_hits: true + all 4 agg classes.
+        json!({
+            "size": 3,
+            "track_total_hits": true,
+            "query": { "match": { "body": "liquid cooling" } },
+            "aggs": aggs
+        }),
+        // 2. Pure BM25 + track_total_hits: false + fast_batch only.
+        json!({
+            "size": 2,
+            "track_total_hits": false,
+            "query": { "match": { "body": "liquid cooling" } },
+            "aggs": { "by_form": { "terms": { "field": "form" } } }
+        }),
+        // 3. Explicit date sort + track_scores: true + native only.
+        json!({
+            "size": 4,
+            "track_scores": true,
+            "sort": [{ "day": { "order": "desc" } }],
+            "query": { "match": { "body": "liquid" } },
+            "aggs": { "amount_stats": { "stats": { "field": "amount" } } }
+        }),
+        // 4. Explicit numeric sort without scoring + fast_batch + native.
+        json!({
+            "from": 1,
+            "size": 3,
+            "sort": [{ "amount": { "order": "desc" } }],
+            "query": { "match_all": {} },
+            "aggs": {
+                "by_form": { "terms": { "field": "form" } },
+                "amount_stats": { "stats": { "field": "amount" } }
+            }
+        }),
+        // 5. function_score with min_score + fast_batch + native.
+        json!({
+            "size": 5,
+            "query": {
+                "function_score": {
+                    "query": { "match_all": {} },
+                    "field_value_factor": { "field": "amount" },
+                    "boost_mode": "replace",
+                    "min_score": 100.0
+                }
+            },
+            "aggs": {
+                "by_form": { "terms": { "field": "form" } },
+                "amount_stats": { "stats": { "field": "amount" } }
+            }
+        }),
+    ];
+
+    for case in cases {
+        let combined = engine.search_es(&["filings".into()], &case).await.unwrap();
+
+        let mut hits_only_req = case.clone();
+        hits_only_req.as_object_mut().unwrap().remove("aggs");
+        let hits_only = engine
+            .search_es(&["filings".into()], &hits_only_req)
+            .await
+            .unwrap();
+
+        let mut aggs_only_req = case.clone();
+        aggs_only_req["size"] = json!(0);
+        aggs_only_req.as_object_mut().unwrap().remove("from");
+        aggs_only_req.as_object_mut().unwrap().remove("sort");
+        let aggs_only = engine
+            .search_es(&["filings".into()], &aggs_only_req)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            combined["hits"], hits_only["hits"],
+            "hits mismatch for {case}"
+        );
+        assert_eq!(
+            combined["aggregations"], aggs_only["aggregations"],
+            "aggs mismatch for {case}"
+        );
+    }
+
+    // 6. post_filter must still filter hits while leaving aggregations unfiltered.
+    let pf_resp = engine
+        .search_es(
+            &["filings".into()],
+            &json!({
+                "size": 10,
+                "query": { "match": { "body": "liquid" } },
+                "post_filter": { "term": { "form": "10-K" } },
+                "aggs": { "by_form": { "terms": { "field": "form" } } }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pf_resp["hits"]["total"]["value"], 2);
+    let form_buckets = pf_resp["aggregations"]["by_form"]["buckets"]
+        .as_array()
+        .unwrap();
+    assert_eq!(form_buckets.len(), 3);
+
+    engine.shutdown().await;
+}
