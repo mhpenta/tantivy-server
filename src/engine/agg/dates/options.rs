@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{AggContext, BucketOrder, CalendarInterval};
+use crate::engine::date_math::aggregation_date;
 use crate::engine::request::or_default;
 use crate::engine::schema::FieldKind;
 use crate::engine::tz::{format_es_date, TimeZone};
@@ -79,7 +80,7 @@ impl<'a> HistogramOptions<'a> {
         let extended_bounds = raw
             .get("extended_bounds")
             .and_then(Value::as_object)
-            .map(|bounds| ExtendedBounds::parse(bounds, &date.tz))
+            .map(|bounds| ExtendedBounds::parse(bounds, &date.tz, shards[0].now_ms()))
             .transpose()?;
         Ok(Self {
             date,
@@ -97,10 +98,10 @@ pub(super) struct ExtendedBounds {
 }
 
 impl ExtendedBounds {
-    fn parse(raw: &Map<String, Value>, tz: &TimeZone) -> Result<Self> {
+    fn parse(raw: &Map<String, Value>, tz: &TimeZone, now_ms: i64) -> Result<Self> {
         let bound = |key: &str| {
             raw.get(key)
-                .and_then(|v| tz.parse_agg_date(v))
+                .and_then(|v| aggregation_date(v, tz, now_ms))
                 .ok_or_else(|| {
                     AppError::Invalid(format!("extended_bounds.{key} must be a valid date"))
                 })
@@ -140,7 +141,7 @@ impl<'a> DateRangeOptions<'a> {
         }
         let mut ranges = Vec::with_capacity(entries.len());
         for (i, entry) in entries.iter().enumerate() {
-            ranges.push(DateRangeBound::parse(entry, i, &date)?);
+            ranges.push(DateRangeBound::parse(entry, i, &date, shards[0].now_ms())?);
         }
         // Unbounded starts come first and unbounded ends last.
         ranges.sort_by_key(|r| (r.from_ms, r.to_ms.is_none(), r.to_ms));
@@ -156,7 +157,7 @@ pub(super) struct DateRangeBound {
 }
 
 impl DateRangeBound {
-    fn parse(raw: &Value, i: usize, date: &DateOptions<'_>) -> Result<Self> {
+    fn parse(raw: &Value, i: usize, date: &DateOptions<'_>, now_ms: i64) -> Result<Self> {
         let obj = raw.as_object().ok_or_else(|| {
             AppError::Invalid(format!("date_range ranges[{i}] must be an object"))
         })?;
@@ -164,7 +165,7 @@ impl DateRangeBound {
             obj.get(key)
                 .filter(|v| !v.is_null())
                 .map(|v| {
-                    date.tz.parse_agg_date(v).ok_or_else(|| {
+                    aggregation_date(v, &date.tz, now_ms).ok_or_else(|| {
                         AppError::Invalid(format!("date_range ranges[{i}].{key} invalid date"))
                     })
                 })

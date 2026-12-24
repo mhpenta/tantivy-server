@@ -103,11 +103,11 @@ pub(super) fn compile(
         "bool" => BoolOptions::try_from(value)?.compile(mode, hl, ctx)?,
         "term" => {
             priority = Priority::Exact;
-            compile_term(TermOptions::try_from(value)?, schema, mode, hl)?
+            compile_term(TermOptions::try_from(value)?, ctx.now_ms, schema, mode, hl)?
         }
         "terms" => {
             priority = Priority::Exact;
-            compile_terms(TermsOptions::try_from(value)?, schema)?
+            compile_terms(TermsOptions::try_from(value)?, ctx.now_ms, schema)?
         }
         "ids" => {
             priority = Priority::Exact;
@@ -135,7 +135,7 @@ pub(super) fn compile(
             if input.options.operator == Operator::And {
                 priority = Priority::PhraseOrConjunction;
             }
-            compile_match_field(field, input, schema, index, clause, hl)?
+            compile_match_field(field, input, ctx.now_ms, schema, index, clause, hl)?
         }
         "match_phrase" | "match_phrase_prefix" => {
             let (field, raw) = single_entry(value, name)?;
@@ -145,9 +145,14 @@ pub(super) fn compile(
             }
             compile_phrase_field(field, options, schema, index, mode, hl)?
         }
-        "multi_match" => {
-            compile_multi_match(MultiMatchOptions::try_from(value)?, schema, index, mode, hl)?
-        }
+        "multi_match" => compile_multi_match(
+            MultiMatchOptions::try_from(value)?,
+            ctx.now_ms,
+            schema,
+            index,
+            mode,
+            hl,
+        )?,
         "intervals" => {
             priority = Priority::PhraseOrConjunction;
             IntervalOptions::try_from(value)?.compile(mode, hl, ctx)?

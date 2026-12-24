@@ -571,6 +571,7 @@ impl ManagedIndex {
     pub(super) async fn pin_for_scroll(
         &self,
         request: &SearchRequest,
+        now_ms: i64,
     ) -> Result<PinnedScrollShard> {
         let handle = self.read_handle().await?;
         let reader = handle.pin();
@@ -578,7 +579,7 @@ impl ManagedIndex {
         let lifetime = Arc::downgrade(&handle.scroll_lifetime);
         drop(handle);
 
-        let plan = reader.plan(&self.schema, request)?;
+        let plan = reader.plan(&self.schema, request, now_ms)?;
         Ok(PinnedScrollShard {
             lifetime,
             index_name: self.name.clone(),
@@ -746,6 +747,10 @@ impl ManagedIndex {
     }
 
     pub async fn count(&self, query_val: Option<&Value>) -> Result<u64> {
+        self.count_at(query_val, Utc::now().timestamp_millis())
+            .await
+    }
+    pub(super) async fn count_at(&self, query_val: Option<&Value>, now_ms: i64) -> Result<u64> {
         let PinnedReader {
             searcher,
             index,
@@ -764,7 +769,7 @@ impl ManagedIndex {
                 };
             let count = match &query_owned {
                 Some(q) => {
-                    let compiled = compile_es_query_with_cache(q, &schema, &index, Some(cache))?;
+                    let compiled = compile_query(q, &schema, &index, Some(&cache), false, now_ms)?;
                     compiled.execute(|query| {
                         Ok(if query_needs_scoring_for_filter(Some(q)) {
                             run_search_with_executor(
@@ -803,7 +808,12 @@ struct QueryPlan {
 }
 
 impl PinnedReader {
-    fn plan(&self, schema: &CompiledSchema, request: &SearchRequest) -> Result<QueryPlan> {
+    fn plan(
+        &self,
+        schema: &CompiledSchema,
+        request: &SearchRequest,
+        now_ms: i64,
+    ) -> Result<QueryPlan> {
         let mut compiled = match &request.query {
             Some(q) => compile_query(
                 q,
@@ -811,8 +821,9 @@ impl PinnedReader {
                 &self.index,
                 Some(&self.cache),
                 request.size > 0 || request.aggregations.is_some(),
+                now_ms,
             )?,
-            None => CompiledQuery::match_all(),
+            None => CompiledQuery::match_all(now_ms),
         };
         if let Some(ms) = request.min_score {
             compiled.query = Box::new(MinScoreQuery::new(compiled.query, ms));
@@ -843,6 +854,7 @@ impl SearchShard {
         request: &'a SearchRequest,
         scoring: bool,
         scope: SearchScope,
+        now_ms: i64,
     ) -> Result<ShardPlan<'a>> {
         let started = Instant::now();
         let schema = &self.managed.schema;
@@ -850,7 +862,7 @@ impl SearchShard {
             compiled,
             agg_query,
             mut sort_specs,
-        } = self.reader.plan(schema, request)?;
+        } = self.reader.plan(schema, request, now_ms)?;
         // Distributed search_after needs a stable ID tie-breaker. Scrolls
         // carry the pinned segment and document address in their own cursor.
         let global_cursor = scope == SearchScope::Distributed && request.sort.is_some();

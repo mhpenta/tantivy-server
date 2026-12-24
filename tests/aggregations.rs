@@ -384,3 +384,227 @@ async fn aggregation_options_preserve_validation_order_and_indexed_errors() {
     }
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn anchored_date_math_respects_the_open_and_closed_edges() {
+    let (_dir, engine) = fixture().await;
+    for (op, bound, expected) in [
+        ("gte", "2024-03-15||/M", 4),
+        ("gt", "2024-03-15||/M", 0),
+        ("lte", "2024-03-15||/M", 6),
+        ("lt", "2024-03-15||/M", 2),
+        ("gt", "2024-02-29||+1d/d", 3),
+        ("lte", "2024-01-31||+1M/M", 2),
+    ] {
+        let body = json!({"size":0,"query":{"range":{"day":{(op):bound}}}});
+        let r = engine.search_es(&["items".into()], &body).await.unwrap();
+        assert_eq!(r["hits"]["total"]["value"], expected, "{body}");
+    }
+    let a = aggregate(
+        &engine,
+        json!({"windows":{"date_range":{"field":"day","ranges":[
+            {"key":"march","from":"2024-02-29||+1d/d","to":"2024-03-01||+1M/M"}
+        ]}}}),
+    )
+    .await;
+    assert_eq!(a["windows"]["buckets"][0]["doc_count"], 3);
+    for bad in ["now/2M", "now+", "now-5q", "2024-13-01||-1d"] {
+        let body = json!({"query":{"range":{"day":{"lt":bad}}}});
+        assert!(
+            engine.search_es(&["items".into()], &body).await.is_err(),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn screens_count_overlaps_within_parent_and_keep_child_scope() {
+    let (_dir, engine) = fixture().await;
+    let filters = json!({"a":{"term":{"label":"a"}},"march":{"range":{"day":{"gte":"2024-03-15||/M"}}},"empty":{"term":{"number":7}}});
+    let body = json!({"size":0,"query":{"term":{"visible":"yes"}},"post_filter":{"term":{"label":"b"}},
+        "aggs":{"screen":{"filters":{"filters":filters,"other_bucket_key":"rest"},"aggs":{"sum":{"sum":{"field":"amount"}}}}}});
+    let result = engine.search_es(&["items".into()], &body).await.unwrap();
+    assert_eq!(result["hits"]["total"]["value"], 2);
+    let buckets = &result["aggregations"]["screen"]["buckets"];
+    for (key, n, total) in [
+        ("a", 2, 60.),
+        ("march", 3, 120.),
+        ("empty", 0, 0.),
+        ("rest", 1, 10.),
+    ] {
+        assert_eq!(buckets[key]["doc_count"], n, "{key}");
+        assert_eq!(buckets[key]["sum"]["value"].as_f64(), Some(total), "{key}");
+        if key != "rest" {
+            let separate = aggregate(
+                &engine,
+                json!({"one":{"filter":filters[key],"aggs":{"sum":{"sum":{"field":"amount"}}}}}),
+            )
+            .await;
+            assert_eq!(buckets[key], separate["one"]);
+        }
+    }
+    let a = aggregate(
+        &engine,
+        json!({"s":{"filters":{"filters":filters,"keyed":false,"other_bucket":true}}}),
+    )
+    .await;
+    let list = a["s"]["buckets"].as_array().unwrap();
+    assert_eq!(list.len(), 4);
+    assert_eq!(
+        list.iter()
+            .map(|b| b["key"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["a", "empty", "march", "_other_"]
+    );
+    assert!(list
+        .iter()
+        .any(|b| b == &json!({"key":"_other_","doc_count":1})));
+}
+
+#[tokio::test]
+async fn composite_orders_pages_and_deduplicates_each_chunk() {
+    let (_dir, engine) = fixture().await;
+    let a = aggregate(
+        &engine,
+        json!({"labels":{"composite":{"sources":[{"issuer":{"terms":{"field":"label"}}}]}}}),
+    )
+    .await;
+    assert_eq!(
+        a["labels"]["buckets"],
+        json!([
+        {"key":{"issuer":"a"},"doc_count":2},{"key":{"issuer":"b"},"doc_count":2},{"key":{"issuer":"c"},"doc_count":1}])
+    );
+    let mut spec = json!({"screen":{"composite":{"size":2,"sources":[
+        {"issuer":{"terms":{"field":"number"}}},{"month":{"date_histogram":{"field":"day","calendar_interval":"1M","order":"desc"}}}
+    ]}}});
+    let mut seen = Vec::new();
+    for len in [2, 2, 1, 0] {
+        let page = aggregate(&engine, spec.clone()).await;
+        let page = &page["screen"];
+        let buckets = page["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), len);
+        if len == 0 {
+            assert!(page.get("after_key").is_none());
+            break;
+        }
+        for bucket in buckets {
+            assert_eq!(bucket["doc_count"], 1);
+            let key = &bucket["key"];
+            seen.push((
+                key["issuer"].as_i64().unwrap(),
+                key["month"].as_i64().unwrap(),
+            ));
+        }
+        spec["screen"]["composite"]["after"] = page["after_key"].clone();
+    }
+    let jan = 1704067200000;
+    let mar = 1709251200000;
+    assert_eq!(seen, [(1, mar), (1, jan), (2, mar), (2, jan), (3, mar)]);
+}
+
+#[tokio::test]
+async fn invalid_screen_options_and_unsafe_cursors_fail_closed() {
+    let (_dir, engine) = fixture().await;
+    let src = json!({"issuer":{"terms":{"field":"number"}}});
+    for bad in [
+        json!({"filters":{"filters":[]}}),
+        json!({"filters":{"filters":{"x":{"match_all":{}}},"other_bucket_key":"x"}}),
+        json!({"filters":{"filters":{"x":{"match_all":{}}},"keyed":"true"}}),
+        json!({"composite":{"sources":[src],"size":1001}}),
+        json!({"composite":{"sources":[src,src]}}),
+        json!({"composite":{"sources":[src],"after":{"issuer":"1"}}}),
+        json!({"composite":{"sources":[src],"after":{"other":1}}}),
+        json!({"composite":{"sources":[src],"after":{"issuer":null}}}),
+        json!({"composite":{"sources":[{"d":{"date_histogram":{"field":"label","calendar_interval":"1q"}}}]}}),
+        json!({"composite":{"sources":[{"x":{"terms":{"field":"stored_amount"}}}]}}),
+        json!({"composite":{"sources":[src]},"aggs":{"m":{"sum":{"field":"amount"}}}}),
+        json!({"filter":{"term":{"label":"none"}},"aggs":{"n":{"composite":{"sources":[src]}}}}),
+    ] {
+        let body = json!({"size":0,"aggs":{"screen":bad}});
+        assert!(
+            engine.search_es(&["items".into()], &body).await.is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn composite_merges_keyword_dictionaries_missing_values_and_filing_quarters() {
+    let (_dir, engine) = fixture().await;
+    engine
+        .create_index(
+            "later",
+            CreateIndexRequest {
+                mappings: Some(
+                    json!({"properties":{"label":{"type":"keyword"},"day":{"type":"date"}}}),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let rows = [
+        json!({"label":["z","b","z"], "day":["2024-03-31","2024-04-01","2024-04-02"]}),
+        json!({"day":"2024-04-03"}),
+    ];
+    let items = engine
+        .get_index("later")
+        .await
+        .unwrap()
+        .bulk(
+            rows.into_iter()
+                .enumerate()
+                .map(|(i, source)| BulkAction::Index {
+                    id: i.to_string(),
+                    source,
+                })
+                .collect(),
+            RefreshPolicy::WaitFor,
+        )
+        .await
+        .unwrap();
+    assert!(items.iter().all(|item| item.error.is_none()));
+    let mut body = json!({"size":0,"aggs":{
+        "issuers":{"composite":{"size":3,"sources":[
+            {"company":{"terms":{"field":"label","missing_bucket":true}}},
+            {"quarter":{"date_histogram":{"field":"day","calendar_interval":"1q"}}}
+        ]}},
+        "also":{"filters":{"filters":{"b":{"term":{"label":"b"}},"q2":{"range":{"day":{"gte":"2024-03-31||+1d/d"}}}}}}
+    }});
+    let mut seen = vec![];
+    for n in [3, 3, 1, 0] {
+        let result = engine
+            .search_es(&["later".into(), "items".into()], &body)
+            .await
+            .unwrap();
+        assert_eq!(result["hits"]["total"]["value"], 8);
+        let screens = &result["aggregations"]["also"]["buckets"];
+        assert_eq!(screens["b"]["doc_count"], 3);
+        assert_eq!(screens["q2"]["doc_count"], 2);
+        let page = &result["aggregations"]["issuers"];
+        let buckets = page["buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), n);
+        for b in buckets {
+            seen.push(json!([
+                b["key"]["company"],
+                b["key"]["quarter"],
+                b["doc_count"]
+            ]));
+        }
+        body["aggs"]["issuers"]["composite"]["after"] = page["after_key"].clone();
+    }
+    let q1 = 1704067200000_i64;
+    let q2 = 1711929600000_i64;
+    assert_eq!(
+        Value::Array(seen),
+        json!([
+            [null, q2, 1],
+            ["a", q1, 3],
+            ["b", q1, 3],
+            ["b", q2, 1],
+            ["c", q1, 1],
+            ["z", q1, 1],
+            ["z", q2, 1]
+        ])
+    );
+}

@@ -35,8 +35,8 @@ use crate::engine::query::options::{
 use crate::engine::query::phrase_prefix::ScoredPhrasePrefixQuery;
 use crate::engine::query::seek_union::SeekableTermUnionQuery;
 use crate::engine::schema::{
-    analyze_terms, parse_date_at, value_as_f64, value_as_i64, value_as_string, Analyzer,
-    CompiledSchema, DayBoundary, FieldKind, FieldSpec, FIELD_ID,
+    analyze_terms, value_as_f64, value_as_i64, value_as_string, Analyzer, CompiledSchema,
+    DayBoundary, FieldKind, FieldSpec, FIELD_ID,
 };
 use crate::error::{AppError, Result};
 
@@ -146,6 +146,7 @@ pub enum RuntimeQueryError {
 
 #[derive(Clone, Copy)]
 pub(crate) struct CompileContext<'a> {
+    pub(crate) now_ms: i64,
     names: Option<&'a RefCell<named::NamedQueries>>,
     pub(crate) schema: &'a CompiledSchema,
     pub(crate) index: &'a Index,
@@ -184,6 +185,7 @@ struct ClauseContext {
 }
 
 pub struct CompiledQuery {
+    pub(super) now_ms: i64,
     names: named::NamedQueries,
     pub query: Box<dyn Query>,
     pub highlight: HighlightSpec,
@@ -191,8 +193,9 @@ pub struct CompiledQuery {
 }
 
 impl CompiledQuery {
-    pub(super) fn match_all() -> Self {
+    pub(super) fn match_all(now_ms: i64) -> Self {
         Self {
+            now_ms,
             names: Default::default(),
             query: Box::new(tantivy::query::AllQuery),
             highlight: Default::default(),
@@ -238,7 +241,14 @@ pub fn compile_es_query_with_cache(
     index: &Index,
     fast_field_cache: Option<Arc<FastFieldCache>>,
 ) -> Result<CompiledQuery> {
-    compile_query(raw, schema, index, fast_field_cache.as_ref(), false)
+    compile_query(
+        raw,
+        schema,
+        index,
+        fast_field_cache.as_ref(),
+        false,
+        chrono::Utc::now().timestamp_millis(),
+    )
 }
 
 pub(super) fn compile_query(
@@ -247,6 +257,7 @@ pub(super) fn compile_query(
     index: &Index,
     fast_field_cache: Option<&Arc<FastFieldCache>>,
     collect_names: bool,
+    now_ms: i64,
 ) -> Result<CompiledQuery> {
     let names = RefCell::default();
     let mut highlight = HighlightSpec::default();
@@ -256,6 +267,7 @@ pub(super) fn compile_query(
         ClauseMode::Scoring.standalone(),
         &mut highlight,
         CompileContext {
+            now_ms,
             schema,
             index,
             runtime_error: &runtime_error,
@@ -264,6 +276,7 @@ pub(super) fn compile_query(
         },
     )?;
     Ok(CompiledQuery {
+        now_ms,
         names: names.into_inner(),
         query,
         highlight,
@@ -298,6 +311,7 @@ fn search_field<'a>(schema: &'a CompiledSchema, name: &str) -> Result<Option<&'a
 
 fn compile_term(
     options: TermOptions<'_>,
+    now_ms: i64,
     schema: &CompiledSchema,
     mode: ClauseMode,
     hl: &mut HighlightSpec,
@@ -311,7 +325,7 @@ fn compile_term(
     if search_field(schema, field_name)?.is_some_and(|s| !s.indexed) {
         return Ok(Box::new(EmptyQuery));
     }
-    let Some(term) = build_exact_term(schema, field_name, term_val)? else {
+    let Some(term) = build_exact_term(schema, field_name, term_val, now_ms)? else {
         return Ok(Box::new(EmptyQuery));
     };
 
@@ -362,7 +376,11 @@ fn ascii_literal_query(field: Field, literal: &str) -> Result<Box<dyn Query>> {
     Ok(Box::new(RegexQuery::from_pattern(&pattern, field)?))
 }
 
-fn compile_terms(options: TermsOptions<'_>, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
+fn compile_terms(
+    options: TermsOptions<'_>,
+    now_ms: i64,
+    schema: &CompiledSchema,
+) -> Result<Box<dyn Query>> {
     let TermsOptions {
         field,
         values,
@@ -371,7 +389,7 @@ fn compile_terms(options: TermsOptions<'_>, schema: &CompiledSchema) -> Result<B
     search_field(schema, field)?;
     let mut terms = Vec::with_capacity(values.len());
     for v in values {
-        if let Some(t) = build_exact_term(schema, field, v)? {
+        if let Some(t) = build_exact_term(schema, field, v, now_ms)? {
             terms.push(t);
         }
     }
@@ -483,6 +501,7 @@ fn compile_pattern(
 fn compile_match_field(
     field_name: &str,
     input: MatchInput<'_>,
+    now_ms: i64,
     schema: &CompiledSchema,
     index: &Index,
     clause: ClauseContext,
@@ -511,7 +530,7 @@ fn compile_match_field(
                 "match.analyzer requires a text field, use the mapped value for '{field_name}'"
             )));
         }
-        let Some(term) = build_exact_term(schema, field_name, query_val)? else {
+        let Some(term) = build_exact_term(schema, field_name, query_val, now_ms)? else {
             return Ok(Box::new(EmptyQuery));
         };
         if let Some(raw) = fuzziness.filter(|v| !v.is_null()) {
@@ -671,6 +690,7 @@ fn phrase_query(
 
 fn compile_multi_match(
     options: MultiMatchOptions<'_>,
+    now_ms: i64,
     schema: &CompiledSchema,
     index: &Index,
     clause_mode: ClauseMode,
@@ -699,7 +719,15 @@ fn compile_multi_match(
             )?,
             MultiMatchType::BestFields(mut input) | MultiMatchType::MostFields(mut input) => {
                 input.options.boost = field_boost;
-                compile_match_field(name, input, schema, index, clause_mode.standalone(), hl)?
+                compile_match_field(
+                    name,
+                    input,
+                    now_ms,
+                    schema,
+                    index,
+                    clause_mode.standalone(),
+                    hl,
+                )?
             }
         };
         sub_queries.push(sub);
@@ -732,6 +760,7 @@ pub(crate) fn build_exact_term(
     schema: &CompiledSchema,
     field_name: &str,
     val: &Value,
+    now_ms: i64,
 ) -> Result<Option<Term>> {
     if field_name == FIELD_ID {
         let Some(s) = value_as_string(val) else {
@@ -788,9 +817,10 @@ pub(crate) fn build_exact_term(
             Ok(Some(Term::from_field_bool(handle, b)))
         }
         FieldKind::Date => {
-            let dt: DateTime = parse_date_at(val, DayBoundary::Start).ok_or_else(|| {
-                AppError::QueryShard(format!("invalid date term for '{field_name}': {val}"))
-            })?;
+            let dt: DateTime =
+                crate::engine::date_math::query_date(val, DayBoundary::Start, now_ms).ok_or_else(
+                    || AppError::QueryShard(format!("invalid date term for '{field_name}': {val}")),
+                )?;
             Ok(Some(Term::from_field_date(handle, dt)))
         }
     }
@@ -918,14 +948,6 @@ fn push_literal(out: &mut String, ch: char, fold_ascii: bool) {
     out.push(ch);
 }
 
-pub(crate) fn escape_regex(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        push_literal(&mut out, ch, false);
-    }
-    out
-}
-
 fn pattern_regex(kind: PatternKind, pattern: &str, fold_ascii: bool) -> String {
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut chars = pattern.chars();
@@ -990,6 +1012,7 @@ mod tests {
             compile_match_field(
                 "body",
                 MatchInput::try_from(&raw)?,
+                0,
                 &schema,
                 &index,
                 clause,

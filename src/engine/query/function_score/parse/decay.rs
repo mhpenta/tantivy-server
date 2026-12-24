@@ -5,9 +5,7 @@ use serde_json::Value;
 
 use super::super::{DecayKind, DecayOrigin, MultiValueMode, ScoreFuncSpec};
 use super::{nonnegative, parse_finite, parse_mode};
-use crate::engine::schema::{
-    parse_date_at, parse_es_duration, CompiledSchema, DayBoundary, FieldKind,
-};
+use crate::engine::schema::{parse_es_duration, CompiledSchema, DayBoundary, FieldKind};
 use crate::error::{AppError, Result};
 
 #[derive(Default)]
@@ -72,9 +70,11 @@ impl<'a> DecayInput<'a> {
                 {
                     now_ns
                 }
-                Some(v) => parse_date_at(v, DayBoundary::Start)
-                    .ok_or_else(|| AppError::Invalid(format!("{path}.origin: invalid date")))?
-                    .into_timestamp_nanos(),
+                Some(v) => {
+                    crate::engine::date_math::query_date(v, DayBoundary::Start, now_ns / 1_000_000)
+                        .ok_or_else(|| AppError::Invalid(format!("{path}.origin: invalid date")))?
+                        .into_timestamp_nanos()
+                }
             };
             let scale = parse_decay_duration_ns(scale, DecayDuration::Scale)
                 .map_err(|e| AppError::Invalid(format!("{path}.scale: {e}")))?;

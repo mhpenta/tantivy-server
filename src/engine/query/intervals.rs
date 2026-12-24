@@ -1,5 +1,6 @@
 mod compile;
 mod options;
+mod tree;
 
 use std::cmp::Ordering;
 
@@ -81,6 +82,7 @@ impl Query for IntervalsQuery {
         Ok(Box::new(IntervalsWeight {
             field: self.field,
             groups: self.grouped_leaves(),
+            tree: None,
             ordered: self.ordered,
             max_gaps: self.max_gaps,
             boost: self.boost,
@@ -89,6 +91,7 @@ impl Query for IntervalsQuery {
 }
 
 struct IntervalsWeight {
+    tree: Option<std::sync::Arc<tree::Rule>>,
     field: Field,
     groups: Vec<(IntervalLeafTerm, usize)>,
     ordered: bool,
@@ -161,13 +164,20 @@ impl Weight for IntervalsWeight {
                     }
                 }
             }
-            if postings_list.is_empty() {
+            if self.tree.is_none() && postings_list.is_empty() {
                 return Ok(Box::new(EmptyScorer));
             }
             leaf_postings.push(LeafPostings::new(postings_list));
             required_counts.push(*req);
         }
 
+        if let Some(rule) = &self.tree {
+            return Ok(Box::new(tree::TreeScorer::new(
+                rule.clone(),
+                leaf_postings,
+                self.boost * boost,
+            )));
+        }
         let mut scorer = IntervalsScorer::new(
             leaf_postings,
             required_counts,

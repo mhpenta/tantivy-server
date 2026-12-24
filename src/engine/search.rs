@@ -424,6 +424,12 @@ impl CollapseSpec {
             let require_name = items.len() > 1;
             let mut seen_names = HashSet::new();
             let mut total_inner_size = 0usize;
+            let mut total_window = 0usize;
+            if items.len() > 16 {
+                return Err(AppError::Invalid(
+                    "collapse supports up to 16 inner_hits definitions".into(),
+                ));
+            }
             for item in items {
                 let ih_obj = item.as_object().ok_or_else(|| {
                     AppError::Invalid("collapse.inner_hits entry must be an object".into())
@@ -504,6 +510,14 @@ impl CollapseSpec {
                     ));
                 }
                 total_inner_size += size;
+                if size > 0 {
+                    total_window += from + size;
+                }
+                if outer_size.saturating_mul(total_window) > 100_000 {
+                    return Err(AppError::Invalid(
+                        "combined inner_hits windows exceed 100000 candidates".into(),
+                    ));
+                }
                 let (sort, has_explicit_sort) = match ih_obj.get("sort").filter(|v| !v.is_null()) {
                     Some(s) => (SortSpec::parse_es_sort(s, schema)?, true),
                     None => (vec![SortSpec::Score { desc: true }], false),
@@ -898,11 +912,66 @@ impl GroupMember {
 struct GroupState {
     head: GroupMember,
     head_keys: Vec<SortValue>,
-    members: Vec<GroupMember>,
 }
 
-/// Collect members across all pinned readers before choosing group heads or
-/// paging inner hits. A group outside one reader's local top K can still win.
+fn compare_heads(a: &GroupState, b: &GroupState, specs: &[SortSpec]) -> Ordering {
+    cmp_sort_keys(&a.head_keys, &b.head_keys, specs).then_with(|| a.head.key().cmp(&b.head.key()))
+}
+
+// Both passes use the same pinned readers, live docs and scoring mode.
+fn visit_collapsed(
+    contexts: &[SearchContext<'_>],
+    collapse: &CollapseSpec,
+    score: bool,
+    inner: bool,
+    mut visit: impl FnMut(CollapseKey, GroupMember, &[SegmentSortReaders]) -> Result<()>,
+) -> Result<()> {
+    for (shard, ctx) in contexts.iter().enumerate() {
+        let searcher = ctx.hit.searcher;
+        let cache = ctx.fast_field_cache.map(Arc::as_ref);
+        let weight = ctx.query.weight(if score {
+            EnableScoring::enabled_from_searcher(searcher)
+        } else {
+            EnableScoring::disabled_from_searcher(searcher)
+        })?;
+        for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
+            let mut scorer = weight.scorer(seg, 1.0)?;
+            let mut doc = scorer.doc();
+            if doc == tantivy::TERMINATED {
+                continue;
+            }
+            let key_reader =
+                SegmentCollapseReader::open_cached(seg, &collapse.field, collapse.kind, cache)?;
+            let sorts = if inner {
+                ctx.collapse
+                    .unwrap_or(collapse)
+                    .inner_hits
+                    .iter()
+                    .map(|ih| SegmentSortReaders::open_cached(seg, &ih.sort, cache))
+                    .collect::<tantivy::Result<Vec<_>>>()?
+            } else {
+                vec![SegmentSortReaders::open_cached(seg, ctx.sort_specs, cache)?]
+            };
+            while doc != tantivy::TERMINATED {
+                if !seg.is_deleted(doc) {
+                    let member = GroupMember {
+                        shard,
+                        addr: DocAddress::new(seg_ord as u32, doc),
+                        score: if score { scorer.score() } else { 0.0 },
+                    };
+                    visit(
+                        key_reader.extract_key(doc, &collapse.field)?,
+                        member,
+                        &sorts,
+                    )?;
+                }
+                doc = scorer.advance();
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn execute_collapsed(
     contexts: &[SearchContext<'_>],
     collapse: &CollapseSpec,
@@ -924,107 +993,50 @@ pub(super) fn execute_collapsed(
     let expose_score = track_scores || SortSpec::includes_score(sort_specs);
     let compute_score = expose_score || force_scoring_for_filter || any_inner_needs_score;
 
-    let collect_members = !collapse.inner_hits.is_empty();
     let mut groups: HashMap<CollapseKey, GroupState> = HashMap::new();
     let mut total_matches = 0u64;
     let mut max_score: Option<f64> = None;
-    for (shard, ctx) in contexts.iter().enumerate() {
-        let searcher = ctx.hit.searcher;
-        let cache_ref = ctx.fast_field_cache.map(Arc::as_ref);
-        let weight = ctx.query.weight(if compute_score {
-            EnableScoring::enabled_from_searcher(searcher)
-        } else {
-            EnableScoring::disabled_from_searcher(searcher)
-        })?;
-        for (seg_ord, seg_reader) in searcher.segment_readers().iter().enumerate() {
-            let alive = seg_reader.alive_bitset();
-            let mut scorer = weight.scorer(seg_reader, 1.0)?;
-            let mut doc = scorer.doc();
-            if doc == tantivy::TERMINATED {
-                continue;
+    let limit = from + size;
+    let cursor = contexts[0].search_after.is_some();
+    visit_collapsed(
+        contexts,
+        collapse,
+        compute_score,
+        false,
+        |key, member, readers| {
+            total_matches += 1;
+            if expose_score {
+                let score = member.score as f64;
+                max_score = Some(max_score.map_or(score, |m| m.max(score)));
             }
-            let mut readers: Option<(SegmentOrder, SegmentCollapseReader)> = None;
-            let mut local_groups = HashMap::new();
-
-            while doc != tantivy::TERMINATED {
-                if alive.is_none_or(|b| b.is_alive(doc)) {
-                    let (sort_readers, col_reader) = match readers.as_ref() {
-                        Some(pair) => pair,
-                        None => readers.insert((
-                            SegmentOrder::open(seg_reader, ctx.sort_specs, cache_ref, None)?,
-                            SegmentCollapseReader::open_cached(
-                                seg_reader,
-                                &collapse.field,
-                                collapse.kind,
-                                cache_ref,
-                            )?,
-                        )),
-                    };
-                    total_matches += 1;
-                    let score = if compute_score { scorer.score() } else { 0.0 };
-                    if expose_score {
-                        let s64 = score as f64;
-                        max_score = Some(max_score.map_or(s64, |m| m.max(s64)));
-                    }
-                    let addr = DocAddress::new(seg_ord as u32, doc);
-                    let keys = sort_readers.keys.extract_keys(doc, score)?;
-                    let ckey = col_reader.extract_key(doc)?;
-
-                    let member = GroupMember { shard, addr, score };
-                    let target = if sort_readers.ids.is_some() {
-                        &mut local_groups
-                    } else {
-                        &mut groups
-                    };
-                    let group = match target.entry(ckey) {
-                        Entry::Vacant(entry) => entry.insert(GroupState {
-                            head: member,
-                            head_keys: keys,
-                            members: Vec::new(),
-                        }),
-                        Entry::Occupied(entry) => {
-                            let group = entry.into_mut();
-                            if cmp_sort_keys(&keys, &group.head_keys, sort_specs)
-                                .then_with(|| sort_readers.cmp_id(doc, group.head.addr.doc_id))
-                                .then_with(|| member.key().cmp(&group.head.key()))
-                                .is_lt()
-                            {
-                                group.head = member;
-                                group.head_keys = keys;
-                            }
-                            group
-                        }
-                    };
-                    if collect_members {
-                        group.members.push(member);
-                    }
+            if size == 0 {
+                return Ok(());
+            }
+            let candidate = GroupState {
+                head: member,
+                head_keys: readers[0].extract_keys(member.addr.doc_id, member.score)?,
+            };
+            match groups.entry(key) {
+                Entry::Vacant(e) => {
+                    e.insert(candidate);
                 }
-                doc = scorer.advance();
-            }
-            if let Some((SegmentOrder { ids: Some(ids), .. }, _)) = readers {
-                for (key, mut local) in local_groups {
-                    local
-                        .head_keys
-                        .push(SegmentOrder::id_key(&ids, local.head.addr.doc_id)?);
-                    match groups.entry(key) {
-                        Entry::Vacant(e) => {
-                            e.insert(local);
-                        }
-                        Entry::Occupied(mut e) => {
-                            let global = e.get_mut();
-                            if cmp_sort_keys(&local.head_keys, &global.head_keys, sort_specs)
-                                .is_lt()
-                            {
-                                global.head = local.head;
-                                global.head_keys = local.head_keys;
-                            }
-                            global.members.append(&mut local.members);
-                        }
+                Entry::Occupied(mut e) => {
+                    if compare_heads(&candidate, e.get(), sort_specs).is_lt() {
+                        e.insert(candidate);
                     }
                 }
             }
-        }
-    }
+            // Once K better distinct heads exist they can only improve. A discarded
+            // key can still re-enter with a later, better head. Cursors have to be
+            // checked against the final winner, so keep those keys until then.
+            if !cursor && groups.len() >= 2 * limit {
+                let mut batch: Vec<_> = groups.drain().collect();
+                batch.select_nth_unstable_by(limit, |a, b| compare_heads(&a.1, &b.1, sort_specs));
+                groups.extend(batch.into_iter().take(limit));
+            }
+            Ok(())
+        },
+    )?;
     let finish = |hits| HitResult {
         hits,
         total: total_matches,
@@ -1046,35 +1058,62 @@ pub(super) fn execute_collapsed(
             })
         })
         .collect();
-    ordered.sort_by(|a, b| {
-        cmp_sort_keys(&a.1.head_keys, &b.1.head_keys, sort_specs)
-            .then_with(|| a.1.head.key().cmp(&b.1.head.key()))
-    });
-
-    let mut hits = Vec::with_capacity(size.min(ordered.len()));
-    for (ckey, group) in ordered.into_iter().skip(from).take(size) {
+    ordered.sort_by(|a, b| compare_heads(&a.1, &b.1, sort_specs));
+    let page: Vec<_> = ordered.into_iter().skip(from).take(size).collect();
+    // Revisit only the requested groups for inner ranking, including members
+    // that preceded the winning head. Never retain every matching passage.
+    let mut inner: HashMap<_, _> = HashMap::new();
+    if !page.is_empty() && !collapse.inner_hits.is_empty() {
+        for (key, _) in &page {
+            inner.insert(
+                key,
+                collapse
+                    .inner_hits
+                    .iter()
+                    .map(InnerPage::new)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        visit_collapsed(
+            contexts,
+            collapse,
+            compute_score,
+            true,
+            |key, member, readers| {
+                if let Some(pages) = inner.get_mut(&key) {
+                    for ((page, ih), reader) in
+                        pages.iter_mut().zip(&collapse.inner_hits).zip(readers)
+                    {
+                        page.push(member, ih, reader)?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+    }
+    let mut hits = Vec::with_capacity(page.len());
+    for (ckey, group) in &page {
         let field = CollapsedField {
             name: collapse.field.clone(),
-            key: ckey,
+            key: ckey.clone(),
         };
-        let inner_hits_map = if !collapse.inner_hits.is_empty() {
-            let mut ih_out = BTreeMap::new();
-            for (i, ih) in collapse.inner_hits.iter().enumerate() {
-                let ih_val = build_inner_hits_for_group(contexts, &group.members, i, ih)?;
-                ih_out.insert(ih.name.clone(), ih_val);
-            }
-            Some(ih_out)
-        } else {
-            None
-        };
-
+        let inner_hits_map = inner
+            .remove(ckey)
+            .map(|pages| {
+                pages
+                    .into_iter()
+                    .zip(&collapse.inner_hits)
+                    .map(|(page, ih)| Ok((ih.name.clone(), page.finish(contexts, ih)?)))
+                    .collect::<Result<BTreeMap<_, _>>>()
+            })
+            .transpose()?;
         let hit_score = if expose_score {
             Some(group.head.score as f64)
         } else {
             None
         };
         let sort_out = if has_explicit_sort {
-            Some(group.head_keys)
+            Some(group.head_keys.clone())
         } else {
             None
         };
@@ -1092,76 +1131,82 @@ pub(super) fn execute_collapsed(
     Ok(finish(hits))
 }
 
-fn build_inner_hits_for_group(
-    contexts: &[SearchContext<'_>],
-    members: &[GroupMember],
-    inner_index: usize,
-    ih: &InnerHitsSpec,
-) -> Result<InnerHits> {
-    let expose_score = SortSpec::includes_score(&ih.sort);
-    let total = members.len() as u64;
-    let mut max_score: Option<f64> = None;
-
-    let mut readers = HashMap::new();
-    let mut ranked = Vec::with_capacity(members.len());
-    for &member in members {
-        let GroupMember { shard, addr, score } = member;
-        let ctx = contexts[shard];
-        if expose_score {
-            let s64 = score as f64;
-            max_score = Some(max_score.map_or(s64, |m| m.max(s64)));
+type RankedMember = (GroupMember, Vec<SortValue>);
+struct InnerPage {
+    total: u64,
+    max_score: Option<f64>,
+    best: TopKHeap<RankedMember>,
+}
+impl InnerPage {
+    fn new(ih: &InnerHitsSpec) -> Self {
+        Self {
+            total: 0,
+            max_score: None,
+            best: TopKHeap::new(if ih.size == 0 { 0 } else { ih.from + ih.size }),
         }
-        let reader = match readers.entry((shard, addr.segment_ord)) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => {
-                let sort = ctx
-                    .collapse
-                    .map(|c| &c.inner_hits[inner_index].sort)
-                    .unwrap_or(&ih.sort);
-                e.insert(SegmentSortReaders::open_cached(
-                    ctx.hit.searcher.segment_reader(addr.segment_ord),
-                    sort,
-                    ctx.fast_field_cache.map(Arc::as_ref),
-                )?)
-            }
-        };
-        ranked.push((member, reader.extract_keys(addr.doc_id, score)?));
     }
-    ranked.sort_by(|a, b| {
+    fn compare(a: &RankedMember, b: &RankedMember, ih: &InnerHitsSpec) -> Ordering {
         cmp_sort_keys(&a.1, &b.1, &ih.sort).then_with(|| a.0.key().cmp(&b.0.key()))
-    });
-    let mut hits = Vec::with_capacity(ih.size.min(ranked.len()));
-    for (member, keys) in ranked.into_iter().skip(ih.from).take(ih.size) {
-        let GroupMember { shard, addr, score } = member;
-        let hit_score = if expose_score {
-            Some(score as f64)
-        } else {
-            None
-        };
-        let sort_out = if ih.has_explicit_sort {
-            Some(keys)
-        } else {
-            None
-        };
-        let h = hydrate_hit(
-            HitContext {
-                source_filter: &ih.source_filter,
-                hl_req: ih.highlight.as_ref(),
-                ..contexts[shard].hit
-            },
-            addr,
-            hit_score,
-            sort_out,
-            None,
-            None,
-        )?;
-        hits.push(h);
     }
-    Ok(InnerHits {
-        total,
-        max_score,
-        hits,
-    })
+    fn push(
+        &mut self,
+        member: GroupMember,
+        ih: &InnerHitsSpec,
+        reader: &SegmentSortReaders,
+    ) -> Result<()> {
+        self.total += 1;
+        if SortSpec::includes_score(&ih.sort) {
+            let score = member.score as f64;
+            self.max_score = Some(self.max_score.map_or(score, |m| m.max(score)));
+        }
+        if ih.size != 0 {
+            let keys = reader.extract_keys(member.addr.doc_id, member.score)?;
+            self.best
+                .push_with((member, keys), |a, b| Self::compare(a, b, ih));
+        }
+        Ok(())
+    }
+    fn finish(self, contexts: &[SearchContext<'_>], ih: &InnerHitsSpec) -> Result<InnerHits> {
+        let Self {
+            total,
+            max_score,
+            best,
+        } = self;
+        let expose_score = SortSpec::includes_score(&ih.sort);
+        let ranked = best.into_sorted_vec(|a, b| Self::compare(a, b, ih));
+        let mut hits = Vec::with_capacity(ih.size.min(ranked.len()));
+        for (member, keys) in ranked.into_iter().skip(ih.from).take(ih.size) {
+            let GroupMember { shard, addr, score } = member;
+            let hit_score = if expose_score {
+                Some(score as f64)
+            } else {
+                None
+            };
+            let sort_out = if ih.has_explicit_sort {
+                Some(keys)
+            } else {
+                None
+            };
+            let h = hydrate_hit(
+                HitContext {
+                    source_filter: &ih.source_filter,
+                    hl_req: ih.highlight.as_ref(),
+                    ..contexts[shard].hit
+                },
+                addr,
+                hit_score,
+                sort_out,
+                None,
+                None,
+            )?;
+            hits.push(h);
+        }
+        Ok(InnerHits {
+            total,
+            max_score,
+            hits,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1642,28 +1687,30 @@ impl SegmentCollapseReader {
         })
     }
 
-    fn extract_key(&self, doc: DocId) -> tantivy::Result<CollapseKey> {
-        Ok(match self {
-            Self::I64(Some(c)) => c
-                .first(doc)
-                .map(CollapseKey::I64)
-                .unwrap_or(CollapseKey::Missing),
-            Self::F64(Some(c)) => c
-                .first(doc)
-                .map(|v| CollapseKey::F64Bits(v.to_bits()))
-                .unwrap_or(CollapseKey::Missing),
-            Self::Date(Some(c)) => c
-                .first(doc)
-                .map(|dt| CollapseKey::DateNs(dt.into_timestamp_nanos()))
-                .unwrap_or(CollapseKey::Missing),
-            Self::Str(Some(c)) => c
-                .term_ords(doc)
-                .next()
+    fn extract_key(&self, doc: DocId, field: &str) -> Result<CollapseKey> {
+        fn single<T>(mut values: impl Iterator<Item = T>, field: &str) -> Result<Option<T>> {
+            let first = values.next();
+            if values.next().is_some() {
+                return Err(AppError::IllegalArgument(format!(
+                    "collapse field '{field}' must be single-valued"
+                )));
+            }
+            Ok(first)
+        }
+        let key = match self {
+            Self::I64(Some(c)) => single(c.values_for_doc(doc), field)?.map(CollapseKey::I64),
+            Self::F64(Some(c)) => {
+                single(c.values_for_doc(doc), field)?.map(|v| CollapseKey::F64Bits(v.to_bits()))
+            }
+            Self::Date(Some(c)) => single(c.values_for_doc(doc), field)?
+                .map(|dt| CollapseKey::DateNs(dt.into_timestamp_nanos())),
+            Self::Str(Some(c)) => single(c.term_ords(doc), field)?
                 .map(|ord| decode_ordinal(c, ord))
                 .transpose()?
-                .map_or(CollapseKey::Missing, CollapseKey::Str),
-            _ => CollapseKey::Missing,
-        })
+                .map(CollapseKey::Str),
+            _ => None,
+        };
+        Ok(key.unwrap_or(CollapseKey::Missing))
     }
 }
 

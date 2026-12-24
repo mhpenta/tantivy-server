@@ -58,6 +58,7 @@ impl Engine {
         request: SearchRequest,
     ) -> Result<SearchResponse> {
         let started = Instant::now();
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let mut handles = self.search_targets(index_names).await?;
         handles.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         let tracking = request.track_total_hits;
@@ -71,7 +72,7 @@ impl Engine {
         if let Some(ttl) = request.scroll_ttl {
             let mut pinned_shards: Vec<PinnedScrollShard> = Vec::with_capacity(handles.len());
             for handle in handles {
-                let shard = handle.pin_for_scroll(&request).await?;
+                let shard = handle.pin_for_scroll(&request, now_ms).await?;
                 if let Some(first) = pinned_shards.first() {
                     SortSpec::check_compatible(&first.sort_specs, &shard.sort_specs)?;
                 }
@@ -100,24 +101,26 @@ impl Engine {
             shards.push(handle.pin_search().await?);
         }
         let count = shards.len();
-        let result = crate::blocking(move || Self::search_pinned(&shards, &request)).await?;
+        let result =
+            crate::blocking(move || Self::search_pinned(&shards, &request, now_ms)).await?;
         Ok(result.finish(started.elapsed().as_millis() as u64, count, tracking))
     }
 
     fn search_pinned(
         shards: &[index::SearchShard],
         request: &SearchRequest,
+        now_ms: i64,
     ) -> Result<SearchResult> {
         let scoring = request.requires_scoring_for_filter();
         if let [shard] = shards {
-            let plan = shard.plan(request, scoring, index::SearchScope::Single)?;
+            let plan = shard.plan(request, scoring, index::SearchScope::Single, now_ms)?;
             let mut result = plan.execute()?;
             plan.annotate_hits(&mut result)?;
             return Ok(result);
         }
         let plans = shards
             .iter()
-            .map(|shard| shard.plan(request, scoring, index::SearchScope::Distributed))
+            .map(|shard| shard.plan(request, scoring, index::SearchScope::Distributed, now_ms))
             .collect::<Result<Vec<_>>>()?;
         let first = &plans[0];
         for other in &plans[1..] {

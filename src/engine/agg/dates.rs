@@ -32,7 +32,7 @@ fn bucket_filter(field: Field, from: Option<i64>, to: Option<i64>) -> Box<dyn Qu
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CalendarInterval {
+pub(in crate::engine) enum CalendarInterval {
     Second,
     Minute,
     Hour,
@@ -79,7 +79,7 @@ impl CalendarInterval {
     }
 
     /// Truncate epoch milliseconds down to the start of its calendar bucket in `tz` (DST-aware).
-    fn bucket_start_ms(self, ts_ms: i64, tz: &TimeZone) -> Option<i64> {
+    pub(in crate::engine) fn bucket_start_ms(self, ts_ms: i64, tz: &TimeZone) -> Option<i64> {
         let dt = tz.from_utc_millis(ts_ms)?;
         match self {
             Self::Second => tz.local_ymd_hms_to_utc_ms(
@@ -117,7 +117,11 @@ impl CalendarInterval {
     }
 
     /// Advance a bucket start timestamp to the exact start of the next calendar bucket in `tz` (DST-aware).
-    fn next_bucket_ms(self, bucket_start_ms: i64, tz: &TimeZone) -> Option<i64> {
+    pub(in crate::engine) fn next_bucket_ms(
+        self,
+        bucket_start_ms: i64,
+        tz: &TimeZone,
+    ) -> Option<i64> {
         let dt = tz.from_utc_millis(bucket_start_ms)?;
         match self {
             Self::Second => Some(bucket_start_ms + 1_000),

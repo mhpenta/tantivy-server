@@ -799,7 +799,7 @@ mod tests {
         assert_eq!(searcher.segment_readers().len(), 1);
         let range = json!({"range":{"day":{"lte":80_000,"_name":"by_cutoff"}}});
         let standalone =
-            crate::engine::query::compile_query(&range, &schema, &index, None, true).unwrap();
+            crate::engine::query::compile_query(&range, &schema, &index, None, true, 0).unwrap();
         let ids = collect_ids(&searcher, &schema, &*standalone.query);
         assert_eq!(ids.len(), 65);
         assert!(ids.contains("early") && !ids.contains("late"));

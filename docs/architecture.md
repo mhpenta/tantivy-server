@@ -100,6 +100,51 @@ Existing searches can return different hits or scores after this change. Check s
 - `match.operator` accepts `and` and `or` without regard to case. Use mapped analyzers or supported built-in analyzers for `match`. Fuzzy matching accepts `0`, `1`, `2` or `AUTO` on text and keyword fields. Custom fuzzy expansion limits and nonzero fixed prefixes are unsupported. For client compatibility, `match` still accepts `slop` and `max_expansions` without fuzziness. These have no effect on ordinary matches.
 - Query-string analyzer overrides and slash-delimited regular expressions are unsupported. Use explicit alternatives or wildcards for patterns. Quote or escape a slash-delimited literal. Slashes inside terms such as `10-Q/A` remain literal.
 
+### Grouped passages and positional queries
+
+Use a single-valued keyword or numeric field with doc values to group passages. A document ID should identify the individual source, including each exhibit and each transcript. A shared placeholder ID will merge unrelated sources. Missing keys share one group, so filter on `exists` when a source ID is required. A matching document with multiple collapse values causes an error.
+
+The following search keeps “largest customer” together and allows either “termination” or “non renewal” within four intervening positions. The alternatives may appear on either side of the phrase.
+
+```json
+{
+  "size": 20,
+  "query": {
+    "bool": {
+      "filter": [{"exists": {"field": "document_id.keyword"}}],
+      "must": [{
+        "intervals": {
+          "text_content": {
+            "all_of": {
+              "max_gaps": 4,
+              "intervals": [
+                {"match": {"query": "largest customer", "ordered": true, "max_gaps": 0}},
+                {"any_of": {"intervals": [
+                  {"match": {"query": "termination"}},
+                  {"match": {"query": "non renewal", "ordered": true, "max_gaps": 0}}
+                ]}}
+              ]
+            }
+          }
+        }
+      }]
+    }
+  },
+  "collapse": {
+    "field": "document_id.keyword",
+    "inner_hits": {"name": "support", "from": 1, "size": 3}
+  }
+}
+```
+
+With the same ordering on both levels, `from: 1` skips the group head. The outer `hits.total` and aggregations describe all matching passages. Each inner total counts all matching members of its group. Use `cik` to group by issuer when that field has doc values.
+
+The server ranks group heads first, then revisits the same pinned readers to rank inner hits only for the requested page. Ordinary pages retain a bounded set of heads. With `search_after`, the server keeps all distinct heads until it can apply the cursor. Requests allow up to 16 inner definitions, 1,000 returned inner hits and 100,000 combined candidate slots including offsets.
+
+Intervals require positions. Use nested `all_of` for independent ordering and gap constraints, and `any_of` for alternatives. A rule can include a single `filter` relation such as `"filter": {"before": {"match": {"query": "termination"}}}`. Supported relations are `before`, `after`, `containing`, `contained_by`, `not_containing` and `not_contained_by`. Two Elasticsearch 8.13 edge cases matter for overlapping terms. The position before token zero clamps to zero, and `not_containing` can also exclude a candidate covered by the reference.
+
+The limits are 12 nesting levels below the root, 128 combined rules and analyzed tokens, 50 explicit gaps, 64 alternative combinations per bounded conjunction and 1,024 posting lists per segment. Prefix expansion defaults to 128 dictionary terms. Each indexed passage is independent.
+
 ### Minimum matches and exclusions
 
 An unmodified first operand can itself be the root query when no other clause survives analysis. An exclusion that survives analysis creates an outer Boolean query even if its term occurs in zero documents. A nested group or a disjunction across fields counts as one operand there. A standalone term or multi-field disjunction has no Boolean threshold of its own.
@@ -129,6 +174,53 @@ Bounds must be numbers or strings valid for the mapped type. Omit an endpoint to
 For broad numeric or date ranges without doc values, a selective query can check individual candidates against stored `_source`. This uses the same scalar conversions as indexing. When a stored date contains `"now"`, only the index records the original instant. The scorer switches to the segment’s indexed terms to resolve that case.
 
 Unknown options, unsupported `format`, `time_zone` or `relation`, null bounds and conflicting endpoints return HTTP 400. This is stricter than the Elasticsearch 8.13 parser, which can interpret null as an open endpoint and resolve conflicting options in input order. HTTP query objects reject repeated keys before JSON decoding can overwrite a bound. These checks also apply inside Boolean clauses. Invalid ranges fail before the writer receives a delete request. Unmapped fields still undergo option and value-shape validation. Valid ranges on unmapped or fully disabled fields match nothing.
+
+### Rolling dates and company screens
+
+Date ranges accept `now` or an explicit date followed by `||`. Each search resolves `now` once for all indexes, clauses and aggregation filters. For example, `gte: now-12M/M` and `lt: now/M` select the previous 12 complete UTC months. The units are `y`, `M`, `w`, `d`, `h` (also `H`), `m` and `s`. Use `+` or `-` for offsets and `/` to round to a single unit. Weeks start on Monday. Month and year shifts clamp to the last valid day.
+
+A date-only anchor starts at midnight. For example, `2024-02-29||+1y` resolves to midnight on February 28, 2025. Add `/d` to address the entire day. Rounding selects the first millisecond for `gte` and `lt`, and the last for `gt` and `lte`. Calendar histogram extended bounds and `date_range` aggregation bounds also accept date math in the aggregation time zone.
+
+This example searches filings submitted in 2024. It compares two overlapping topics within passages mentioning liquid cooling and lists each issuer by the calendar quarter when the filing arrived. A filing may discuss an earlier fiscal period.
+
+```json
+{
+  "size": 0,
+  "query": {
+    "bool": {
+      "filter": [
+        {"match_phrase": {"text_content": "liquid cooling"}},
+        {"range": {"filing_date": {"gte": "2024-01-01", "lt": "2024-01-01||+1y"}}}
+      ]
+    }
+  },
+  "aggs": {
+    "topics": {
+      "filters": {
+        "filters": {
+          "capacity": {"match": {"text_content": "capacity"}},
+          "cost": {"match": {"text_content": "cost"}}
+        },
+        "other_bucket_key": "neither"
+      }
+    },
+    "companies": {
+      "composite": {
+        "size": 100,
+        "sources": [
+          {"issuer": {"terms": {"field": "cik"}}},
+          {"quarter": {"date_histogram": {"field": "filing_date", "calendar_interval": "1q"}}}
+        ]
+      }
+    }
+  }
+}
+```
+
+- **Counts.** Each bucket counts matching indexed records. In a passage index, ten matching chunks of one document from one company count as ten. For distinct documents or issuers, enumerate a single stable document or issuer identifier and count its keys. Repeated values on a record count once per bucket. A record can belong to multiple buckets.
+- **Filters.** Supply 1–64 named queries. Each runs within the parent query and can have child aggregations. A `post_filter` affects hits only. Use `keyed: false` for an array and `other_bucket: true` for the remainder. A custom `other_bucket_key` enables the remainder by default.
+- **Pagination.** Copy the full `aggregations.companies.after_key` object into `aggs.companies.composite.after` for the next request. Preserve numeric dates as epoch milliseconds. Stop on empty buckets. Each page scans matches again and keeps at most the requested number of keys. Use fixed dates and stable index contents throughout a scan. The cursor does not pin a snapshot between requests. Omit unrelated aggregations on later pages to avoid repeating their work.
+- **Supported sources.** Top-level composite aggregations accept 1–4 ordered sources without child aggregations. Page size defaults to 10 and ranges from 1 to 1,000. Use `terms` on keyword, integer or date fields, or `date_histogram` with a calendar interval and optional `time_zone` on date fields. Sources require doc values. Each accepts `order` (`asc` or `desc`) and `missing_bucket` (default false). Missing keys use JSON null when included. Limits are 4,096 bytes per keyword and 1,024 values or combinations per record.
 
 ### Field presence and existing indexes
 
@@ -162,7 +254,7 @@ The Rust constant `RARITY_EXPONENT` in `src/engine/highlight.rs` defaults to `1.
 | `src/engine/query/` | ES Query DSL compiler + custom `IntervalsQuery` (`Query`/`Weight`/`Scorer`) |
 | `src/engine/field_caps.rs`, `analysis.rs` and `validate.rs` | Field capabilities, token positions and per-index query validation |
 | `src/engine/highlight.rs` | Boundary-aware passage fragmenter & formatter |
-| `src/engine/agg.rs` | `terms`, `cardinality`, `range`/`date_range`, and `filter` + `top_hits` aggregations |
+| `src/engine/agg.rs` | `terms`, `cardinality`, `range`/`date_range`, calendar histograms, `filter`, keyed `filters`, `composite` and `top_hits` aggregations |
 | `src/engine/mod.rs` | Engine construction, shutdown, and readiness |
 | `src/engine/catalog.rs` | Registry, index lifecycle, atomic publication, and persisted aliases |
 | `src/engine/routing.rs` | Single-target resolution, read fan-out, and ordered bulk results |

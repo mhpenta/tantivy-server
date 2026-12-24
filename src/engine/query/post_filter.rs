@@ -25,6 +25,7 @@ impl CompiledQuery {
             ClauseMode::Filter.standalone(),
             &mut HighlightSpec::default(),
             CompileContext {
+                now_ms: self.now_ms,
                 names: Some(&names),
                 schema,
                 index,

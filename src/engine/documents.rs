@@ -107,8 +107,9 @@ impl Engine {
     pub async fn count(&self, names: &[String], query: Option<&Value>) -> Result<CountResult> {
         let targets = self.search_targets(names).await?;
         let mut count = 0;
+        let now_ms = chrono::Utc::now().timestamp_millis();
         for index in &targets {
-            count += index.count(query).await?;
+            count += index.count_at(query, now_ms).await?;
         }
         Ok(CountResult {
             count,

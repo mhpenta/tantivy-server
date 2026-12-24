@@ -744,3 +744,219 @@ async fn assert_query_error(app: &axum::Router, query: Value, reason: &str) {
         "{query}: {res}"
     );
 }
+
+#[tokio::test]
+async fn collapse_keeps_raw_counts_and_only_expands_the_winning_documents() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    request_ok(
+        &app,
+        Method::PUT,
+        "/evidence",
+        Some(json!({"mappings":{"properties":{
+            "cik":{"type":"long"},"doc":{"type":"keyword"},"rank":{"type":"long"},
+            "lean":{"type":"keyword","doc_values":false},"fid":{"type":"long","doc_values":false}
+        }}})),
+    )
+    .await;
+    let mut payload = String::new();
+    for i in 0..40 {
+        // The eventual winner is initially below the first page. The first
+        // passage still belongs in the inner hits when that group re-enters.
+        let mut source = json!({"cik":10,"doc":format!("doc-{i}"),"rank":100-i});
+        if i == 0 || i >= 36 {
+            source["doc"] = json!("winner");
+        }
+        if i == 34 || i == 35 {
+            source["doc"] = json!(format!("transcript-{i}"));
+            source["fid"] = json!(0);
+        }
+        payload.push_str(&format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{source}\n"));
+    }
+    let (_, bulk) = send_raw(&app, Method::POST, "/evidence/_bulk?refresh=true", &payload).await;
+    assert_eq!(bulk["errors"], false);
+    let mut request = json!({"size":3,"sort":["rank"],"collapse":{"field":"doc","inner_hits":[
+        {"name":"earliest","sort":[{"rank":"desc"}],"size":3},
+        {"name":"support","from":1,"size":3,"sort":["rank"]},
+        {"name":"counts","size":0}
+    ]}});
+    let result = request_ok(
+        &app,
+        Method::POST,
+        "/evidence/_search",
+        Some(request.clone()),
+    )
+    .await;
+    assert_eq!(result["hits"]["total"]["value"], 40);
+    let groups = &result["hits"]["hits"];
+    assert_eq!(groups[0]["_id"], "39");
+    assert_eq!(groups[1]["fields"]["doc"][0], "transcript-35");
+    assert_eq!(groups[2]["fields"]["doc"][0], "transcript-34");
+    let inners = &groups[0]["inner_hits"];
+    assert_eq!(inners["earliest"]["hits"]["hits"][0]["_id"], "0");
+    assert_eq!(inners["support"]["hits"]["hits"][0]["_id"], "38");
+    assert_eq!(inners["support"]["hits"]["hits"][2]["_id"], "36");
+    assert_eq!(inners["counts"]["hits"]["total"]["value"], 5);
+    assert_eq!(inners["counts"]["hits"]["hits"], json!([]));
+    request["collapse"] = json!({"field":"cik"});
+    let result = request_ok(
+        &app,
+        Method::POST,
+        "/evidence/_search",
+        Some(request.clone()),
+    )
+    .await;
+    assert_eq!(result["hits"]["hits"].as_array().unwrap().len(), 1);
+    for field in ["lean", "fid"] {
+        request["collapse"] = json!({"field":field});
+        let (status, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/evidence/_search",
+            Some(request.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (_, bulk) = send_raw(
+        &app,
+        Method::POST,
+        "/evidence/_bulk?refresh=true",
+        concat!(
+            "{\"index\":{\"_id\":\"multi\"}}\n{\"doc\":[\"x\",\"y\"],\"cik\":[1,2],\"rank\":110}\n",
+            "{\"index\":{\"_id\":\"none\"}}\n{\"rank\":111}\n"
+        ),
+    )
+    .await;
+    assert_eq!(bulk["errors"], false);
+    for field in ["doc", "cik"] {
+        request["collapse"] = json!({"field":field});
+        let (status, body, _) = send_json(
+            &app,
+            Method::POST,
+            "/evidence/_search",
+            Some(request.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("single-valued"));
+    }
+    request["query"] = json!({"term":{"rank":111}});
+    let missing = request_ok(&app, Method::POST, "/evidence/_search", Some(request)).await;
+    assert_eq!(missing["hits"]["hits"][0]["_id"], "none");
+    assert!(missing["hits"]["hits"][0].get("fields").is_none());
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn nested_intervals_preserve_child_boundaries_and_filters() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    request_ok(
+        &app,
+        Method::PUT,
+        "/passages",
+        Some(json!({"mappings":{"properties":{"body":{"type":"text"}}}})),
+    )
+    .await;
+    let texts = [
+        "largest customer faces termination",
+        "largest customer non renewal",
+        "largest single customer faces termination",
+        "termination largest customer",
+        "largest customer forecasts substantially lower revenue despite termination",
+        "customer largest termination",
+        "largest customer non late renewal",
+        "largest customer",
+        "capacity reservation agreement",
+    ];
+    let mut payload = String::new();
+    for (i, text) in texts.iter().enumerate() {
+        payload.push_str(&format!(
+            "{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"body\":\"{text}\"}}\n"
+        ));
+    }
+    let (_, bulk) = send_raw(&app, Method::POST, "/passages/_bulk?refresh=true", &payload).await;
+    assert_eq!(bulk["errors"], false);
+    let customer = json!({"match":{"query":"largest customer","ordered":true,"max_gaps":0}});
+    let event = json!({"any_of":{"intervals":[{"prefix":{"prefix":"TERMIN"}},{"match":{"query":"non renewal","ordered":true,"max_gaps":0}},{"match":{"query":"absent"}}]}});
+    let near = |ordered: bool| json!({"all_of":{"intervals":[customer,event],"ordered":ordered,"max_gaps":1}});
+    let nested = json!({"all_of":{"intervals":[{"all_of":{"ordered":true,"max_gaps":1,"intervals":[{"match":{"query":"largest"}},{"match":{"query":"customer"}}]}},event],"ordered":true,"max_gaps":1}});
+    let relation = |mut rule: Value, key: &str, reference: Value| {
+        rule["match"]["filter"] = json!({(key):reference});
+        rule
+    };
+    let alternate = json!({"all_of":{"ordered":true,"max_gaps":0,"intervals":[{"any_of":{"intervals":[{"match":{"query":"capacity"}},{"match":{"query":"capacity reservation","ordered":true,"max_gaps":0}}]}},{"match":{"query":"agreement"}}]}});
+    for (rule, expected) in [
+        (near(true), vec!["0", "1"]),
+        (near(false), vec!["0", "1", "3"]),
+        (nested, vec!["0", "1", "2"]),
+        (
+            relation(customer.clone(), "before", event.clone()),
+            vec!["0", "1", "4"],
+        ),
+        (
+            relation(customer.clone(), "after", event.clone()),
+            vec!["3"],
+        ),
+        (
+            relation(
+                customer.clone(),
+                "containing",
+                json!({"match":{"query":"non"}}),
+            ),
+            vec![],
+        ),
+        (
+            relation(
+                json!({"match":{"query":"customer"}}),
+                "contained_by",
+                customer.clone(),
+            ),
+            vec!["0", "1", "3", "4", "6", "7"],
+        ),
+        (
+            relation(
+                json!({"match":{"query":"customer"}}),
+                "not_contained_by",
+                customer.clone(),
+            ),
+            vec!["2", "5"],
+        ),
+        (alternate, vec!["8"]),
+    ] {
+        let body = json!({"query":{"intervals":{"body":rule}}});
+        let result = request_ok(&app, Method::POST, "/passages/_search", Some(body)).await;
+        let mut ids: Vec<_> = result["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["_id"].as_str().unwrap())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, expected, "{rule}");
+    }
+    let mut deep = customer.clone();
+    for _ in 0..14 {
+        deep = json!({"any_of":{"intervals":[deep]}});
+    }
+    let wide = json!({"any_of":{"intervals":vec![customer.clone();80]}});
+    let explosive =
+        json!({"all_of":{"ordered":true,"max_gaps":0,"intervals":vec![event.clone();5]}});
+    for rule in [
+        deep,
+        wide,
+        explosive,
+        json!({"any_of":{"intervals":[{"wildcard":{"pattern":"term*"}}]}}),
+        json!({"match":{"query":"risk","filter":{"script":{}}}}),
+    ] {
+        let body = json!({"query":{"intervals":{"body":rule}}});
+        let (status, response, _) =
+            send_json(&app, Method::POST, "/passages/_search", Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    }
+    engine.shutdown().await;
+}

@@ -32,11 +32,19 @@ impl Engine {
         }
         crate::blocking(move || {
             let count = targets.len();
+            let now_ms = chrono::Utc::now().timestamp_millis();
             let explain = explain || all_shards;
             let mut valid = true;
             let mut explanations = Vec::new();
             for (target, index) in targets {
-                let (ok, detail) = match compile_es_query(&query, &target.schema, &index) {
+                let (ok, detail) = match super::query::compile_query(
+                    &query,
+                    &target.schema,
+                    &index,
+                    None,
+                    false,
+                    now_ms,
+                ) {
                     Ok(compiled) => (
                         true,
                         explain.then(|| compiled.description(&target.schema, &query)),

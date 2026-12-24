@@ -142,6 +142,9 @@ impl SearchRequest {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
+        if let Some(aggs) = &self.aggregations {
+            super::agg::validate_screens(aggs)?;
+        }
         if self.from.saturating_add(self.size) > 10_000 {
             return Err(AppError::Invalid(
                 "from + size must not exceed 10000".into(),

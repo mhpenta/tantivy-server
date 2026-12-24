@@ -314,13 +314,15 @@ pub(super) fn execute_with_addrs(
                     .into_entries()
                     .map(|(value, (n, _))| (StoredKey::new(value), n));
                 options.finish(counts, shards, StoredKey::compare, |key, ctx| {
-                    let query: Box<dyn Query> =
-                        match build_exact_term(ctx.schema, options.field, &key.value)? {
-                            Some(term) => {
-                                Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs))
-                            }
-                            None => Box::new(EmptyQuery),
-                        };
+                    let query: Box<dyn Query> = match build_exact_term(
+                        ctx.schema,
+                        options.field,
+                        &key.value,
+                        ctx.now_ms(),
+                    )? {
+                        Some(term) => Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs)),
+                        None => Box::new(EmptyQuery),
+                    };
                     Ok(query)
                 })?
             }

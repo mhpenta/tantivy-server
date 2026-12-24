@@ -256,7 +256,7 @@ fn validation_preserves_first_error_and_clause_specific_messages() -> Result<()>
         ),
         (
             json!({"intervals":{"body":{"all_of":{"intervals":[{"match":{"query":"risk","boost":2}}]}}}}),
-            "all_of match leaves accept only query text",
+            "unsupported intervals.match option 'boost'",
         ),
         (
             json!({"intervals":{"body":{"all_of":{"intervals":[{"prefix":{}}]}}}}),

@@ -2,6 +2,7 @@ pub mod agg;
 pub(crate) mod analysis;
 mod catalog;
 mod coordinator;
+mod date_math;
 mod documents;
 pub mod fast_field_cache;
 mod field_caps;

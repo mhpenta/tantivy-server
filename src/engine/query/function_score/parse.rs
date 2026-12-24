@@ -5,7 +5,6 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use chrono::Utc;
 use serde::Deserialize;
 use serde_json::Value;
 use tantivy::query::{AllQuery, Query};
@@ -213,7 +212,7 @@ enum FunctionChoice<'a> {
 impl Functions<'_> {
     fn compile(self, ctx: CompileContext<'_>) -> Result<Vec<CompiledScoreFunc>> {
         // All date functions in one query share the same origin for "now".
-        let now_ns = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let now_ns = ctx.now_ms * 1_000_000;
         match self {
             Self::Shorthand(input) => Ok(vec![input.compile(ROOT, ctx, now_ns)?]),
             Self::Array(items) => items

@@ -10,7 +10,7 @@ use super::fast_range::{CachedFastFieldRangeQuery, CachedRangeBounds};
 use super::inverted_range::{InvertedRangeBounds, LazyInvertedRangeQuery};
 use super::{apply_boost, single_entry, CompileContext};
 use crate::engine::schema::{
-    parse_date_at, value_as_f64, value_as_i64, value_as_string, DayBoundary, FieldKind, FieldSpec,
+    value_as_f64, value_as_i64, value_as_string, DayBoundary, FieldKind, FieldSpec,
 };
 use crate::error::{AppError, Result};
 
@@ -167,8 +167,8 @@ pub(super) fn compile_resolved(
                 field,
                 ctx,
                 (
-                    convert(lower, |v| date_bound(v, start))?,
-                    convert(upper, |v| date_bound(v, end))?,
+                    date_endpoint(lower, start, DayBoundary::End, ctx.now_ms)?,
+                    date_endpoint(upper, end, DayBoundary::Start, ctx.now_ms)?,
                 ),
                 |lower, upper| CachedRangeBounds::Date { lower, upper },
                 |lower, upper| InvertedRangeBounds::Date { lower, upper },
@@ -264,10 +264,25 @@ fn fits_integer(v: &Value) -> bool {
     }
 }
 
-fn date_bound(v: &Value, boundary: DayBoundary) -> Result<DateTime> {
-    parse_date_at(v, boundary)
-        .filter(|_| fits_integer(v))
-        .ok_or_else(|| AppError::QueryShard(format!("invalid date range bound: {v}")))
+// Explicit rounding in date math uses the open/closed side of the
+// interval even in query_string, whose plain-date defaults differ.
+fn date_endpoint(
+    bound: Bound<&Value>,
+    plain: DayBoundary,
+    exclusive: DayBoundary,
+    now_ms: i64,
+) -> Result<Bound<DateTime>> {
+    let excluded = matches!(bound, Bound::Excluded(_));
+    convert(bound, |v| {
+        let edge = if excluded && crate::engine::date_math::is_math(v) {
+            exclusive
+        } else {
+            plain
+        };
+        crate::engine::date_math::query_date(v, edge, now_ms)
+            .filter(|_| fits_integer(v))
+            .ok_or_else(|| AppError::QueryShard(format!("invalid date range bound: {v}")))
+    })
 }
 
 fn i64_bound(v: &Value) -> Result<i64> {

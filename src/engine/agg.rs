@@ -1,7 +1,9 @@
 //! Route each aggregation to its collector and scope nested queries to their parent buckets.
 
-mod dates;
+mod composite;
+pub(super) mod dates;
 mod fast_batch;
+mod filters;
 mod native;
 mod options;
 mod stored;
@@ -17,7 +19,7 @@ use tantivy::{Executor, Index, Searcher};
 
 use self::options::FieldAggregation;
 use crate::engine::fast_field_cache::FastFieldCache;
-use crate::engine::query::{compile_es_query_with_cache, CompiledQuery};
+use crate::engine::query::{compile_query, CompiledQuery};
 use crate::engine::schema::CompiledSchema;
 use crate::engine::search::{run_search_with_executor, ScoringCollector};
 use crate::error::{AppError, Result};
@@ -33,6 +35,13 @@ pub(super) struct AggContext<'a> {
     pub(super) force_scoring: bool,
     pub(super) fast_field_cache: Option<&'a Arc<FastFieldCache>>,
     pub(super) executor: Option<&'a Executor>,
+}
+
+impl AggContext<'_> {
+    fn now_ms(&self) -> i64 {
+        self.compiled
+            .map_or_else(|| chrono::Utc::now().timestamp_millis(), |q| q.now_ms)
+    }
 }
 
 // Some aggregation passes can supply the parent count at no extra cost.
@@ -219,7 +228,9 @@ fn sub_aggs(obj: &Map<String, Value>) -> Option<&Map<String, Value>> {
 }
 
 fn is_custom(obj: &Map<String, Value>) -> bool {
-    obj.contains_key("filter")
+    obj.contains_key("filters")
+        || obj.contains_key("composite")
+        || obj.contains_key("filter")
         || obj.contains_key("top_hits")
         || obj.contains_key("date_range")
         || obj
@@ -301,63 +312,147 @@ fn execute_custom_agg(
         return dates::range(dr_obj, sub_aggs(obj), shards);
     }
 
-    if let Some(filter_q_raw) = obj.get("filter") {
-        let scoring = super::index::query_needs_scoring_for_filter(Some(filter_q_raw));
-        let compile = |ctx: &AggContext<'_>| {
-            compile_es_query_with_cache(
-                filter_q_raw,
-                ctx.schema,
-                ctx.index,
-                ctx.fast_field_cache.cloned(),
-            )
-        };
-        let collect = |scoped: &[AggContext<'_>]| match sub_aggs(obj) {
-            Some(subs) => execute_aggregations_with_count(subs, scoped, true),
-            None => Ok(CountedAggregations {
-                values: Map::new(),
-                total: count_shards(scoped)?,
-            }),
-        };
-        let children = if let [ctx] = shards {
-            let filter = compile(ctx)?;
-            filter.execute(|query| {
-                let query = bucket_query(ctx.query, query.box_clone());
-                collect(&[AggContext {
-                    query: &query,
-                    force_scoring: ctx.force_scoring || scoring,
-                    ..*ctx
-                }])
-            })?
-        } else {
-            let filters = shards.iter().map(compile).collect::<Result<Vec<_>>>()?;
-            let queries = shards
-                .iter()
-                .zip(&filters)
-                .map(|(ctx, filter)| bucket_query(ctx.query, filter.query.box_clone()))
-                .collect::<Vec<_>>();
-            let scoped = shards
-                .iter()
-                .zip(&queries)
-                .map(|(ctx, query)| AggContext {
-                    query,
-                    force_scoring: ctx.force_scoring || scoring,
-                    ..*ctx
-                })
-                .collect::<Vec<_>>();
-            CompiledQuery::execute_all(&filters, || collect(&scoped))?
-        };
-        let mut bucket = Map::new();
-        bucket.insert("doc_count".into(), json!(children.total));
-        bucket.extend(children.values);
+    if obj.contains_key("filters") {
+        return filters::execute(obj, shards);
+    }
+    if obj.contains_key("composite") {
+        return composite::execute(obj, shards);
+    }
+    if let Some(query) = obj.get("filter") {
         return Ok(PartialAggregation {
-            value: Value::Object(bucket),
+            value: Value::Object(filter_bucket(query, sub_aggs(obj), shards, false)?),
             total: None,
         });
     }
-
     if let Some(raw) = obj.get("top_hits").and_then(Value::as_object) {
         return top_hits::execute(raw, shards);
     }
 
     Err(AppError::Invalid("unsupported custom aggregation".into()))
+}
+
+fn filter_bucket(
+    filter_q_raw: &Value,
+    subs: Option<&Map<String, Value>>,
+    shards: &[AggContext<'_>],
+    keyed: bool,
+) -> Result<Map<String, Value>> {
+    let scoring = super::index::query_needs_scoring_for_filter(Some(filter_q_raw));
+    let compile = |ctx: &AggContext<'_>| {
+        compile_query(
+            filter_q_raw,
+            ctx.schema,
+            ctx.index,
+            ctx.fast_field_cache,
+            false,
+            ctx.now_ms(),
+        )
+    };
+    let collect = |scoped: &[AggContext<'_>]| match subs {
+        Some(subs) => execute_aggregations_with_count(subs, scoped, true),
+        None => Ok(CountedAggregations {
+            values: Map::new(),
+            total: count_shards(scoped)?,
+        }),
+    };
+    // Keyed screens restrict membership without changing the parent score.
+    let scope = |ctx: &AggContext<'_>, filter: Box<dyn Query>| {
+        let filter: Box<dyn Query> = if keyed {
+            Box::new(tantivy::query::ConstScoreQuery::new(filter, 0.0))
+        } else {
+            filter
+        };
+        bucket_query(ctx.query, filter)
+    };
+    let children = if let [ctx] = shards {
+        let filter = compile(ctx)?;
+        filter.execute(|query| {
+            let query = scope(ctx, query.box_clone());
+            collect(&[AggContext {
+                query: &query,
+                force_scoring: ctx.force_scoring || scoring,
+                ..*ctx
+            }])
+        })?
+    } else {
+        let filters = shards.iter().map(compile).collect::<Result<Vec<_>>>()?;
+        let queries = shards
+            .iter()
+            .zip(&filters)
+            .map(|(ctx, filter)| scope(ctx, filter.query.box_clone()))
+            .collect::<Vec<_>>();
+        let scoped = shards
+            .iter()
+            .zip(&queries)
+            .map(|(ctx, query)| AggContext {
+                query,
+                force_scoring: ctx.force_scoring || scoring,
+                ..*ctx
+            })
+            .collect::<Vec<_>>();
+        CompiledQuery::execute_all(&filters, || collect(&scoped))?
+    };
+    let mut bucket = Map::new();
+    bucket.insert("doc_count".into(), json!(children.total));
+    bucket.extend(children.values);
+
+    Ok(bucket)
+}
+
+// Validate these shapes before routing to a native or custom collector. In
+// particular, an empty parent must not mask an unsupported nested composite.
+pub(super) fn validate_screens(aggs: &Map<String, Value>) -> Result<()> {
+    fn visit(aggs: &Map<String, Value>, root: bool, fanout: usize) -> Result<()> {
+        for raw in aggs.values() {
+            let Some(obj) = raw.as_object() else {
+                continue;
+            };
+            let mut next = fanout;
+            if obj.contains_key("filters") || obj.contains_key("composite") {
+                let kind = if obj.contains_key("filters") {
+                    "filters"
+                } else {
+                    "composite"
+                };
+                if obj
+                    .keys()
+                    .any(|k| k != kind && k != "aggs" && k != "aggregations")
+                    || (obj.contains_key("aggs") && obj.contains_key("aggregations"))
+                {
+                    return Err(AppError::Invalid(format!(
+                        "unsupported or conflicting {kind} aggregation options"
+                    )));
+                }
+                if let Some(sub) = obj.get("aggs").or_else(|| obj.get("aggregations")) {
+                    if !sub.is_object() {
+                        return Err(AppError::Invalid(
+                            "sub-aggregations must be an object".into(),
+                        ));
+                    }
+                }
+                if kind == "composite" && (!root || sub_aggs(obj).is_some()) {
+                    return Err(AppError::Invalid(
+                        "composite must be a top-level aggregation without children".into(),
+                    ));
+                }
+                if let Some(named) = obj
+                    .get("filters")
+                    .and_then(|f| f.get("filters"))
+                    .and_then(Value::as_object)
+                {
+                    next = fanout.saturating_mul(named.len() + 1);
+                    if next > 1024 {
+                        return Err(AppError::Invalid(
+                            "nested filters exceed the bucket limit".into(),
+                        ));
+                    }
+                }
+            }
+            if let Some(sub) = sub_aggs(obj) {
+                visit(sub, false, next)?;
+            }
+        }
+        Ok(())
+    }
+    visit(aggs, true, 1)
 }

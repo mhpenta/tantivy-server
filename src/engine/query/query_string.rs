@@ -953,7 +953,7 @@ impl<'a> QsParser<'a> {
         };
         if spec.kind != FieldKind::Text {
             let val = Value::String(text.to_owned());
-            let Some(term) = build_exact_term(self.schema, name, &val)? else {
+            let Some(term) = build_exact_term(self.schema, name, &val, self.ctx.now_ms)? else {
                 return Ok(Some(Operand::Query(Box::new(EmptyQuery))));
             };
             if mode == ClauseMode::Scoring {
