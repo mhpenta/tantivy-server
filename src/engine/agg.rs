@@ -6,6 +6,7 @@ mod fast_batch;
 mod filters;
 mod native;
 mod options;
+mod significant;
 mod stored;
 mod terms;
 mod top_hits;
@@ -228,7 +229,8 @@ fn sub_aggs(obj: &Map<String, Value>) -> Option<&Map<String, Value>> {
 }
 
 fn is_custom(obj: &Map<String, Value>) -> bool {
-    obj.contains_key("filters")
+    obj.contains_key("significant_text")
+        || obj.contains_key("filters")
         || obj.contains_key("composite")
         || obj.contains_key("filter")
         || obj.contains_key("top_hits")
@@ -312,6 +314,9 @@ fn execute_custom_agg(
         return dates::range(dr_obj, sub_aggs(obj), shards);
     }
 
+    if let Some(raw) = obj.get("significant_text") {
+        return significant::execute(raw, shards);
+    }
     if obj.contains_key("filters") {
         return filters::execute(obj, shards);
     }
@@ -407,6 +412,11 @@ pub(super) fn validate_screens(aggs: &Map<String, Value>) -> Result<()> {
             let Some(obj) = raw.as_object() else {
                 continue;
             };
+            if obj.contains_key("significant_text") && (!root || obj.len() != 1) {
+                return Err(AppError::Invalid(
+                    "significant_text requires a top-level aggregation without children".into(),
+                ));
+            }
             let mut next = fanout;
             if obj.contains_key("filters") || obj.contains_key("composite") {
                 let kind = if obj.contains_key("filters") {

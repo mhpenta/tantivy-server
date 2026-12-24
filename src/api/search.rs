@@ -3,6 +3,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+pub(super) mod msearch;
 mod response;
 use response::EsSearchResponse;
 

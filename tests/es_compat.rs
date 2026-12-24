@@ -3095,3 +3095,6 @@ async fn cors_allows_only_configured_origins() {
         engine.shutdown().await;
     }
 }
+
+#[path = "es_compat/research.rs"]
+mod research;

@@ -100,6 +100,7 @@ pub(super) fn compile(
                 Box::new(EmptyQuery)
             }
         }
+        "more_like_this" => super::similar::compile(value, ctx)?,
         "bool" => BoolOptions::try_from(value)?.compile(mode, hl, ctx)?,
         "term" => {
             priority = Priority::Exact;

@@ -89,6 +89,14 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Cluster-level bulk / search / scroll / count
         .route("/_bulk", post(document::bulk_all).put(document::bulk_all))
+        .route(
+            "/_msearch",
+            get(search::msearch::all).post(search::msearch::all),
+        )
+        .route(
+            "/{index}/_msearch",
+            get(search::msearch::indexed).post(search::msearch::indexed),
+        )
         .route("/_search", get(search::search_all).post(search::search_all))
         .route(
             "/_search/scroll",

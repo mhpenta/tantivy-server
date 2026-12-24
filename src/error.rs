@@ -103,7 +103,7 @@ struct EsErrorDetail<'a> {
 }
 
 #[derive(Debug, Serialize)]
-struct EsErrorResponse<'a> {
+pub(crate) struct EsErrorResponse<'a> {
     error: EsErrorDetail<'a>,
     status: u16,
 }
@@ -207,39 +207,36 @@ impl AppError {
     }
 }
 
-impl IntoResponse for AppError {
-    fn into_response(self) -> Response {
+impl AppError {
+    pub(crate) fn es_body(&self) -> EsErrorResponse<'_> {
         let ErrorInfo {
             status,
             kind,
             index,
             internal,
         } = self.info();
-        let internal_detail = if internal {
-            Some(self.to_string())
-        } else {
-            None
-        };
-        let reason = if internal {
-            #[cfg(debug_assertions)]
-            {
-                self.to_string()
-            }
-            #[cfg(not(debug_assertions))]
-            {
-                "internal server error".to_string()
-            }
+        let reason = if internal && !cfg!(debug_assertions) {
+            "internal server error".to_string()
         } else {
             self.to_string()
         };
-        let body = EsErrorResponse {
+        EsErrorResponse {
             error: EsErrorDetail {
                 error_type: kind,
                 reason,
                 index,
             },
             status: status.as_u16(),
-        };
+        }
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        let info = self.info();
+        let status = info.status;
+        let internal_detail = info.internal.then(|| self.to_string());
+        let body = self.es_body();
         let mut resp = (status, Json(body)).into_response();
         if let Some(detail) = internal_detail {
             resp.extensions_mut()

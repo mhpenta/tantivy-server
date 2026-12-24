@@ -12,6 +12,7 @@ mod post_filter;
 pub mod query_string;
 mod range;
 pub mod seek_union;
+mod similar;
 
 use std::borrow::Cow;
 use std::cell::RefCell;

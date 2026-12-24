@@ -9,7 +9,7 @@ The server supports a subset of the Elasticsearch v8 API. It sends the `X-Elasti
 | Area | Current behavior |
 |---|---|
 | Search and count | `/_search` and `/_count` accept a query body or a `q` URL parameter. A supplied `q` takes precedence. Use `/{index}/_search` or `/{index}/_count` to target specific indexes. |
-| Multiple searches | `/_msearch` and `/{index}/_msearch` are unsupported. Send a separate `_search` request for each query. One query can target several indexes with `/east,west/_search`. |
+| Multiple searches | GET or POST to `/_msearch` or `/{index}/_msearch` with up to 32 NDJSON header and body pairs. See [batch searches and passage discovery](#batch-searches-and-passage-discovery). |
 | Pagination | `from + size` is limited to 10,000. Use `search_after` for deeper pages or a scroll for a fixed view of the results. |
 | Scroll | Each keep-alive is limited to five minutes. The server rejects scroll requests with `from > 0`, `search_after`, `collapse`, or aggregations. |
 | Nested documents | The engine flattens objects into dotted fields. Conditions on different fields can match different objects in the same array. |
@@ -99,6 +99,35 @@ Existing searches can return different hits or scores after this change. Check s
 - Both pattern objects accept a Boolean `case_insensitive`, a finite nonnegative numeric `boost` and a string `_name` for matching hits. Unknown options and unsupported settings such as `rewrite` return HTTP 400. Search, count and both delete-by-query routes validate these inputs before field lookup, including inside optional and prohibited clauses.
 - `match.operator` accepts `and` and `or` without regard to case. Use mapped analyzers or supported built-in analyzers for `match`. Fuzzy matching accepts `0`, `1`, `2` or `AUTO` on text and keyword fields. Custom fuzzy expansion limits and nonzero fixed prefixes are unsupported. For client compatibility, `match` still accepts `slop` and `max_expansions` without fuzziness. These have no effect on ordinary matches.
 - Query-string analyzer overrides and slash-delimited regular expressions are unsupported. Use explicit alternatives or wildcards for patterns. Quote or escape a slash-delimited literal. Slashes inside terms such as `10-Q/A` remain literal.
+
+### Batch searches and passage discovery
+
+Send independent searches to `POST /filings/_msearch?max_concurrent_searches=4` with `Content-Type: application/x-ndjson`. Each search takes two lines, a header and a regular search body. End the last line with a newline. This example asks which terms occur unusually often in passages about liquid cooling and searches for comparable disclosures from other issuers.
+
+```ndjson
+{}
+{"size":0,"query":{"match_phrase":{"text_content":"liquid cooling"}},"aggs":{"topics":{"significant_text":{"field":"text_content","min_doc_count":2,"filter_duplicate_text":true,"exclude":["liquid","cooling"]}}}}
+{"index":"filings"}
+{"size":5,"query":{"bool":{"must":{"more_like_this":{"fields":["text_content"],"like":"immersion coolant manifold heat exchanger","min_term_freq":1,"min_doc_freq":2,"minimum_should_match":"60%"}},"must_not":{"term":{"cik":12345}}}},"collapse":{"field":"cik"}}
+```
+
+An empty header uses the URL target. The optional `index` header accepts a name, comma-separated names or an array. The global endpoint defaults to all indexes. Each search resolves its own readers and clock. Send the same explicit date bounds on every item when comparing periods.
+
+The response includes `took` and a `responses` array in request order. Check each item's `status` before reading its hits or aggregations. Missing indexes and invalid queries have an `error` object. A correctly framed batch isolates even unknown query types to the affected item. Elasticsearch 8.13 can reject the entire batch for that parsing error. Invalid framing fails the whole request. A batch accepts up to 32 searches and runs up to four at once. Lower concurrency with a positive `max_concurrent_searches`. Responses over 32 MiB fail with HTTP 413. Scroll and additional header options are unsupported.
+
+#### Finding unusually common words
+
+Use `significant_text` as a top-level aggregation on one indexed text field. It analyzes stored text for the main query's matching records and compares document frequencies with all live records in the targeted indexes. Use consistent analyzers across indexes. A post-filter narrows returned hits only. Each bucket includes its analyzed `key`, matching `doc_count`, background `bg_count` and JLH `score`. The score multiplies the positive difference in term rates by their ratio. A record counts at most once per term.
+
+- `size` defaults to 10 and accepts 1–100. `min_doc_count` defaults to 3. `include` and `exclude` accept arrays of up to 4,096 exact analyzed terms each.
+- `filter_duplicate_text` defaults to false. Enabling it suppresses repeated six-token sequences in the matching set, which can reduce the effect of amendments and syndicated copies. It preserves the original population frequencies. Verify independent sources by issuer and document ID.
+- Narrow the query before requesting discovery. Each aggregation allows 10,000 matched records, 32 MiB of stored source, 256 KiB per text value, one million tokens, 32,768 distinct terms and 131,072 distinct six-token sequences with duplicate filtering. Exceeding a limit returns an error. Child aggregations, custom backgrounds and alternative scoring heuristics are unsupported.
+
+#### Finding similar passages
+
+`more_like_this` accepts 1–4 distinct indexed text fields and free text in `like`. Supply one string or up to 16 passages. Optional `unlike` removes analyzed terms from consideration. Use `bool.must_not` to exclude the original issuer or document. A short excerpt often needs `min_term_freq: 1`, since the default requires a term to appear twice in the input.
+
+Terms are selected per index by input frequency times inverse document frequency. The selected terms use normal search scoring. Results can differ from Elasticsearch in ranking and ties. `min_doc_freq` defaults to 5, `max_query_terms` to 25 and `minimum_should_match` to 30% with at least one term required. The query also supports `max_doc_freq`, `min_word_length`, `max_word_length`, `stop_words`, `boost` and `_name`. Input limits are 64 KiB of passages and stop words combined, 1,024 stop words, 4,096 candidate terms and 128 selected terms. Supply the passage text directly. Document references and inline document objects are unsupported.
 
 ### Grouped passages and positional queries
 
@@ -254,7 +283,7 @@ The Rust constant `RARITY_EXPONENT` in `src/engine/highlight.rs` defaults to `1.
 | `src/engine/query/` | ES Query DSL compiler + custom `IntervalsQuery` (`Query`/`Weight`/`Scorer`) |
 | `src/engine/field_caps.rs`, `analysis.rs` and `validate.rs` | Field capabilities, token positions and per-index query validation |
 | `src/engine/highlight.rs` | Boundary-aware passage fragmenter & formatter |
-| `src/engine/agg.rs` | `terms`, `cardinality`, `range`/`date_range`, calendar histograms, `filter`, keyed `filters`, `composite` and `top_hits` aggregations |
+| `src/engine/agg.rs` | `terms`, `cardinality`, `range`/`date_range`, calendar histograms, `filter`, keyed `filters`, `significant_text`, `composite` and `top_hits` aggregations |
 | `src/engine/mod.rs` | Engine construction, shutdown, and readiness |
 | `src/engine/catalog.rs` | Registry, index lifecycle, atomic publication, and persisted aliases |
 | `src/engine/routing.rs` | Single-target resolution, read fan-out, and ordered bulk results |
