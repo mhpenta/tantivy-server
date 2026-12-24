@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::bulk::record_bulk_operation;
+use super::bulk::record_bulk_operations;
 use super::document::{DeleteByQuery, DeleteParams};
 use super::json::{AppJson, DefaultJson, EsQuery, SearchBody};
 use crate::api::{write_result_label, SharedState};
@@ -260,11 +260,11 @@ pub async fn bulk(State(state): State<SharedState>, body: Bytes) -> Result<Json<
     let started = Instant::now();
     let grouped = crate::blocking(move || parse_bulk(body)).await?;
     let results = state.engine.bulk(grouped, RefreshPolicy::WaitFor).await?;
+    record_bulk_operations(&state.metrics, &results);
     crate::blocking(move || {
         let mut errors = false;
         let mut items = Vec::with_capacity(results.len());
         for item in results {
-            record_bulk_operation(&state.metrics, &item);
             let result = BulkItemResult::from(item);
             errors |= result.error.is_some();
             items.push(result);

@@ -27,7 +27,9 @@ use crate::engine::search::{
     annotate_hits, execute_single_index_hits, run_search_with_executor, CollapseSpec, HitContext,
     HitResult, ScoringCollector, SearchAfter, SearchContext, SortSpec,
 };
-use crate::engine::writer::{GroupCommitWriter, MutationResult, RefreshPolicy, WriterHandle};
+use crate::engine::writer::{
+    GroupCommitWriter, MutationResult, PreparedAction, RefreshPolicy, WriterHandle,
+};
 use crate::engine::{result::SearchResult, SearchRequest};
 use crate::error::{AppError, Result};
 
@@ -706,6 +708,36 @@ impl ManagedIndex {
                 refresh,
             )
             .await
+    }
+
+    pub(crate) async fn bulk_prepared(
+        &self,
+        actions: Vec<PreparedAction>,
+        refresh: RefreshPolicy,
+    ) -> std::result::Result<Vec<super::BulkItem>, (AppError, Vec<(super::Operation, String)>)>
+    {
+        let writer = match self.clone_writer().await {
+            Ok(w) => w,
+            Err(err) => {
+                let ids = actions
+                    .into_iter()
+                    .map(|a| {
+                        let (op, id) = a.identity();
+                        (op, id.to_owned())
+                    })
+                    .collect();
+                return Err((err, ids));
+            }
+        };
+        writer
+            .bulk_prepared(
+                self.name.clone(),
+                Arc::clone(&self.schema),
+                actions,
+                refresh,
+            )
+            .await
+            .map_err(|err| (err, Vec::new()))
     }
 
     pub async fn delete_by_query(&self, query_val: &Value, refresh: RefreshPolicy) -> Result<u64> {

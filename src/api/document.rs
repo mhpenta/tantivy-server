@@ -9,13 +9,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::bulk::{record_bulk_operation, EsBulkItem};
+use super::bulk::{parse_bulk_prepared, record_bulk_operations, EsBulkItems, EsBulkResponse};
 use super::json::{EsJson, EsQuery, QueryValue};
 use crate::api::{write_result_label, SharedState};
 use crate::engine::writer::RefreshPolicy;
-use crate::engine::{
-    index::BulkAction, BulkRequest, DeleteByQueryResult, Engine, WriteOutcome, WriteResult,
-};
+use crate::engine::{index::BulkAction, DeleteByQueryResult, Engine, WriteOutcome, WriteResult};
 use crate::error::{AppError, Result};
 
 #[derive(Debug, Deserialize, Default)]
@@ -177,13 +175,6 @@ pub async fn update_document(
     Ok(Json(write.into()))
 }
 
-#[derive(Serialize)]
-pub(super) struct EsBulkResponse {
-    took: u64,
-    errors: bool,
-    items: Vec<EsBulkItem>,
-}
-
 pub async fn bulk_all(
     State(state): State<SharedState>,
     Query(q): Query<RefreshQuery>,
@@ -208,127 +199,16 @@ async fn execute_bulk(
     body: Bytes,
 ) -> Result<Json<EsBulkResponse>> {
     let started = Instant::now();
-    let request = crate::blocking(move || parse_bulk(body, default_index)).await?;
-    let results = state.engine.bulk(request, refresh).await?;
-    crate::blocking(move || {
-        let mut errors = false;
-        let mut items = Vec::with_capacity(results.len());
-        for item in results {
-            record_bulk_operation(&state.metrics, &item);
-            errors |= item.outcome.is_err();
-            items.push(EsBulkItem::from(item));
-        }
-
-        Ok(Json(EsBulkResponse {
-            took: started.elapsed().as_millis() as u64,
-            errors,
-            items,
-        }))
-    })
-    .await
-}
-
-fn parse_bulk(body: Bytes, default_index: Option<String>) -> Result<BulkRequest> {
-    let text = std::str::from_utf8(&body)
-        .map_err(|_| AppError::Invalid("bulk payload must be valid UTF-8".into()))?;
-    let mut lines = text
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .enumerate()
-        .peekable();
-    if lines.peek().is_none() {
-        return Err(AppError::Invalid("bulk payload is empty".into()));
-    }
-
-    let mut request = BulkRequest::default();
-    while let Some((i, line)) = lines.next() {
-        let mut meta_val: Value = serde_json::from_str(line)
-            .map_err(|e| AppError::Invalid(format!("bulk action line {}: {e}", i + 1)))?;
-        let meta_obj = meta_val.as_object_mut().ok_or_else(|| {
-            AppError::Invalid(format!("bulk action line {} must be an object", i + 1))
-        })?;
-        if meta_obj.len() != 1 {
-            return Err(AppError::Invalid(format!(
-                "bulk action line {} must have exactly one action key",
-                i + 1
-            )));
-        }
-        let (action_name, spec) = meta_obj.iter_mut().next().unwrap();
-        let spec_obj = spec.as_object_mut().ok_or_else(|| {
-            AppError::Invalid(format!(
-                "bulk action metadata on line {} must be object",
-                i + 1
-            ))
-        })?;
-
-        let id = match spec_obj.get_mut("_id").map(Value::take) {
-            Some(Value::String(id)) if !id.is_empty() => id,
-            Some(Value::Number(id)) if id.is_i64() || id.is_u64() => id.to_string(),
-            Some(_) => {
-                return Err(AppError::Invalid(format!(
-                    "bulk action line {}: _id must be a nonempty string or integer",
-                    i + 1
-                )))
-            }
-            None if matches!(action_name.as_str(), "update" | "delete") => {
-                return Err(AppError::Invalid(format!(
-                    "bulk action line {}: {action_name} requires _id",
-                    i + 1
-                )))
-            }
-            None => Uuid::new_v4().to_string(),
-        };
-
-        let idx_name = spec_obj
-            .get("_index")
-            .and_then(Value::as_str)
-            .or(default_index.as_deref())
-            .ok_or_else(|| {
-                AppError::Invalid(format!("bulk action line {} missing _index", i + 1))
-            })?;
-        let action = match action_name.as_str() {
-            "delete" => BulkAction::Delete { id },
-            "index" | "create" => {
-                let Some((i, line)) = lines.next() else {
-                    return Err(AppError::Invalid(format!(
-                        "bulk {action_name} missing document body"
-                    )));
-                };
-                let doc: Value = serde_json::from_str(line)
-                    .map_err(|e| AppError::Invalid(format!("bulk doc line {}: {e}", i + 1)))?;
-                if action_name == "create" {
-                    BulkAction::Create { id, source: doc }
-                } else {
-                    BulkAction::Index { id, source: doc }
-                }
-            }
-            "update" => {
-                let Some((i, line)) = lines.next() else {
-                    return Err(AppError::Invalid(
-                        "bulk update missing document body".into(),
-                    ));
-                };
-                let mut body_val: Value = serde_json::from_str(line)
-                    .map_err(|e| AppError::Invalid(format!("bulk update line {}: {e}", i + 1)))?;
-                let doc = body_val
-                    .get_mut("doc")
-                    .map(Value::take)
-                    .ok_or_else(|| AppError::Invalid("bulk update body requires 'doc'".into()))?;
-                let upsert = body_val
-                    .get("doc_as_upsert")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                BulkAction::Update { id, doc, upsert }
-            }
-            other => {
-                return Err(AppError::Invalid(format!(
-                    "unsupported bulk action '{other}'"
-                )))
-            }
-        };
-        request.push(idx_name, action);
-    }
-    Ok(request)
+    let resolver = state.engine.bulk_resolver().await;
+    let plan = crate::blocking(move || parse_bulk_prepared(body, default_index, resolver)).await?;
+    let results = state.engine.execute_prepared_bulk(plan, refresh).await?;
+    record_bulk_operations(&state.metrics, &results);
+    let errors = results.iter().any(|item| item.outcome.is_err());
+    Ok(Json(EsBulkResponse {
+        took: started.elapsed().as_millis() as u64,
+        errors,
+        items: EsBulkItems(results),
+    }))
 }
 
 #[derive(Deserialize)]

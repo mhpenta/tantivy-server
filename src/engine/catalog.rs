@@ -59,6 +59,7 @@ pub enum AliasOp {
     Remove { index: String, alias: String },
 }
 
+#[derive(Clone)]
 pub(super) struct Registry {
     pub(super) indexes: BTreeMap<String, Arc<ManagedIndex>>,
     pub(super) aliases: BTreeMap<String, BTreeSet<String>>,

@@ -98,12 +98,44 @@ impl Metrics {
     }
 
     pub fn record_index_operation(&self, index: &str, operation: &str) {
+        self.record_index_operations(index, operation, 1);
+    }
+
+    pub fn record_index_operations(&self, index: &str, operation: &str, count: u64) {
+        if count == 0 {
+            return;
+        }
         let mut g = self.inner.lock();
         let operations = match g.index_ops.get_mut(index) {
             Some(operations) => operations,
             None => g.index_ops.entry(index.to_owned()).or_default(),
         };
-        increment(operations, operation);
+        if let Some(slot) = operations.get_mut(operation) {
+            *slot += count;
+        } else {
+            operations.insert(operation.to_owned(), count);
+        }
+    }
+
+    pub(crate) fn record_index_operation_batch<'a>(
+        &self,
+        entries: impl IntoIterator<Item = (&'a str, &'a str, u64)>,
+    ) {
+        let mut g = self.inner.lock();
+        for (index, operation, count) in entries {
+            if count == 0 {
+                continue;
+            }
+            let operations = match g.index_ops.get_mut(index) {
+                Some(operations) => operations,
+                None => g.index_ops.entry(index.to_owned()).or_default(),
+            };
+            if let Some(slot) = operations.get_mut(operation) {
+                *slot += count;
+            } else {
+                operations.insert(operation.to_owned(), count);
+            }
+        }
     }
 
     pub fn record_search(&self, indexes: &[String]) {

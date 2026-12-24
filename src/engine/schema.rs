@@ -1,20 +1,22 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use bytes::Bytes;
 use chrono::{DateTime as ChronoDateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tantivy::schema::{
     DateOptions, DateTimePrecision, Field, IndexRecordOption, JsonObjectOptions, NumericOptions,
-    Schema, TextFieldIndexing, TextOptions, FAST, STORED, STRING,
+    OwnedValue, Schema, TextFieldIndexing, TextOptions, FAST, STORED, STRING,
 };
 use tantivy::tokenizer::{
-    Language, LowerCaser, RawTokenizer, RemoveLongFilter, Stemmer, StopWordFilter, TextAnalyzer,
+    Language, LowerCaser, RawTokenizer, Stemmer, StopWordFilter, TextAnalyzer,
 };
 use tantivy::{DateTime, Index, TantivyDocument};
 
 use crate::engine::source_extract::JsonLeaf;
-use crate::engine::tokenizer::Uax29Tokenizer;
+use crate::engine::tokenizer::{Uax29StandardTokenizer, Uax29Tokenizer};
 use crate::error::{AppError, Result};
 
 pub const FIELD_ID: &str = "_id";
@@ -101,6 +103,13 @@ pub struct CompiledSchema {
     pub field_handles: BTreeMap<String, Field>,
     /// Maps source JSON dotted path -> list of FieldSpecs populated from that source value.
     pub source_to_specs: BTreeMap<String, Vec<(FieldSpec, Field)>>,
+    /// O(1) lookup table mirroring `source_to_specs` for document indexing.
+    source_lookup: HashMap<String, Vec<(FieldSpec, Field)>>,
+    /// Proper dotted prefixes of mapped source paths (e.g. "a" and "a.b" for "a.b.c").
+    nested_prefixes: HashSet<String>,
+    /// Pre-assigned IDs for all possible `_exists` paths in mapped schemas.
+    exists_path_ids: HashMap<String, usize>,
+    exists_path_names: Vec<String>,
 }
 
 impl CompiledSchema {
@@ -265,6 +274,30 @@ impl CompiledSchema {
                 .push((fs.clone(), handle));
         }
 
+        let mut source_lookup: HashMap<String, Vec<(FieldSpec, Field)>> =
+            HashMap::with_capacity(source_to_specs.len());
+        let mut nested_prefixes = HashSet::new();
+        let mut exists_path_ids = HashMap::new();
+        let mut exists_path_names = Vec::new();
+        let mut intern_exists_path = |path: &str| {
+            if !exists_path_ids.contains_key(path) {
+                let id = exists_path_names.len();
+                exists_path_names.push(path.to_owned());
+                exists_path_ids.insert(path.to_owned(), id);
+            }
+        };
+        for (source_path, specs) in &source_to_specs {
+            source_lookup.insert(source_path.clone(), specs.clone());
+            intern_exists_path(source_path);
+            let mut prefix_end = source_path.len();
+            while let Some(dot) = source_path[..prefix_end].rfind('.') {
+                let prefix = &source_path[..dot];
+                nested_prefixes.insert(prefix.to_owned());
+                intern_exists_path(prefix);
+                prefix_end = dot;
+            }
+        }
+
         let tantivy_schema = builder.build();
         Ok(Self {
             spec,
@@ -275,6 +308,10 @@ impl CompiledSchema {
             dynamic_field,
             field_handles,
             source_to_specs,
+            source_lookup,
+            nested_prefixes,
+            exists_path_ids,
+            exists_path_names,
         })
     }
 
@@ -295,40 +332,127 @@ impl CompiledSchema {
             .map(|(doc, _)| doc)
     }
 
-    pub(super) fn build_document_with_source(
+    pub(crate) fn build_document_with_source(
         &self,
         id: &str,
         source: &Value,
-    ) -> Result<(TantivyDocument, String)> {
+    ) -> Result<(TantivyDocument, Bytes)> {
         let obj = source
             .as_object()
             .ok_or_else(|| AppError::Invalid("document source must be a JSON object".into()))?;
 
-        let mut doc = TantivyDocument::new();
-        doc.add_text(self.id_field, id);
         let raw_source = serde_json::to_string(source)?;
+        let mut doc = TantivyDocument::with_capacity(self.doc_capacity(raw_source.len()));
+        doc.add_text(self.id_field, id);
         doc.add_text(self.source_field, &raw_source);
 
         if let Some(dyn_field) = self.dynamic_field {
-            if let Ok(json_map) = serde_json::from_value::<
-                BTreeMap<String, tantivy::schema::OwnedValue>,
-            >(source.clone())
-            {
-                doc.add_object(dyn_field, json_map);
+            if let Ok(owned) = OwnedValue::deserialize(source) {
+                doc.add_field_value(dyn_field, &owned);
+            }
+            let mut exists_paths = HashSet::with_capacity(obj.len());
+            self.index_object_dynamic(obj, "", &mut doc, &mut exists_paths)?;
+            for path in exists_paths {
+                doc.add_text(self.exists_field, &path);
+            }
+            return Ok((doc, Bytes::from(raw_source)));
+        }
+
+        let mut exists = ExistsTracker::new(self.exists_path_names.len());
+        self.index_object_mapped(obj, "", &mut doc, &mut exists)?;
+        exists.emit(&self.exists_path_names, self.exists_field, &mut doc);
+
+        Ok((doc, Bytes::from(raw_source)))
+    }
+
+    #[inline]
+    fn doc_capacity(&self, raw_len: usize) -> usize {
+        // `_source` plus extracted field values (roughly 2x raw JSON for text-heavy docs).
+        raw_len.saturating_mul(2).saturating_add(128)
+    }
+
+    /// Stream-parse a raw JSON document line directly into a `TantivyDocument`
+    /// without allocating an intermediate `serde_json::Value` tree or re-serializing `_source`.
+    ///
+    /// Returns `Err(serde_json::Error)` on JSON syntax errors (which reject the entire
+    /// bulk payload) and `Ok(Err(AppError))` on per-document mapping/type errors.
+    pub(crate) fn build_document_from_json_str(
+        &self,
+        id: &str,
+        trimmed: &str,
+    ) -> std::result::Result<Result<TantivyDocument>, serde_json::Error> {
+        if let Some(dyn_field) = self.dynamic_field {
+            return self.build_dynamic_from_json_str(id, trimmed, dyn_field);
+        }
+
+        let mut doc = TantivyDocument::with_capacity(self.doc_capacity(trimmed.len()));
+        doc.add_text(self.id_field, id);
+        doc.add_text(self.source_field, trimmed);
+
+        let mut state = StreamDocState {
+            schema: self,
+            doc: &mut doc,
+            exists: ExistsTracker::new(self.exists_path_names.len()),
+            err: None,
+        };
+        let mut de = serde_json::Deserializer::from_str(trimmed);
+        RootDocSeed { state: &mut state }.deserialize(&mut de)?;
+        de.end()?;
+
+        if let Some(err) = state.err {
+            return Ok(Err(err));
+        }
+        state
+            .exists
+            .emit(&self.exists_path_names, self.exists_field, &mut doc);
+        Ok(Ok(doc))
+    }
+
+    fn build_dynamic_from_json_str(
+        &self,
+        id: &str,
+        trimmed: &str,
+        dyn_field: Field,
+    ) -> std::result::Result<Result<TantivyDocument>, serde_json::Error> {
+        let owned: OwnedValue = serde_json::from_str(trimmed)?;
+        let OwnedValue::Object(ref entries) = owned else {
+            return Ok(Err(AppError::Invalid(
+                "document source must be a JSON object".into(),
+            )));
+        };
+
+        let mut doc = TantivyDocument::with_capacity(self.doc_capacity(trimmed.len()));
+        doc.add_text(self.id_field, id);
+        doc.add_text(self.source_field, trimmed);
+
+        // Fast path for flat dynamic objects with no nested containers or duplicate keys.
+        let flat = entries
+            .iter()
+            .all(|(_, v)| !matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_)));
+        if flat
+            && !entries
+                .iter()
+                .enumerate()
+                .any(|(i, (k, _))| entries[..i].iter().any(|(prev, _)| prev == k))
+        {
+            for (key, value) in entries {
+                if !matches!(value, OwnedValue::Null) {
+                    doc.add_text(self.exists_field, key);
+                }
+            }
+        } else {
+            let mut exists_paths = HashSet::with_capacity(entries.len());
+            collect_owned_entries_exists(entries, "", &mut exists_paths);
+            for path in exists_paths {
+                doc.add_text(self.exists_field, &path);
             }
         }
 
-        let mut exists_paths = HashSet::with_capacity(obj.len());
-        self.index_object(obj, "", &mut doc, &mut exists_paths)?;
-
-        for path in exists_paths {
-            doc.add_text(self.exists_field, &path);
-        }
-
-        Ok((doc, raw_source))
+        doc.add_field_value(dyn_field, &owned);
+        Ok(Ok(doc))
     }
 
-    fn index_object<'a>(
+    fn index_object_dynamic<'a>(
         &self,
         map: &'a serde_json::Map<String, Value>,
         prefix: &str,
@@ -345,7 +469,7 @@ impl CompiledSchema {
             } else {
                 Cow::Owned(format!("{prefix}.{key}"))
             };
-            if self.index_value(&path, value, doc, exists)? {
+            if self.index_value_dynamic(&path, value, doc, exists)? {
                 exists.insert(path);
                 present = true;
             }
@@ -353,7 +477,7 @@ impl CompiledSchema {
         Ok(present)
     }
 
-    fn index_value<'a>(
+    fn index_value_dynamic<'a>(
         &self,
         path: &str,
         value: &'a Value,
@@ -365,16 +489,14 @@ impl CompiledSchema {
             Value::Array(items) => {
                 let mut present = false;
                 for item in items {
-                    present |= self.index_value(path, item, doc, exists)?;
+                    present |= self.index_value_dynamic(path, item, doc, exists)?;
                 }
                 Ok(present)
             }
-            Value::Object(map) => self.index_object(map, path, doc, exists),
+            Value::Object(map) => self.index_object_dynamic(map, path, doc, exists),
             leaf => {
-                // Mark paths only for accepted values. A text value still
-                // exists when analysis will later remove all its tokens.
                 let before = doc.len();
-                if let Some(targets) = self.source_to_specs.get(path) {
+                if let Some(targets) = self.source_lookup.get(path) {
                     for (fs, handle) in targets {
                         add_leaf_value(doc, *handle, fs, leaf)?;
                     }
@@ -383,6 +505,500 @@ impl CompiledSchema {
             }
         }
     }
+
+    fn index_object_mapped(
+        &self,
+        map: &serde_json::Map<String, Value>,
+        prefix: &str,
+        doc: &mut TantivyDocument,
+        exists: &mut ExistsTracker,
+    ) -> Result<bool> {
+        let mut present = false;
+        let mut path_buf = String::new();
+        for (key, value) in map {
+            if value.is_null() || matches!(value, Value::Array(items) if items.is_empty()) {
+                continue;
+            }
+            let path: &str = if prefix.is_empty() {
+                key.as_str()
+            } else {
+                path_buf.clear();
+                path_buf.push_str(prefix);
+                path_buf.push('.');
+                path_buf.push_str(key);
+                &path_buf
+            };
+            let targets = self.source_lookup.get(path);
+            let is_prefix = self.nested_prefixes.contains(path);
+            if targets.is_none() && !is_prefix {
+                continue;
+            }
+            if self.index_value_mapped(
+                path,
+                targets.map(Vec::as_slice),
+                is_prefix,
+                value,
+                doc,
+                exists,
+            )? {
+                if let Some(&id) = self.exists_path_ids.get(path) {
+                    exists.mark(id);
+                }
+                present = true;
+            }
+        }
+        Ok(present)
+    }
+
+    fn index_value_mapped(
+        &self,
+        path: &str,
+        targets: Option<&[(FieldSpec, Field)]>,
+        is_prefix: bool,
+        value: &Value,
+        doc: &mut TantivyDocument,
+        exists: &mut ExistsTracker,
+    ) -> Result<bool> {
+        match value {
+            Value::Null => Ok(false),
+            Value::Array(items) => {
+                let mut present = false;
+                for item in items {
+                    present |=
+                        self.index_value_mapped(path, targets, is_prefix, item, doc, exists)?;
+                }
+                Ok(present)
+            }
+            Value::Object(map) => {
+                if is_prefix {
+                    self.index_object_mapped(map, path, doc, exists)
+                } else {
+                    Ok(false)
+                }
+            }
+            leaf => {
+                let before = doc.len();
+                if let Some(targets) = targets {
+                    for (fs, handle) in targets {
+                        add_leaf_value(doc, *handle, fs, leaf)?;
+                    }
+                }
+                Ok(doc.len() > before)
+            }
+        }
+    }
+}
+
+/// Zero-allocation bitset for tracking deduplicated `_exists` field paths on mapped schemas.
+enum ExistsTracker {
+    Inline(u64),
+    Large(Vec<u64>),
+}
+
+impl ExistsTracker {
+    #[inline]
+    fn new(num_paths: usize) -> Self {
+        if num_paths <= 64 {
+            Self::Inline(0)
+        } else {
+            Self::Large(vec![0; num_paths.div_ceil(64)])
+        }
+    }
+
+    #[inline]
+    fn mark(&mut self, id: usize) {
+        match self {
+            Self::Inline(mask) => *mask |= 1u64 << id,
+            Self::Large(words) => words[id / 64] |= 1u64 << (id % 64),
+        }
+    }
+
+    fn emit(&self, names: &[String], field: Field, doc: &mut TantivyDocument) {
+        match self {
+            Self::Inline(mut mask) => {
+                while mask != 0 {
+                    let idx = mask.trailing_zeros() as usize;
+                    doc.add_text(field, &names[idx]);
+                    mask &= mask - 1;
+                }
+            }
+            Self::Large(words) => {
+                for (word_idx, &word) in words.iter().enumerate() {
+                    let mut mask = word;
+                    while mask != 0 {
+                        let idx = word_idx * 64 + mask.trailing_zeros() as usize;
+                        doc.add_text(field, &names[idx]);
+                        mask &= mask - 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_owned_entries_exists<'a>(
+    entries: &'a [(String, OwnedValue)],
+    prefix: &str,
+    exists: &mut HashSet<Cow<'a, str>>,
+) -> bool {
+    let mut present = false;
+    for (key, value) in entries {
+        let path = if prefix.is_empty() {
+            Cow::Borrowed(key.as_str())
+        } else {
+            Cow::Owned(format!("{prefix}.{key}"))
+        };
+        if collect_owned_value_exists(&path, value, exists) {
+            exists.insert(path);
+            present = true;
+        }
+    }
+    present
+}
+
+fn collect_owned_value_exists<'a>(
+    path: &str,
+    value: &'a OwnedValue,
+    exists: &mut HashSet<Cow<'a, str>>,
+) -> bool {
+    match value {
+        OwnedValue::Null => false,
+        OwnedValue::Array(items) => {
+            let mut present = false;
+            for item in items {
+                present |= collect_owned_value_exists(path, item, exists);
+            }
+            present
+        }
+        OwnedValue::Object(entries) => {
+            let mut present = false;
+            for (key, val) in entries {
+                let sub = format!("{path}.{key}");
+                if collect_owned_value_exists(&sub, val, exists) {
+                    exists.insert(Cow::Owned(sub));
+                    present = true;
+                }
+            }
+            present
+        }
+        _ => true,
+    }
+}
+
+struct StreamDocState<'a> {
+    schema: &'a CompiledSchema,
+    doc: &'a mut TantivyDocument,
+    exists: ExistsTracker,
+    err: Option<AppError>,
+}
+
+struct RootDocSeed<'a, 'b> {
+    state: &'b mut StreamDocState<'a>,
+}
+
+impl<'de> DeserializeSeed<'de> for RootDocSeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RootDocSeed<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<(), A::Error> {
+        visit_mapped_object(self.state, "", map)?;
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        self.state.err = Some(AppError::Invalid(
+            "document source must be a JSON object".into(),
+        ));
+        Ok(())
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        self.state.err = Some(AppError::Invalid(
+            "document source must be a JSON object".into(),
+        ));
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        self.state.err = Some(AppError::Invalid(
+            "document source must be a JSON object".into(),
+        ));
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        self.state.err = Some(AppError::Invalid(
+            "document source must be a JSON object".into(),
+        ));
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<(), E> {
+        self.state.err = Some(AppError::Invalid(
+            "document source must be a JSON object".into(),
+        ));
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        self.state.err = Some(AppError::Invalid(
+            "document source must be a JSON object".into(),
+        ));
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        self.state.err = Some(AppError::Invalid(
+            "document source must be a JSON object".into(),
+        ));
+        Ok(())
+    }
+}
+
+fn visit_mapped_object<'de, A: MapAccess<'de>>(
+    state: &mut StreamDocState<'_>,
+    prefix: &str,
+    mut map: A,
+) -> std::result::Result<bool, A::Error> {
+    let mut present = false;
+    let mut path_buf = String::new();
+    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+        if state.err.is_some() {
+            map.next_value::<IgnoredAny>()?;
+            continue;
+        }
+        let path: &str = if prefix.is_empty() {
+            key.as_ref()
+        } else {
+            path_buf.clear();
+            path_buf.push_str(prefix);
+            path_buf.push('.');
+            path_buf.push_str(&key);
+            &path_buf
+        };
+        let targets = state.schema.source_lookup.get(path);
+        let is_prefix = state.schema.nested_prefixes.contains(path);
+        if targets.is_none() && !is_prefix {
+            map.next_value::<IgnoredAny>()?;
+            continue;
+        }
+        let exists_id = state.schema.exists_path_ids.get(path).copied();
+        let value_present = map.next_value_seed(MappedValueSeed {
+            state,
+            path,
+            targets: targets.map(Vec::as_slice),
+            is_prefix,
+        })?;
+        if value_present {
+            if let Some(id) = exists_id {
+                state.exists.mark(id);
+            }
+            present = true;
+        }
+    }
+    Ok(present)
+}
+
+struct MappedValueSeed<'a, 'b, 'p> {
+    state: &'b mut StreamDocState<'a>,
+    path: &'p str,
+    targets: Option<&'a [(FieldSpec, Field)]>,
+    is_prefix: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for MappedValueSeed<'_, '_, '_> {
+    type Value = bool;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<bool, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl MappedValueSeed<'_, '_, '_> {
+    #[inline]
+    fn apply_leaf(self, leaf: JsonLeaf<'_>) -> bool {
+        if self.state.err.is_some() {
+            return false;
+        }
+        let Some(targets) = self.targets else {
+            return false;
+        };
+        let before = self.state.doc.len();
+        for (fs, handle) in targets {
+            if let Err(err) = add_json_leaf(self.state.doc, *handle, fs, leaf) {
+                self.state.err = Some(err);
+                return false;
+            }
+        }
+        self.state.doc.len() > before
+    }
+}
+
+impl<'de> Visitor<'de> for MappedValueSeed<'_, '_, '_> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON field value")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<bool, E> {
+        Ok(self.apply_leaf(JsonLeaf::Bool(v)))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<bool, E> {
+        Ok(self.apply_leaf(JsonLeaf::I64(v)))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<bool, E> {
+        Ok(self.apply_leaf(JsonLeaf::U64(v)))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<bool, E> {
+        Ok(self.apply_leaf(JsonLeaf::F64(v)))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<bool, E> {
+        Ok(self.apply_leaf(JsonLeaf::Str(v)))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<bool, A::Error> {
+        let mut present = false;
+        while let Some(item_present) = seq.next_element_seed(MappedValueSeed {
+            state: self.state,
+            path: self.path,
+            targets: self.targets,
+            is_prefix: self.is_prefix,
+        })? {
+            present |= item_present;
+        }
+        Ok(present)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<bool, A::Error> {
+        if !self.is_prefix || self.state.err.is_some() {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            return Ok(false);
+        }
+        visit_mapped_object(self.state, self.path, map)
+    }
+}
+
+fn format_leaf_for_error(leaf: JsonLeaf<'_>) -> String {
+    match leaf {
+        JsonLeaf::Bool(b) => b.to_string(),
+        JsonLeaf::I64(n) => n.to_string(),
+        JsonLeaf::U64(n) => n.to_string(),
+        JsonLeaf::F64(n) => n.to_string(),
+        JsonLeaf::Str(s) => serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")),
+    }
+}
+
+fn leaf_as_text(leaf: JsonLeaf<'_>) -> Cow<'_, str> {
+    match leaf {
+        JsonLeaf::Str(s) => Cow::Borrowed(s),
+        JsonLeaf::Bool(b) => Cow::Borrowed(if b { "true" } else { "false" }),
+        JsonLeaf::I64(n) => Cow::Owned(n.to_string()),
+        JsonLeaf::U64(n) => Cow::Owned(n.to_string()),
+        JsonLeaf::F64(n) => Cow::Owned(n.to_string()),
+    }
+}
+
+fn add_json_leaf(
+    doc: &mut TantivyDocument,
+    field: Field,
+    spec: &FieldSpec,
+    leaf: JsonLeaf<'_>,
+) -> Result<()> {
+    match spec.kind {
+        FieldKind::Text => {
+            doc.add_text(field, leaf_as_text(leaf));
+        }
+        FieldKind::Keyword => {
+            let mut text = leaf_as_text(leaf);
+            if spec.ignore_above > 0 && text.len() > spec.ignore_above {
+                return Ok(());
+            }
+            if spec.lowercase_normalizer {
+                text = Cow::Owned(text.to_lowercase());
+            }
+            doc.add_text(field, text);
+        }
+        FieldKind::I64 => {
+            let n = leaf.as_i64().ok_or_else(|| {
+                AppError::Invalid(format!(
+                    "field '{}' expects integer, got {}",
+                    spec.index_path,
+                    format_leaf_for_error(leaf)
+                ))
+            })?;
+            doc.add_i64(field, n);
+        }
+        FieldKind::F64 => {
+            let n = leaf.as_f64().ok_or_else(|| {
+                AppError::Invalid(format!(
+                    "field '{}' expects number, got {}",
+                    spec.index_path,
+                    format_leaf_for_error(leaf)
+                ))
+            })?;
+            doc.add_f64(field, n);
+        }
+        FieldKind::Bool => {
+            let b = match leaf {
+                JsonLeaf::Bool(b) => b,
+                JsonLeaf::Str(s) if s.eq_ignore_ascii_case("true") => true,
+                JsonLeaf::Str(s) if s.eq_ignore_ascii_case("false") => false,
+                _ => {
+                    return Err(AppError::Invalid(format!(
+                        "field '{}' expects boolean, got {}",
+                        spec.index_path,
+                        format_leaf_for_error(leaf)
+                    )))
+                }
+            };
+            doc.add_bool(field, b);
+        }
+        FieldKind::Date => {
+            if let JsonLeaf::Str(s) = leaf {
+                if s.trim().is_empty() {
+                    return Ok(());
+                }
+            }
+            let dt = parse_date_leaf(leaf, DayBoundary::Start)
+                .map(DateValue::resolve)
+                .ok_or_else(|| {
+                    AppError::Invalid(format!(
+                        "field '{}' invalid date value {}",
+                        spec.index_path,
+                        format_leaf_for_error(leaf)
+                    ))
+                })?;
+            doc.add_date(field, dt);
+        }
+    }
+    Ok(())
 }
 
 fn add_leaf_value(
@@ -569,7 +1185,106 @@ pub(super) fn parse_date_leaf(leaf: JsonLeaf<'_>, boundary: DayBoundary) -> Opti
     Some(DateValue::Fixed(datetime_from_millis_clamped(ms)))
 }
 
+#[inline]
+fn parse_2_digits(bytes: &[u8], off: usize) -> Option<u32> {
+    let a = bytes[off].wrapping_sub(b'0');
+    let b = bytes[off + 1].wrapping_sub(b'0');
+    if a <= 9 && b <= 9 {
+        Some((a as u32) * 10 + (b as u32))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn parse_4_digits(bytes: &[u8], off: usize) -> Option<i32> {
+    let hi = parse_2_digits(bytes, off)?;
+    let lo = parse_2_digits(bytes, off + 2)?;
+    Some((hi * 100 + lo) as i32)
+}
+
+/// Fast ASCII parser for `YYYY-MM-DD[T|t]HH:MM:SS(.frac)?(Z|z|[+-]HH:MM)`.
+/// Returns `None` on any unusual input so the caller falls back to `chrono`.
+fn parse_rfc3339_fast(s: &str) -> Option<DateTime> {
+    let b = s.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year = parse_4_digits(b, 0)?;
+    let month = parse_2_digits(b, 5)?;
+    let day = parse_2_digits(b, 8)?;
+    let hour = parse_2_digits(b, 11)?;
+    let min = parse_2_digits(b, 14)?;
+    let sec = parse_2_digits(b, 17)?;
+    // Reject leap seconds here so chrono handles them consistently.
+    if sec >= 60 {
+        return None;
+    }
+
+    let mut pos = 19;
+    let mut millis = 0u32;
+    if pos < b.len() && b[pos] == b'.' {
+        pos += 1;
+        let frac_start = pos;
+        let mut scale = 100u32;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            if scale > 0 {
+                millis += ((b[pos] - b'0') as u32) * scale;
+                scale /= 10;
+            }
+            pos += 1;
+        }
+        if pos == frac_start {
+            return None;
+        }
+    }
+
+    let offset_ms: i64 = match *b.get(pos)? {
+        b'Z' | b'z' if pos + 1 == b.len() => 0,
+        sign @ (b'+' | b'-') if pos + 6 == b.len() && b[pos + 3] == b':' => {
+            let oh = parse_2_digits(b, pos + 1)? as i64;
+            let om = parse_2_digits(b, pos + 4)? as i64;
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let total = (oh * 3600 + om * 60) * 1000;
+            if sign == b'+' {
+                total
+            } else {
+                -total
+            }
+        }
+        _ => return None,
+    };
+
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
+    let dt = date.and_hms_milli_opt(hour, min, sec, millis)?;
+    let ms = dt.and_utc().timestamp_millis().checked_sub(offset_ms)?;
+    Some(datetime_from_millis_clamped(ms))
+}
+
 fn parse_fixed_date(s: &str, boundary: DayBoundary) -> Option<DateTime> {
+    let b = s.as_bytes();
+    // Fast path for bare ISO date `YYYY-MM-DD` (avoids 6 failing chrono format parses).
+    if b.len() == 10 && b[4] == b'-' && b[7] == b'-' {
+        if let (Some(y), Some(m), Some(d)) = (
+            parse_4_digits(b, 0),
+            parse_2_digits(b, 5),
+            parse_2_digits(b, 8),
+        ) {
+            return NaiveDate::from_ymd_opt(y, m, d).and_then(|date| boundary.at(date));
+        }
+    }
+    // Fast path for standard RFC 3339 timestamps (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|±HH:MM)`).
+    if let Some(dt) = parse_rfc3339_fast(s) {
+        return Some(dt);
+    }
     if let Ok(dt) = ChronoDateTime::parse_from_rfc3339(s) {
         return Some(datetime_from_millis_clamped(dt.timestamp_millis()));
     }
@@ -998,13 +1713,10 @@ pub fn register_analyzers(index: &Index) {
 impl Analyzer {
     pub(super) fn build(self) -> TextAnalyzer {
         match self {
-            Self::Standard | Self::Verbatim => TextAnalyzer::builder(Uax29Tokenizer)
-                .filter(RemoveLongFilter::limit(256))
-                .filter(LowerCaser)
-                .build(),
-            Self::English => TextAnalyzer::builder(Uax29Tokenizer)
-                .filter(RemoveLongFilter::limit(256))
-                .filter(LowerCaser)
+            Self::Standard | Self::Verbatim => {
+                TextAnalyzer::builder(Uax29StandardTokenizer).build()
+            }
+            Self::English => TextAnalyzer::builder(Uax29StandardTokenizer)
                 .filter(StopWordFilter::new(Language::English).expect("english stop words"))
                 .filter(Stemmer::new(Language::English))
                 .build(),
@@ -1117,5 +1829,104 @@ mod tests {
         assert_eq!(values("name.raw"), expected);
         assert_eq!(values("name.short"), ["café", "3.5", "true", "false"]);
         Ok(())
+    }
+
+    #[test]
+    fn streaming_json_builder_matches_value_builder_for_mapped_and_dynamic() -> Result<()> {
+        let mappings = json!({"properties": {
+            "title": {"type": "text", "fields": {"raw": {"type": "keyword"}}},
+            "count": {"type": "long"},
+            "ratio": {"type": "double"},
+            "active": {"type": "boolean"},
+            "filed": {"type": "date"},
+            "ts": {"type": "date"},
+            "reports": {"properties": {"form": {"type": "keyword"}}}
+        }});
+        let mapped = CompiledSchema::from_es_definition(None, Some(&mappings))?;
+        let raw = r#"{"title":"Annual Report","count":42,"ratio":3.5,"active":true,"filed":"2020-10-22","ts":"2026-11-14T12:37:33.759825-07:00","reports":[{"form":["10-K",null,"10-Q"]}],"reports.form":"8-K","unmapped":{"huge":[1,2,3]}}"#;
+        let val: Value = serde_json::from_str(raw)?;
+        let (doc_val, _) = mapped.build_document_with_source("id1", &val)?;
+        let doc_stream = mapped.build_document_from_json_str("id1", raw).unwrap()?;
+
+        let mut e1: Vec<_> = doc_val
+            .get_all(mapped.exists_field)
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let mut e2: Vec<_> = doc_stream
+            .get_all(mapped.exists_field)
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        e1.sort_unstable();
+        e2.sort_unstable();
+        assert_eq!(e1, e2);
+
+        for name in [
+            "title",
+            "title.raw",
+            "count",
+            "ratio",
+            "active",
+            "filed",
+            "ts",
+            "reports.form",
+        ] {
+            let f = mapped.field_handle(name).unwrap();
+            let v1: Vec<_> = doc_val.get_all(f).collect();
+            let v2: Vec<_> = doc_stream.get_all(f).collect();
+            assert_eq!(v1, v2, "field mismatch on {name}");
+        }
+
+        // Per-document schema error vs syntax error.
+        assert!(mapped
+            .build_document_from_json_str("id2", r#"{"count":"oops"}"#)
+            .unwrap()
+            .is_err());
+        assert!(mapped
+            .build_document_from_json_str("id3", r#"{"count":"oops", invalid}"#)
+            .is_err());
+        assert!(mapped
+            .build_document_from_json_str("id4", "[1,2,3]")
+            .unwrap()
+            .is_err());
+
+        // Dynamic (schemaless) parity.
+        let dynamic = CompiledSchema::from_es_definition(None, None)?;
+        let (d_val, _) = dynamic.build_document_with_source("id1", &val)?;
+        let d_stream = dynamic.build_document_from_json_str("id1", raw).unwrap()?;
+        let mut de1: Vec<_> = d_val
+            .get_all(dynamic.exists_field)
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let mut de2: Vec<_> = d_stream
+            .get_all(dynamic.exists_field)
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        de1.sort_unstable();
+        de2.sort_unstable();
+        assert_eq!(de1, de2);
+        assert!(dynamic
+            .build_document_from_json_str("id5", "42")
+            .unwrap()
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fast_rfc3339_date_parser_matches_chrono() {
+        for raw in [
+            "2026-11-14T12:37:33.759825-07:00",
+            "2026-02-03T17:00:00-07:00",
+            "2026-02-04T00:00:00Z",
+            "2020-02-29T23:59:59.999Z",
+            "1969-12-31T23:59:59.500Z",
+            "2020-10-22T05:06:07.1+05:30",
+        ] {
+            let expected = datetime_from_millis_clamped(
+                ChronoDateTime::parse_from_rfc3339(raw)
+                    .unwrap()
+                    .timestamp_millis(),
+            );
+            assert_eq!(parse_rfc3339_fast(raw), Some(expected), "mismatch on {raw}");
+        }
     }
 }

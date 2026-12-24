@@ -11,7 +11,7 @@ pub mod index;
 pub mod query;
 mod request;
 mod result;
-mod routing;
+pub(crate) mod routing;
 pub mod schema;
 pub mod scroll;
 pub mod search;

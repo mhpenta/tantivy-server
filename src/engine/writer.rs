@@ -14,6 +14,7 @@ use crate::engine::fast_field_cache::FastFieldCache;
 use crate::error::{AppError, Result};
 pub(super) use mutations::MutationResult;
 use mutations::PendingDocuments;
+pub(crate) use mutations::PreparedAction;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshPolicy {

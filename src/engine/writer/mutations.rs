@@ -5,11 +5,15 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use serde_json::{Map, Value};
 use tantivy::collector::Count;
 use tantivy::query::{EnableScoring, Query, TermSetQuery};
-use tantivy::schema::IndexRecordOption;
-use tantivy::{DocSet, IndexWriter, Searcher, Term, TERMINATED};
+use tantivy::schema::{Field, IndexRecordOption};
+use tantivy::{
+    DocSet, IndexWriter, InvertedIndexReader, Searcher, SegmentReader, TantivyDocument, Term,
+    TERMINATED,
+};
 
 use super::{RefreshPolicy, Worker, WriterHandle};
 use crate::engine::fast_field_cache::decode_ordinal;
@@ -18,6 +22,139 @@ use crate::engine::query::CompiledQuery;
 use crate::engine::schema::{CompiledSchema, FIELD_ID};
 use crate::engine::{BulkItem, Operation, WriteOutcome as Outcome};
 use crate::error::{AppError, Result};
+
+/// A bulk mutation whose `TantivyDocument` and serialized `_source` have already
+/// been constructed off the single writer thread.
+pub(crate) enum PreparedAction {
+    Index {
+        id: String,
+        auto_id: bool,
+        built: Result<(TantivyDocument, Bytes)>,
+    },
+    Create {
+        id: String,
+        auto_id: bool,
+        built: Result<(TantivyDocument, Bytes)>,
+    },
+    Delete {
+        id: String,
+    },
+    Update {
+        id: String,
+        doc: Value,
+        upsert: bool,
+    },
+}
+
+impl PreparedAction {
+    pub(in crate::engine) fn from_bulk(action: BulkAction, schema: &CompiledSchema) -> Self {
+        match action {
+            BulkAction::Index { id, source } => {
+                let built = schema.build_document_with_source(&id, &source);
+                Self::Index {
+                    id,
+                    auto_id: false,
+                    built,
+                }
+            }
+            BulkAction::Create { id, source } => {
+                let built = schema.build_document_with_source(&id, &source);
+                Self::Create {
+                    id,
+                    auto_id: false,
+                    built,
+                }
+            }
+            BulkAction::Delete { id } => Self::Delete { id },
+            BulkAction::Update { id, doc, upsert } => Self::Update { id, doc, upsert },
+        }
+    }
+
+    pub(in crate::engine) fn identity(&self) -> (Operation, &str) {
+        match self {
+            Self::Index { id, .. } => (Operation::Index, id),
+            Self::Create { id, .. } => (Operation::Create, id),
+            Self::Delete { id } => (Operation::Delete, id),
+            Self::Update { id, .. } => (Operation::Update, id),
+        }
+    }
+}
+
+/// Per-segment `_id` inverted-index reader with lexicographic `[min_id, max_id]`
+/// bounds hoisted once per bulk batch to skip non-overlapping historical segments.
+struct SegmentIdEntry<'a> {
+    segment: &'a SegmentReader,
+    inv: Arc<InvertedIndexReader>,
+    min_id: Vec<u8>,
+    max_id: Vec<u8>,
+}
+
+struct SegmentIdLookup<'a> {
+    segments: Vec<SegmentIdEntry<'a>>,
+}
+
+impl<'a> SegmentIdLookup<'a> {
+    fn new(searcher: &'a Searcher, id_field: Field) -> Result<Self> {
+        if searcher.num_docs() == 0 {
+            return Ok(Self {
+                segments: Vec::new(),
+            });
+        }
+        let readers = searcher.segment_readers();
+        let mut segments = Vec::with_capacity(readers.len());
+        for segment in readers {
+            if segment.num_docs() == 0 {
+                continue;
+            }
+            let inv = segment.inverted_index(id_field)?;
+            let terms = inv.terms();
+            let num_terms = terms.num_terms();
+            if num_terms == 0 {
+                continue;
+            }
+            let mut min_id = Vec::new();
+            let mut max_id = Vec::new();
+            terms.ord_to_term(0, &mut min_id)?;
+            terms.ord_to_term((num_terms - 1) as u64, &mut max_id)?;
+            segments.push(SegmentIdEntry {
+                segment,
+                inv,
+                min_id,
+                max_id,
+            });
+        }
+        Ok(Self { segments })
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    fn contains(&self, id: &str, term: &Term) -> Result<bool> {
+        let key = id.as_bytes();
+        for entry in &self.segments {
+            if key < entry.min_id.as_slice() || key > entry.max_id.as_slice() {
+                continue;
+            }
+            if entry.inv.get_term_info(term)?.is_none() {
+                continue;
+            }
+            if !entry.segment.has_deletes() {
+                return Ok(true);
+            }
+            if let Some(mut docs) = entry.inv.read_postings(term, IndexRecordOption::Basic)? {
+                while docs.doc() != TERMINATED {
+                    if !entry.segment.is_deleted(docs.doc()) {
+                        return Ok(true);
+                    }
+                    docs.advance();
+                }
+            }
+        }
+        Ok(false)
+    }
+}
 
 // Partial updates merge objects recursively. Arrays and scalars (including
 // explicit nulls) replace the previous value in full.
@@ -32,7 +169,7 @@ fn merge_update(base: &mut Map<String, Value>, changes: Map<String, Value>) {
 
 #[derive(Default)]
 pub(super) struct PendingDocuments {
-    sources: HashMap<String, Option<String>>,
+    sources: HashMap<String, Option<Bytes>>,
     // Arbitrary query deletes cannot be represented by ID tombstones.
     query_delete: bool,
 }
@@ -43,22 +180,14 @@ impl PendingDocuments {
         self.query_delete = false;
     }
 
-    fn exists(&self, searcher: &Searcher, id: &str, term: &Term) -> Result<bool> {
+    fn exists(&self, lookup: &SegmentIdLookup<'_>, id: &str, term: &Term) -> Result<bool> {
         if let Some(value) = self.sources.get(id) {
             return Ok(value.is_some());
         }
-        for segment in searcher.segment_readers() {
-            let index = segment.inverted_index(term.field())?;
-            if let Some(mut docs) = index.read_postings(term, IndexRecordOption::Basic)? {
-                while docs.doc() != TERMINATED {
-                    if !segment.is_deleted(docs.doc()) {
-                        return Ok(true);
-                    }
-                    docs.advance();
-                }
-            }
+        if lookup.is_empty() {
+            return Ok(false);
         }
-        Ok(false)
+        lookup.contains(id, term)
     }
 
     fn source(
@@ -68,37 +197,43 @@ impl PendingDocuments {
         id: &str,
     ) -> Result<Option<Value>> {
         match self.sources.get(id) {
-            Some(Some(raw)) => Ok(Some(serde_json::from_str(raw)?)),
+            Some(Some(raw)) => Ok(Some(serde_json::from_slice(raw)?)),
             Some(None) => Ok(None),
             None => ManagedIndex::read_document(searcher, schema, id),
         }
     }
 
-    fn apply(
+    fn apply_prepared(
         &mut self,
         writer: &IndexWriter,
         searcher: &Searcher,
+        lookup: &SegmentIdLookup<'_>,
         schema: &CompiledSchema,
         index: &str,
-        action: BulkAction,
+        action: PreparedAction,
     ) -> Result<MutationResult> {
         match action {
-            BulkAction::Index { id, source } => {
-                let term = Term::from_field_text(schema.id_field, &id);
-                let existed = self.exists(searcher, &id, &term)?;
-                self.upsert(writer, schema, Operation::Index, id, source, existed)
-            }
-            BulkAction::Create { id, source } => {
-                let term = Term::from_field_text(schema.id_field, &id);
-                if self.exists(searcher, &id, &term)? {
-                    let error = AppError::DocumentExists(index.to_owned(), id.clone());
-                    return Ok(MutationResult::rejected(Operation::Create, id, error));
+            PreparedAction::Index { id, auto_id, built } => {
+                if auto_id {
+                    return self.upsert_prepared(writer, Operation::Index, id, None, built, false);
                 }
-                self.upsert(writer, schema, Operation::Create, id, source, false)
-            }
-            BulkAction::Delete { id } => {
                 let term = Term::from_field_text(schema.id_field, &id);
-                let outcome = if self.exists(searcher, &id, &term)? {
+                let existed = self.exists(lookup, &id, &term)?;
+                self.upsert_prepared(writer, Operation::Index, id, Some(term), built, existed)
+            }
+            PreparedAction::Create { id, auto_id, built } => {
+                if !auto_id {
+                    let term = Term::from_field_text(schema.id_field, &id);
+                    if self.exists(lookup, &id, &term)? {
+                        let error = AppError::DocumentExists(index.to_owned(), id.clone());
+                        return Ok(MutationResult::rejected(Operation::Create, id, error));
+                    }
+                }
+                self.upsert_prepared(writer, Operation::Create, id, None, built, false)
+            }
+            PreparedAction::Delete { id } => {
+                let term = Term::from_field_text(schema.id_field, &id);
+                let outcome = if self.exists(lookup, &id, &term)? {
                     writer.delete_term(term);
                     self.sources.insert(id.clone(), None);
                     Outcome::Deleted
@@ -111,13 +246,14 @@ impl PendingDocuments {
                     outcome: Ok(outcome),
                 })
             }
-            BulkAction::Update { id, doc, upsert } => {
+            PreparedAction::Update { id, doc, upsert } => {
                 let Some(mut source) = self.source(searcher, schema, &id)? else {
                     if !upsert {
                         let error = AppError::DocumentNotFound(index.to_owned(), id.clone());
                         return Ok(MutationResult::rejected(Operation::Update, id, error));
                     }
-                    return self.upsert(writer, schema, Operation::Update, id, doc, false);
+                    let built = schema.build_document_with_source(&id, &doc);
+                    return self.upsert_prepared(writer, Operation::Update, id, None, built, false);
                 };
                 let (Some(base), Value::Object(changes)) = (source.as_object_mut(), doc) else {
                     return Ok(MutationResult::rejected(
@@ -127,26 +263,30 @@ impl PendingDocuments {
                     ));
                 };
                 merge_update(base, changes);
-                self.upsert(writer, schema, Operation::Update, id, source, true)
+                let built = schema.build_document_with_source(&id, &source);
+                let term = Term::from_field_text(schema.id_field, &id);
+                self.upsert_prepared(writer, Operation::Update, id, Some(term), built, true)
             }
         }
     }
 
-    fn upsert(
+    fn upsert_prepared(
         &mut self,
         writer: &IndexWriter,
-        schema: &CompiledSchema,
         kind: Operation,
         id: String,
-        source: Value,
+        term: Option<Term>,
+        built: Result<(TantivyDocument, Bytes)>,
         existed: bool,
     ) -> Result<MutationResult> {
-        let (doc, raw) = match schema.build_document_with_source(&id, &source) {
+        let (doc, raw) = match built {
             Ok(pair) => pair,
             Err(err) => return Ok(MutationResult::rejected(kind, id, err)),
         };
         if existed {
-            writer.delete_term(Term::from_field_text(schema.id_field, &id));
+            if let Some(term) = term {
+                writer.delete_term(term);
+            }
         }
         writer.add_document(doc)?;
         self.sources.insert(id.clone(), Some(raw));
@@ -204,16 +344,17 @@ impl Worker {
         Ok(self.reader.searcher())
     }
 
-    fn mutate(
+    fn mutate_prepared(
         &mut self,
         searcher: &Searcher,
+        lookup: &SegmentIdLookup<'_>,
         schema: &CompiledSchema,
         index: &str,
-        action: BulkAction,
+        action: PreparedAction,
     ) -> Result<MutationResult> {
-        let item = self
-            .pending
-            .apply(&self.writer, searcher, schema, index, action)?;
+        let item =
+            self.pending
+                .apply_prepared(&self.writer, searcher, lookup, schema, index, action)?;
         self.dirty |= matches!(
             item.outcome,
             Ok(Outcome::Created | Outcome::Updated | Outcome::Deleted)
@@ -230,9 +371,11 @@ impl WriterHandle {
         action: BulkAction,
         refresh: RefreshPolicy,
     ) -> Result<MutationResult> {
+        let prepared = PreparedAction::from_bulk(action, &schema);
         self.submit(refresh, move |worker| {
             let searcher = worker.mutation_view()?;
-            worker.mutate(&searcher, &schema, &index, action)
+            let lookup = SegmentIdLookup::new(&searcher, schema.id_field)?;
+            worker.mutate_prepared(&searcher, &lookup, &schema, &index, prepared)
         })
         .await
     }
@@ -244,16 +387,35 @@ impl WriterHandle {
         actions: Vec<BulkAction>,
         refresh: RefreshPolicy,
     ) -> Result<Vec<BulkItem>> {
+        let prepare_schema = Arc::clone(&schema);
+        let prepared = crate::blocking(move || {
+            Ok(actions
+                .into_iter()
+                .map(|action| PreparedAction::from_bulk(action, &prepare_schema))
+                .collect())
+        })
+        .await?;
+        self.bulk_prepared(index, schema, prepared, refresh).await
+    }
+
+    pub(in crate::engine) async fn bulk_prepared(
+        &self,
+        index: String,
+        schema: Arc<CompiledSchema>,
+        actions: Vec<PreparedAction>,
+        refresh: RefreshPolicy,
+    ) -> Result<Vec<BulkItem>> {
         self.submit(refresh, move |worker| {
             let searcher = worker.mutation_view()?;
+            let lookup = SegmentIdLookup::new(&searcher, schema.id_field)?;
+            worker.pending.sources.reserve(actions.len());
             let index: Arc<str> = index.into();
-            actions
-                .into_iter()
-                .map(|action| {
-                    let item = worker.mutate(&searcher, &schema, &index, action)?;
-                    Ok(item.bulk(index.clone()))
-                })
-                .collect()
+            let mut out = Vec::with_capacity(actions.len());
+            for action in actions {
+                let item = worker.mutate_prepared(&searcher, &lookup, &schema, &index, action)?;
+                out.push(item.bulk(index.clone()));
+            }
+            Ok(out)
         })
         .await
     }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::{
     catalog::Registry,
     index::{BulkAction, ManagedIndex},
-    writer::RefreshPolicy,
+    writer::{PreparedAction, RefreshPolicy},
     BulkItem, Engine, Operation,
 };
 use crate::error::{AppError, Result};
@@ -255,5 +255,235 @@ impl Engine {
             completed.push(batch.execute(refresh).await);
         }
         crate::blocking(move || ordered_items(completed, count)).await
+    }
+
+    pub(crate) async fn bulk_resolver(&self) -> BulkResolver {
+        let registry = self.catalog.registry.read().await.clone();
+        BulkResolver { registry }
+    }
+
+    pub(crate) async fn execute_prepared_bulk(
+        &self,
+        plan: PreparedBulkPlan,
+        refresh: RefreshPolicy,
+    ) -> Result<Vec<BulkItem>> {
+        match plan {
+            PreparedBulkPlan::SingleOpen { index, actions } => {
+                let name: Arc<str> = index.name.as_str().into();
+                match index.bulk_prepared(actions, refresh).await {
+                    Ok(items) => Ok(items),
+                    Err((error, ids)) if !ids.is_empty() => {
+                        let error = Arc::new(error);
+                        Ok(ids
+                            .into_iter()
+                            .map(|(action, id)| BulkItem {
+                                index: name.clone(),
+                                action,
+                                id,
+                                outcome: Err(error.clone()),
+                            })
+                            .collect())
+                    }
+                    Err((error, _)) => Err(error),
+                }
+            }
+            PreparedBulkPlan::Multi { count, batches } => {
+                let mut completed = Vec::with_capacity(batches.len());
+                for batch in batches {
+                    completed.push(batch.execute(refresh).await);
+                }
+                if completed.len() == 1 {
+                    return ordered_items(completed, count);
+                }
+                crate::blocking(move || ordered_items(completed, count)).await
+            }
+        }
+    }
+}
+
+pub(crate) struct BulkResolver {
+    registry: Registry,
+}
+
+impl BulkResolver {
+    pub(crate) fn resolve(&self, name: &str) -> Result<Arc<ManagedIndex>> {
+        self.registry.single(name)
+    }
+}
+
+pub(crate) struct PreparedBatch {
+    target: Result<Arc<ManagedIndex>>,
+    name: Arc<str>,
+    actions: Vec<PreparedAction>,
+    receipts: Vec<Receipt>,
+}
+
+impl PreparedBatch {
+    async fn execute(self, refresh: RefreshPolicy) -> CompletedBatch {
+        let result = match self.target {
+            Ok(index) => index
+                .bulk_prepared(self.actions, refresh)
+                .await
+                .map_err(|(err, _)| err),
+            Err(error) => Err(error),
+        };
+        CompletedBatch {
+            name: self.name,
+            receipts: self.receipts,
+            result,
+        }
+    }
+}
+
+pub(crate) enum PreparedBulkPlan {
+    SingleOpen {
+        index: Arc<ManagedIndex>,
+        actions: Vec<PreparedAction>,
+    },
+    Multi {
+        count: usize,
+        batches: Vec<PreparedBatch>,
+    },
+}
+
+pub(crate) struct PreparedBulkBuilder {
+    resolver: BulkResolver,
+    single_target: Option<(String, Arc<ManagedIndex>, Vec<PreparedAction>)>,
+    multi_by_target: BTreeMap<Arc<str>, usize>,
+    multi_batches: Vec<PreparedBatch>,
+    count: usize,
+}
+
+impl PreparedBulkBuilder {
+    pub(crate) fn new(resolver: BulkResolver) -> Self {
+        Self {
+            resolver,
+            single_target: None,
+            multi_by_target: BTreeMap::new(),
+            multi_batches: Vec::new(),
+            count: 0,
+        }
+    }
+
+    /// Resolve the index for a bulk line, returning its `ManagedIndex` if it exists.
+    pub(crate) fn resolve_target(&self, requested_name: &str) -> Result<Arc<ManagedIndex>> {
+        if let Some((ref cached_req, ref idx, _)) = self.single_target {
+            if cached_req == requested_name {
+                return Ok(Arc::clone(idx));
+            }
+        }
+        self.resolver.resolve(requested_name)
+    }
+
+    pub(crate) fn push_open(
+        &mut self,
+        requested_name: &str,
+        target: Arc<ManagedIndex>,
+        action: PreparedAction,
+    ) {
+        if self.multi_batches.is_empty() {
+            match &mut self.single_target {
+                None => {
+                    let mut actions = Vec::with_capacity(64);
+                    actions.push(action);
+                    self.single_target = Some((requested_name.to_owned(), target, actions));
+                    self.count += 1;
+                    return;
+                }
+                Some((_, existing, actions)) if existing.name == target.name => {
+                    actions.push(action);
+                    self.count += 1;
+                    return;
+                }
+                Some(_) => {
+                    self.promote_to_multi();
+                }
+            }
+        }
+        let position = self.count;
+        self.count += 1;
+        let key: Arc<str> = target.name.as_str().into();
+        let batch_idx = *self.multi_by_target.entry(key.clone()).or_insert_with(|| {
+            self.multi_batches.push(PreparedBatch {
+                target: Ok(Arc::clone(&target)),
+                name: key,
+                actions: Vec::new(),
+                receipts: Vec::new(),
+            });
+            self.multi_batches.len() - 1
+        });
+        let batch = &mut self.multi_batches[batch_idx];
+        let (op, id) = action.identity();
+        batch.receipts.push(Receipt {
+            position,
+            action: op,
+            id: id.to_owned(),
+        });
+        batch.actions.push(action);
+    }
+
+    pub(crate) fn push_unresolved(
+        &mut self,
+        requested_name: &str,
+        error: AppError,
+        op: Operation,
+        id: String,
+    ) {
+        if self.single_target.is_some() {
+            self.promote_to_multi();
+        }
+        let position = self.count;
+        self.count += 1;
+        let key: Arc<str> = requested_name.into();
+        let batch_idx = *self.multi_by_target.entry(key.clone()).or_insert_with(|| {
+            self.multi_batches.push(PreparedBatch {
+                target: Err(error),
+                name: key,
+                actions: Vec::new(),
+                receipts: Vec::new(),
+            });
+            self.multi_batches.len() - 1
+        });
+        self.multi_batches[batch_idx].receipts.push(Receipt {
+            position,
+            action: op,
+            id,
+        });
+    }
+
+    fn promote_to_multi(&mut self) {
+        if let Some((_, index, actions)) = self.single_target.take() {
+            let key: Arc<str> = index.name.as_str().into();
+            let receipts = actions
+                .iter()
+                .enumerate()
+                .map(|(position, action)| {
+                    let (op, id) = action.identity();
+                    Receipt {
+                        position,
+                        action: op,
+                        id: id.to_owned(),
+                    }
+                })
+                .collect();
+            self.multi_by_target.insert(key.clone(), 0);
+            self.multi_batches.push(PreparedBatch {
+                target: Ok(index),
+                name: key,
+                actions,
+                receipts,
+            });
+        }
+    }
+
+    pub(crate) fn finish(self) -> PreparedBulkPlan {
+        if let Some((_, index, actions)) = self.single_target {
+            PreparedBulkPlan::SingleOpen { index, actions }
+        } else {
+            PreparedBulkPlan::Multi {
+                count: self.count,
+                batches: self.multi_batches,
+            }
+        }
     }
 }
