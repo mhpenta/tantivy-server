@@ -3096,5 +3096,171 @@ async fn cors_allows_only_configured_origins() {
     }
 }
 
+#[tokio::test]
+async fn index_sort_setting_persists_across_reopen_and_matches_unsorted_results() {
+    let tmp = TempDir::new().unwrap();
+    let mappings = json!({
+        "properties": {
+            "report_date": { "type": "date" },
+            "company_id": { "type": "long" },
+            "text": { "type": "text" }
+        }
+    });
+
+    // Reject invalid index.sort settings with HTTP 400.
+    {
+        let (app, engine) = test_app(&tmp);
+        let (st, _, _) = send_json(
+            &app,
+            Method::PUT,
+            "/bad_sort",
+            Some(json!({
+                "settings": { "index": { "sort": { "field": "missing_field", "order": "desc" } } },
+                "mappings": mappings
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Create sorted and unsorted indexes with identical mappings.
+        let (st, _, _) = send_json(
+            &app,
+            Method::PUT,
+            "/filings_sorted",
+            Some(json!({
+                "settings": { "index": { "sort": { "field": "report_date", "order": "desc" } } },
+                "mappings": mappings
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, _) = send_json(
+            &app,
+            Method::PUT,
+            "/filings_unsorted",
+            Some(json!({ "mappings": mappings })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Confirm Tantivy persisted IndexSortByField on disk.
+        let managed = engine.get_index("filings_sorted").await.unwrap();
+        let (_, tantivy_idx) = managed.searcher_and_index().await.unwrap();
+        let sort = tantivy_idx
+            .settings()
+            .sort_by_field
+            .as_ref()
+            .expect("sort_by_field should be set on Tantivy index");
+        assert_eq!(sort.field, "report_date");
+        assert!(sort.order.is_desc());
+
+        // Bulk-load identical out-of-order docs (including missing dates) into both indexes.
+        let mut ndjson = String::new();
+        for i in 0..60 {
+            let day = 1 + ((i * 7) % 28);
+            let month = 1 + ((i * 5) % 12);
+            let year = 2020 + (i % 5);
+            let company = 100 + (i % 4);
+            let body = if i % 10 == 0 {
+                json!({ "company_id": company, "text": "quarterly revenue disclosure" })
+            } else {
+                json!({
+                    "report_date": format!("{year:04}-{month:02}-{day:02}T00:00:00Z"),
+                    "company_id": company,
+                    "text": if i % 2 == 0 { "quarterly revenue disclosure" } else { "supply chain risk" }
+                })
+            };
+            for idx_name in ["filings_sorted", "filings_unsorted"] {
+                ndjson.push_str(&format!(
+                    "{{\"index\":{{\"_index\":\"{idx_name}\",\"_id\":\"d-{i:03}\"}}}}\n{body}\n"
+                ));
+            }
+        }
+        let (st, bulk) = send_raw(&app, Method::POST, "/_bulk?refresh=true", &ndjson).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(bulk["errors"], false);
+
+        // Delete a couple of recent docs from both indexes.
+        for idx_name in ["filings_sorted", "filings_unsorted"] {
+            let (st, _, _) = send_json(
+                &app,
+                Method::DELETE,
+                &format!("/{idx_name}/_doc/d-004?refresh=true"),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+        engine.shutdown().await;
+    }
+
+    // Reopen from disk and verify sort_by_field persisted and results match unsorted index.
+    let (app, engine) = test_app(&tmp);
+    let managed = engine.get_index("filings_sorted").await.unwrap();
+    let (_, tantivy_idx) = managed.searcher_and_index().await.unwrap();
+    assert_eq!(
+        tantivy_idx
+            .settings()
+            .sort_by_field
+            .as_ref()
+            .map(|s| (s.field.as_str(), s.order.is_desc())),
+        Some(("report_date", true))
+    );
+
+    for query in [
+        json!({
+            "size": 10,
+            "track_total_hits": false,
+            "sort": [{ "report_date": { "order": "desc" } }],
+            "query": { "match": { "text": "revenue" } }
+        }),
+        json!({
+            "size": 10,
+            "track_total_hits": true,
+            "sort": [{ "report_date": { "order": "desc" } }],
+            "query": { "bool": {
+                "filter": [{ "term": { "company_id": 102 } }],
+                "must": [{ "match": { "text": "revenue" } }]
+            } }
+        }),
+        json!({
+            "size": 10,
+            "track_total_hits": true,
+            "sort": [{ "report_date": { "order": "asc", "missing": "_last" } }],
+            "query": { "match_all": {} }
+        }),
+    ] {
+        let (st1, r_sorted, _) = send_json(
+            &app,
+            Method::POST,
+            "/filings_sorted/_search",
+            Some(query.clone()),
+        )
+        .await;
+        let (st2, r_unsorted, _) = send_json(
+            &app,
+            Method::POST,
+            "/filings_unsorted/_search",
+            Some(query.clone()),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(r_sorted["hits"]["total"], r_unsorted["hits"]["total"]);
+        let dates = |resp: &Value| -> Vec<Value> {
+            resp["hits"]["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["sort"].clone())
+                .collect()
+        };
+        assert_eq!(dates(&r_sorted), dates(&r_unsorted), "mismatch for {query}");
+    }
+
+    engine.shutdown().await;
+}
+
 #[path = "es_compat/research.rs"]
 mod research;

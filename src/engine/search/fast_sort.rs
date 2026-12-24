@@ -13,8 +13,12 @@ use std::sync::Arc;
 
 use tantivy::collector::{Collector, SegmentCollector};
 use tantivy::columnar::{Cardinality, Column, MonotonicallyMappableToU64};
+use tantivy::index::IndexSortByField;
 use tantivy::query::Weight;
-use tantivy::{DateTime, DocAddress, DocId, Score, SegmentOrdinal, SegmentReader, TantivyError};
+use tantivy::{
+    DateTime, DocAddress, DocId, DocSet, Score, SegmentOrdinal, SegmentReader, TantivyError,
+    TERMINATED,
+};
 
 use super::{cmp_sort_candidate, SortCandidate, SortKeys, SortMissing, SortSpec, SortValue};
 use crate::engine::fast_field_cache::FastFieldCache;
@@ -35,6 +39,8 @@ pub(super) struct FastNumericSortCollector {
     pub missing: SortMissing,
     pub limit: usize,
     pub track_total_hits: bool,
+    /// True when the index's `IndexSortByField` matches `(field, desc)`.
+    pub index_sorted: bool,
     pub fast_field_cache: Option<Arc<FastFieldCache>>,
     pub sort_specs: Arc<[SortSpec]>,
     global_ready: AtomicBool,
@@ -47,6 +53,7 @@ impl FastNumericSortCollector {
         limit: usize,
         track_total_hits: bool,
         fast_field_cache: Option<Arc<FastFieldCache>>,
+        index_sort: Option<&IndexSortByField>,
     ) -> Option<Self> {
         if limit == 0 || sort_specs.len() != 1 {
             return None;
@@ -65,6 +72,8 @@ impl FastNumericSortCollector {
             FieldKind::Date => NumericSortKind::Date,
             _ => return None,
         };
+        let index_sorted =
+            index_sort.is_some_and(|s| s.field == *name && s.order.is_desc() == *desc);
         let init_cutoff = if *desc { 0 } else { u64::MAX };
         Some(Self {
             field: name.clone(),
@@ -73,11 +82,28 @@ impl FastNumericSortCollector {
             missing: *missing,
             limit,
             track_total_hits,
+            index_sorted,
             fast_field_cache,
             sort_specs: Arc::from(sort_specs),
             global_ready: AtomicBool::new(false),
             global_cutoff: AtomicU64::new(init_cutoff),
         })
+    }
+
+    #[inline]
+    fn cardinality_matches_index_sort(&self, cardinality: Cardinality) -> bool {
+        if !self.index_sorted {
+            return false;
+        }
+        match cardinality {
+            Cardinality::Full => true,
+            // Tantivy orders missing values LAST for Desc and FIRST for Asc.
+            Cardinality::Optional => {
+                (self.desc && self.missing == SortMissing::Last)
+                    || (!self.desc && self.missing == SortMissing::First)
+            }
+            Cardinality::Multivalued => false,
+        }
     }
 
     #[inline]
@@ -162,6 +188,28 @@ impl FastNumericSortCollector {
                 }
                 opened_col = Some(col_opt);
             }
+        }
+
+        // Pre-sorted early termination when segment doc_ids are already ordered
+        // identically to this query's `(sort_value, doc_id)` order.
+        if self.index_sorted {
+            let col_opt = match opened_col {
+                Some(col_opt) => col_opt,
+                None => open(reader)?,
+            };
+            if let Some(col) = col_opt
+                .as_ref()
+                .filter(|c| self.cardinality_matches_index_sort(c.get_cardinality()))
+            {
+                return self.collect_presorted_segment(
+                    weight,
+                    segment_ord,
+                    reader,
+                    col,
+                    &to_sort_value,
+                );
+            }
+            opened_col = Some(col_opt);
         }
 
         let alive = reader.alive_bitset();
@@ -378,6 +426,143 @@ impl FastNumericSortCollector {
                 }
             })
             .collect();
+
+        Ok(FastSortFruit {
+            candidates,
+            total_matches,
+        })
+    }
+
+    /// Fast path for segments whose `doc_id` order already matches the requested sort.
+    ///
+    /// - When `track_total_hits == false`: pulls only the first `limit` live matching
+    ///   documents via `weight.scorer(...)` and stops immediately.
+    /// - When `track_total_hits == true`: captures only the first `limit` live matches
+    ///   and counts remaining matches via `for_each_no_score` with zero fast-field reads
+    ///   or heap operations.
+    fn collect_presorted_segment<T>(
+        &self,
+        weight: &dyn Weight,
+        segment_ord: SegmentOrdinal,
+        reader: &SegmentReader,
+        col: &Column<T>,
+        to_sort_value: &impl Fn(u64) -> SortValue,
+    ) -> tantivy::Result<FastSortFruit>
+    where
+        T: MonotonicallyMappableToU64
+            + PartialOrd
+            + Copy
+            + Default
+            + fmt::Debug
+            + Send
+            + Sync
+            + 'static,
+    {
+        let alive = reader.alive_bitset();
+        let mut top_docs: Vec<DocId> = Vec::with_capacity(self.limit.min(64));
+        let mut total_matches = 0u64;
+
+        if !self.track_total_hits {
+            let mut scorer = weight.scorer(reader, 1.0)?;
+            let mut doc = scorer.doc();
+            while doc != TERMINATED {
+                if alive.is_none_or(|bs| bs.is_alive(doc)) {
+                    top_docs.push(doc);
+                    if top_docs.len() >= self.limit {
+                        break;
+                    }
+                }
+                doc = scorer.advance();
+            }
+            total_matches = top_docs.len() as u64;
+        } else {
+            let limit = self.limit;
+            weight.for_each_no_score(reader, &mut |docs| {
+                if let Some(alive_bs) = alive {
+                    if top_docs.len() >= limit {
+                        for &d in docs {
+                            total_matches += u64::from(alive_bs.is_alive(d));
+                        }
+                    } else {
+                        for &d in docs {
+                            if alive_bs.is_alive(d) {
+                                total_matches += 1;
+                                if top_docs.len() < limit {
+                                    top_docs.push(d);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    total_matches += docs.len() as u64;
+                    if top_docs.len() < limit {
+                        let need = (limit - top_docs.len()).min(docs.len());
+                        top_docs.extend_from_slice(&docs[..need]);
+                    }
+                }
+            })?;
+        }
+
+        if top_docs.is_empty() {
+            return Ok(FastSortFruit {
+                candidates: Vec::new(),
+                total_matches,
+            });
+        }
+
+        let is_full = col.get_cardinality() == Cardinality::Full;
+        let mut candidates = Vec::with_capacity(top_docs.len());
+        let mut last_present: Option<u64> = None;
+
+        if is_full {
+            let mut vals = [T::default(); BATCH_LEN];
+            for chunk in top_docs.chunks(BATCH_LEN) {
+                let n = chunk.len();
+                col.values.get_vals(chunk, &mut vals[..n]);
+                for i in 0..n {
+                    let u = vals[i].to_u64();
+                    last_present = Some(u);
+                    candidates.push(SortCandidate {
+                        addr: DocAddress::new(segment_ord, chunk[i]),
+                        score: 0.0,
+                        keys: SortKeys::Single(to_sort_value(u)),
+                    });
+                }
+            }
+        } else {
+            let mut opt_vals: [Option<T>; BATCH_LEN] = [None; BATCH_LEN];
+            for chunk in top_docs.chunks(BATCH_LEN) {
+                let n = chunk.len();
+                opt_vals[..n].fill(None);
+                col.first_vals(chunk, &mut opt_vals[..n]);
+                for i in 0..n {
+                    let key = match opt_vals[i] {
+                        Some(v) => {
+                            let u = v.to_u64();
+                            last_present = Some(u);
+                            to_sort_value(u)
+                        }
+                        None => {
+                            last_present = None;
+                            SortValue::Missing
+                        }
+                    };
+                    candidates.push(SortCandidate {
+                        addr: DocAddress::new(segment_ord, chunk[i]),
+                        score: 0.0,
+                        keys: SortKeys::Single(key),
+                    });
+                }
+            }
+        }
+
+        // Only publish a cutoff once the segment contributed `limit` present docs
+        // (so every subsequent segment with worse max/min can be safely pruned).
+        if top_docs.len() >= self.limit {
+            if let Some(cutoff) = last_present {
+                self.publish_global_cutoff(cutoff);
+            }
+        }
 
         Ok(FastSortFruit {
             candidates,
@@ -730,6 +915,7 @@ mod tests {
                         15,
                         tth,
                         Some(Arc::clone(&cache)),
+                        searcher.index().settings().sort_by_field.as_ref(),
                     )
                     .unwrap();
                     let (got_cands, got_total) =
@@ -748,6 +934,136 @@ mod tests {
                             g.keys, e.keys,
                             "key mismatch desc={desc} missing={missing:?}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn presorted_index_early_termination_matches_general_sort() {
+        use tantivy::index::{IndexSettings, IndexSortByField, Order};
+        use tantivy::merge_policy::NoMergePolicy;
+        use tantivy::query::AllQuery;
+        use tantivy::schema::{DateOptions, DateTimePrecision, Schema, FAST, INDEXED};
+        use tantivy::{doc, DateTime, Index, ReloadPolicy, Term};
+
+        for index_order in [Order::Desc, Order::Asc] {
+            let mut sb = Schema::builder();
+            let id = sb.add_i64_field("id", FAST | INDEXED);
+            let dt = sb.add_date_field(
+                "filing_date",
+                DateOptions::default()
+                    .set_precision(DateTimePrecision::Milliseconds)
+                    .set_fast()
+                    .set_indexed(),
+            );
+            let schema = sb.build();
+
+            let index = Index::builder()
+                .schema(schema)
+                .settings(IndexSettings {
+                    sort_by_field: Some(IndexSortByField {
+                        field: "filing_date".to_owned(),
+                        order: index_order,
+                    }),
+                    ..Default::default()
+                })
+                .create_in_ram()
+                .unwrap();
+            let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+
+            let base_ms: i64 = 1_577_836_800_000;
+            let day_ms: i64 = 86_400_000;
+
+            for seg in 0..4i64 {
+                for i in 0..100i64 {
+                    let doc_id = seg * 1000 + i;
+                    if seg == 2 && i % 5 == 0 {
+                        writer.add_document(doc!(id => doc_id)).unwrap();
+                    } else {
+                        let offset = match seg {
+                            0 => 1500 + (i % 40),
+                            1 => 100 + (i % 40),
+                            2 => 700 + (i % 40),
+                            _ => 1520 + (i % 20),
+                        };
+                        writer
+                            .add_document(doc!(
+                                id => doc_id,
+                                dt => DateTime::from_timestamp_millis(base_ms + offset * day_ms),
+                            ))
+                            .unwrap();
+                    }
+                }
+                writer.commit().unwrap();
+            }
+            // Delete top docs in segments 0 and 3.
+            for i in 0..15i64 {
+                writer.delete_term(Term::from_field_i64(id, i));
+                writer.delete_term(Term::from_field_i64(id, 3000 + i));
+            }
+            writer.commit().unwrap();
+
+            let reader = index
+                .reader_builder()
+                .reload_policy(ReloadPolicy::Manual)
+                .try_into()
+                .unwrap();
+            let searcher = reader.searcher();
+            let cache = Arc::new(FastFieldCache::new());
+
+            for desc in [true, false] {
+                for missing in [SortMissing::Last, SortMissing::First] {
+                    for tth in [true, false] {
+                        let specs = vec![SortSpec::Field {
+                            name: "filing_date".to_owned(),
+                            kind: FieldKind::Date,
+                            desc,
+                            missing,
+                        }];
+                        let general = SortedTopDocsCollector {
+                            limit: 15,
+                            sort_specs: Arc::from(specs.as_slice()),
+                            search_after: None,
+                            expose_score: false,
+                            compute_score: false,
+                            fast_field_cache: Some(Arc::clone(&cache)),
+                        };
+                        let (exp_cands, exp_total, _) =
+                            run_search_with_executor(&searcher, &AllQuery, &general, None).unwrap();
+
+                        let fast = FastNumericSortCollector::try_new(
+                            &specs,
+                            15,
+                            tth,
+                            Some(Arc::clone(&cache)),
+                            searcher.index().settings().sort_by_field.as_ref(),
+                        )
+                        .unwrap();
+                        assert_eq!(fast.index_sorted, index_order.is_desc() == desc);
+
+                        let (got_cands, got_total) =
+                            run_search_with_executor(&searcher, &AllQuery, &fast, None).unwrap();
+
+                        if tth {
+                            assert_eq!(
+                                got_total, exp_total,
+                                "order={index_order:?} desc={desc} missing={missing:?}"
+                            );
+                        }
+                        assert_eq!(got_cands.len(), exp_cands.len());
+                        for (g, e) in got_cands.iter().zip(exp_cands.iter()) {
+                            assert_eq!(
+                                g.addr, e.addr,
+                                "addr mismatch order={index_order:?} desc={desc} missing={missing:?}"
+                            );
+                            assert_eq!(
+                                g.keys, e.keys,
+                                "key mismatch order={index_order:?} desc={desc} missing={missing:?}"
+                            );
+                        }
                     }
                 }
             }

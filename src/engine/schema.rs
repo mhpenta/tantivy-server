@@ -6,6 +6,7 @@ use chrono::{DateTime as ChronoDateTime, NaiveDate, NaiveDateTime, TimeZone, Utc
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tantivy::index::{IndexSortByField, Order};
 use tantivy::schema::{
     DateOptions, DateTimePrecision, Field, IndexRecordOption, JsonObjectOptions, NumericOptions,
     OwnedValue, Schema, TextFieldIndexing, TextOptions, FAST, STORED, STRING,
@@ -1377,6 +1378,165 @@ fn analysis_section(settings: Option<&Value>) -> Option<&Value> {
         .or_else(|| s.get("index").and_then(|idx| idx.get("analysis")))
 }
 
+/// Extract and validate Elasticsearch `index.sort.field` / `index.sort.order`
+/// settings into a Tantivy [`IndexSortByField`].
+///
+/// Accepts both nested (`settings.index.sort.{field,order}`, `settings.sort.{field,order}`)
+/// and dotted (`settings.index."sort.field"`, `settings."index.sort.field"`, `settings."sort.field"`)
+/// forms, with string or single-element array values.
+pub fn extract_index_sort(
+    settings: Option<&Value>,
+    schema: &CompiledSchema,
+) -> Result<Option<IndexSortByField>> {
+    let Some(root) = settings.and_then(Value::as_object) else {
+        return Ok(None);
+    };
+
+    let mut field_raw: Option<&Value> = None;
+    let mut order_raw: Option<&Value> = None;
+
+    fn set_opt<'a>(slot: &mut Option<&'a Value>, key: &str, val: &'a Value) -> Result<()> {
+        if slot.is_some() {
+            return Err(AppError::Invalid(format!(
+                "duplicate index.sort.{key} setting"
+            )));
+        }
+        *slot = Some(val);
+        Ok(())
+    }
+
+    fn visit_sort_obj<'a>(
+        obj: &'a serde_json::Map<String, Value>,
+        field_raw: &mut Option<&'a Value>,
+        order_raw: &mut Option<&'a Value>,
+    ) -> Result<()> {
+        for (k, v) in obj {
+            match k.as_str() {
+                "field" => set_opt(field_raw, "field", v)?,
+                "order" => set_opt(order_raw, "order", v)?,
+                other => {
+                    return Err(AppError::Invalid(format!(
+                        "unsupported index.sort option '{other}'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    for (k, v) in root {
+        match k.as_str() {
+            "index.sort.field" | "sort.field" => set_opt(&mut field_raw, "field", v)?,
+            "index.sort.order" | "sort.order" => set_opt(&mut order_raw, "order", v)?,
+            "index.sort" | "sort" => {
+                let obj = v.as_object().ok_or_else(|| {
+                    AppError::Invalid("index.sort setting must be an object".into())
+                })?;
+                visit_sort_obj(obj, &mut field_raw, &mut order_raw)?;
+            }
+            other if other.starts_with("index.sort.") || other.starts_with("sort.") => {
+                let opt = other
+                    .strip_prefix("index.sort.")
+                    .or_else(|| other.strip_prefix("sort."))
+                    .unwrap_or(other);
+                return Err(AppError::Invalid(format!(
+                    "unsupported index.sort option '{opt}'"
+                )));
+            }
+            "index" => {
+                if let Some(idx_obj) = v.as_object() {
+                    for (ik, iv) in idx_obj {
+                        match ik.as_str() {
+                            "sort.field" => set_opt(&mut field_raw, "field", iv)?,
+                            "sort.order" => set_opt(&mut order_raw, "order", iv)?,
+                            "sort" => {
+                                let obj = iv.as_object().ok_or_else(|| {
+                                    AppError::Invalid("index.sort setting must be an object".into())
+                                })?;
+                                visit_sort_obj(obj, &mut field_raw, &mut order_raw)?;
+                            }
+                            other if other.starts_with("sort.") => {
+                                let opt = other.strip_prefix("sort.").unwrap_or(other);
+                                return Err(AppError::Invalid(format!(
+                                    "unsupported index.sort option '{opt}'"
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let parse_single_str = |raw: &Value, key: &str| -> Result<String> {
+        match raw {
+            Value::String(s) if !s.trim().is_empty() => Ok(s.trim().to_owned()),
+            Value::Array(items) if items.len() == 1 => match &items[0] {
+                Value::String(s) if !s.trim().is_empty() => Ok(s.trim().to_owned()),
+                _ => Err(AppError::Invalid(format!(
+                    "index.sort.{key} must be a non-empty string"
+                ))),
+            },
+            Value::Array(items) if items.len() > 1 => Err(AppError::Invalid(
+                "index.sort supports only a single sort field".into(),
+            )),
+            _ => Err(AppError::Invalid(format!(
+                "index.sort.{key} must be a non-empty string"
+            ))),
+        }
+    };
+
+    let Some(raw_field) = field_raw else {
+        if order_raw.is_some() {
+            return Err(AppError::Invalid(
+                "index.sort.order requires index.sort.field".into(),
+            ));
+        }
+        return Ok(None);
+    };
+
+    let field = parse_single_str(raw_field, "field")?;
+    let order = match order_raw {
+        None => Order::Asc,
+        Some(raw_order) => {
+            let s = parse_single_str(raw_order, "order")?;
+            if s.eq_ignore_ascii_case("asc") {
+                Order::Asc
+            } else if s.eq_ignore_ascii_case("desc") {
+                Order::Desc
+            } else {
+                return Err(AppError::Invalid(format!(
+                    "invalid index.sort.order '{s}'; expected 'asc' or 'desc'"
+                )));
+            }
+        }
+    };
+
+    let spec = schema.field_spec(&field).ok_or_else(|| {
+        AppError::Invalid(format!(
+            "index.sort.field '{field}' must be an explicitly mapped field"
+        ))
+    })?;
+    if !spec.fast {
+        return Err(AppError::Invalid(format!(
+            "index.sort.field '{field}' must have doc_values enabled"
+        )));
+    }
+    match spec.kind {
+        FieldKind::I64 | FieldKind::F64 | FieldKind::Date | FieldKind::Keyword => {}
+        FieldKind::Text | FieldKind::Bool => {
+            return Err(AppError::Invalid(format!(
+                "index.sort.field '{field}' of type {:?} is not supported for index sorting",
+                spec.kind
+            )));
+        }
+    }
+
+    Ok(Some(IndexSortByField { field, order }))
+}
+
 pub(super) fn extract_lowercase_normalizers(settings: Option<&Value>) -> Result<HashSet<String>> {
     let mut names = HashSet::new();
     names.insert("lowercase".to_string());
@@ -1928,5 +2088,77 @@ mod tests {
             );
             assert_eq!(parse_rfc3339_fast(raw), Some(expected), "mismatch on {raw}");
         }
+    }
+
+    #[test]
+    fn extract_index_sort_parses_es_forms_and_rejects_invalid_options() -> Result<()> {
+        let mappings = json!({
+            "properties": {
+                "timestamp": { "type": "date" },
+                "company_id": { "type": "long" },
+                "no_dv": { "type": "long", "doc_values": false },
+                "flag": { "type": "boolean" },
+                "body": { "type": "text" },
+                "severity": { "type": "keyword" }
+            }
+        });
+        let schema = CompiledSchema::from_es_definition(None, Some(&mappings))?;
+
+        // All accepted ES shapes.
+        for (settings, expected_field, expected_order) in [
+            (
+                json!({ "index": { "sort": { "field": "timestamp", "order": "desc" } } }),
+                "timestamp",
+                Order::Desc,
+            ),
+            (
+                json!({ "index": { "sort.field": "timestamp", "sort.order": "DESC" } }),
+                "timestamp",
+                Order::Desc,
+            ),
+            (
+                json!({ "index.sort.field": "company_id", "index.sort.order": "asc" }),
+                "company_id",
+                Order::Asc,
+            ),
+            (
+                json!({ "sort": { "field": ["severity"], "order": ["desc"] } }),
+                "severity",
+                Order::Desc,
+            ),
+            (
+                json!({ "index.sort.field": "timestamp" }),
+                "timestamp",
+                Order::Asc,
+            ),
+        ] {
+            let parsed = extract_index_sort(Some(&settings), &schema)?
+                .expect("expected index sort to be parsed");
+            assert_eq!(parsed.field, expected_field);
+            assert_eq!(parsed.order, expected_order);
+        }
+
+        // Absent sort returns None.
+        assert!(extract_index_sort(Some(&json!({ "number_of_shards": 1 })), &schema)?.is_none());
+
+        // Invalid / unsupported inputs must fail loudly.
+        for bad in [
+            json!({ "index.sort.field": ["timestamp", "company_id"] }),
+            json!({ "index.sort.order": "desc" }),
+            json!({ "index.sort.field": "timestamp", "index.sort.order": "sideways" }),
+            json!({ "index.sort.field": "timestamp", "index.sort.missing": "_last" }),
+            json!({ "index": { "sort": { "field": "timestamp", "mode": "min" } } }),
+            json!({ "index.sort.field": "timestamp", "index": { "sort.field": "timestamp" } }),
+            json!({ "index.sort.field": "unmapped_field" }),
+            json!({ "index.sort.field": "no_dv" }),
+            json!({ "index.sort.field": "flag" }),
+            json!({ "index.sort.field": "body" }),
+        ] {
+            assert!(
+                extract_index_sort(Some(&bad), &schema).is_err(),
+                "expected error for {bad}"
+            );
+        }
+        Ok(())
     }
 }

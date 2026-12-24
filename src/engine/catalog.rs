@@ -7,6 +7,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use tantivy::index::IndexSettings;
 use tantivy::Index;
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
@@ -16,7 +17,7 @@ use super::{
         self, save_metadata, IndexDefinition, IndexInfo, IndexMetadata, ManagedIndex,
         META_FILE_NAME,
     },
-    schema::{register_analyzers, CompiledSchema},
+    schema::{extract_index_sort, register_analyzers, CompiledSchema},
     Engine,
 };
 use crate::config::{DataConfig, WriterConfig};
@@ -241,6 +242,7 @@ impl Engine {
             req.settings.as_ref(),
             req.mappings.as_ref(),
         )?);
+        let sort_by_field = extract_index_sort(req.settings.as_ref(), &compiled)?;
 
         let target_dir = self.catalog.root_dir.join(name);
         if target_dir.try_exists()? {
@@ -249,7 +251,14 @@ impl Engine {
         let stage = tempfile::Builder::new()
             .prefix(STAGING_PREFIX)
             .tempdir_in(&self.catalog.root_dir)?;
-        let idx = Index::create_in_dir(stage.path(), compiled.tantivy_schema.clone())?;
+        let index_settings = IndexSettings {
+            sort_by_field,
+            ..Default::default()
+        };
+        let idx = Index::builder()
+            .schema(compiled.tantivy_schema.clone())
+            .settings(index_settings)
+            .create_in_dir(stage.path())?;
         register_analyzers(&idx);
         drop(idx);
         let meta = IndexMetadata {

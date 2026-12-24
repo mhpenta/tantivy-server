@@ -860,6 +860,7 @@ pub(super) fn execute_single_index_hits(
             limit,
             track_total_hits,
             fast_field_cache.cloned(),
+            searcher.index().settings().sort_by_field.as_ref(),
         ) {
             let t_search = Instant::now();
             let (candidates, total_matches) =
