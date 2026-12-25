@@ -82,24 +82,11 @@ impl CalendarInterval {
     pub(in crate::engine) fn bucket_start_ms(self, ts_ms: i64, tz: &TimeZone) -> Option<i64> {
         let dt = tz.from_utc_millis(ts_ms)?;
         match self {
-            Self::Second => tz.local_ymd_hms_to_utc_ms(
-                dt.year(),
-                dt.month(),
-                dt.day(),
-                dt.hour(),
-                dt.minute(),
-                dt.second(),
-            ),
-            Self::Minute => tz.local_ymd_hms_to_utc_ms(
-                dt.year(),
-                dt.month(),
-                dt.day(),
-                dt.hour(),
-                dt.minute(),
-                0,
-            ),
-            Self::Hour => {
-                tz.local_ymd_hms_to_utc_ms(dt.year(), dt.month(), dt.day(), dt.hour(), 0, 0)
+            Self::Second | Self::Minute | Self::Hour => {
+                let minute = if self == Self::Hour { 0 } else { dt.minute() };
+                let second = if self == Self::Second { dt.second() } else { 0 };
+                let start = dt.date_naive().and_hms_opt(dt.hour(), minute, second)?;
+                Some(tz.local_ms_preferring_offset(start, *dt.offset()))
             }
             Self::Day => tz.local_ymd_hms_to_utc_ms(dt.year(), dt.month(), dt.day(), 0, 0, 0),
             Self::Week => {

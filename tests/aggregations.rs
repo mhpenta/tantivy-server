@@ -790,3 +790,47 @@ async fn single_pass_hits_and_aggs_matches_separate_execution() {
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn composite_and_date_math_distinguish_repeated_local_hours() {
+    let (_dir, engine) = fixture().await;
+    let actions = ["-04:00", "-05:00"]
+        .into_iter()
+        .map(|offset| BulkAction::Index {
+            id: offset.to_owned(),
+            source: json!({"label":"fall","day":format!("2024-11-03T01:20:00{offset}")}),
+        })
+        .collect();
+    engine
+        .get_index("items")
+        .await
+        .unwrap()
+        .bulk(actions, RefreshPolicy::WaitFor)
+        .await
+        .unwrap();
+    let histogram = json!({"field":"day","calendar_interval":"1h","time_zone":"America/New_York"});
+    let body = json!({"size":0,"query":{"term":{"label":"fall"}},"aggs":{
+        "hours":{"composite":{"sources":[{"h":{"date_histogram":histogram}}]}},
+        "local":{"date_histogram":histogram},
+        "second_hour":{"date_range":{"field":"day","time_zone":"America/New_York","ranges":[{
+            "from":"2024-11-03T01:20:00-05:00||/h","to":"2024-11-03T01:20:00-05:00||/h+1h"
+        }]}}
+    }});
+    let result = engine.search_es(&["items".into()], &body).await.unwrap();
+    let aggs = &result["aggregations"];
+    let range = &aggs["second_hour"]["buckets"][0];
+    assert_eq!(range["from"].as_f64(), Some(1_730_613_600_000.0));
+    assert_eq!(range["doc_count"], 1);
+    for (i, start) in [1_730_610_000_000_i64, 1_730_613_600_000]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            aggs["hours"]["buckets"][i],
+            json!({"key":{"h":start},"doc_count":1})
+        );
+        assert_eq!(aggs["local"]["buckets"][i]["key"], start);
+        assert_eq!(aggs["local"]["buckets"][i]["doc_count"], 1);
+    }
+    engine.shutdown().await;
+}

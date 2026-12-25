@@ -1,5 +1,6 @@
-//! Zero-score fast-field range filter wrapper that preserves inner Block-Max WAND
-//! pruning (`for_each_pruning`) and SIMD block-at-a-time scanning (`for_each_no_score`).
+//! Zero-score fast-field range filter wrapper that delegates pruning and batch
+//! collection to the inner query. Unboosted term unions retain Block-Max WAND.
+//! Boosted queries use Tantivy's standard boost for consistent score rounding.
 //!
 //! Wrapping a `CachedFastFieldRangeQuery` inside an outer `BooleanQuery` via
 //! `ConstScoreQuery` defeats Tantivy's `BooleanWeight::for_each_pruning` (Block-Max WAND)
@@ -28,7 +29,6 @@ const BATCH_LEN: usize = 64;
 pub(super) struct FastRangeFilteredQuery {
     inner: Box<dyn Query>,
     filters: Vec<CachedFastFieldRangeQuery>,
-    boost: Score,
 }
 
 impl FastRangeFilteredQuery {
@@ -37,10 +37,12 @@ impl FastRangeFilteredQuery {
         filters: Vec<CachedFastFieldRangeQuery>,
         boost: Option<Score>,
     ) -> Self {
+        // Use the same boost as a standard Boolean query. Scaling callbacks
+        // separately from scorers changes both threshold decisions and how
+        // floating-point scores round when several terms are combined.
         Self {
-            inner,
+            inner: super::apply_boost(inner, boost),
             filters,
-            boost: boost.unwrap_or(1.0),
         }
     }
 }
@@ -50,7 +52,6 @@ impl Clone for FastRangeFilteredQuery {
         Self {
             inner: self.inner.box_clone(),
             filters: self.filters.clone(),
-            boost: self.boost,
         }
     }
 }
@@ -60,7 +61,6 @@ impl fmt::Debug for FastRangeFilteredQuery {
         f.debug_struct("FastRangeFilteredQuery")
             .field("inner", &self.inner)
             .field("filters", &self.filters)
-            .field("boost", &self.boost)
             .finish()
     }
 }
@@ -68,15 +68,9 @@ impl fmt::Debug for FastRangeFilteredQuery {
 impl Query for FastRangeFilteredQuery {
     fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
         let inner = self.inner.weight(enable_scoring)?;
-        let boost = if enable_scoring.is_scoring_enabled() {
-            self.boost
-        } else {
-            1.0
-        };
         Ok(Box::new(FastRangeFilteredWeight {
             inner,
             filters: self.filters.clone(),
-            boost,
         }))
     }
 
@@ -88,7 +82,6 @@ impl Query for FastRangeFilteredQuery {
 struct FastRangeFilteredWeight {
     inner: Box<dyn Weight>,
     filters: Vec<CachedFastFieldRangeQuery>,
-    boost: Score,
 }
 
 enum SegmentFilter {
@@ -430,12 +423,11 @@ impl FastRangeFilteredWeight {
 
 impl Weight for FastRangeFilteredWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        let total_boost = boost * self.boost;
         match self.resolve_filters(reader)? {
             ResolvedFilters::Empty => Ok(Box::new(EmptyScorer)),
-            ResolvedFilters::All => self.inner.scorer(reader, total_boost),
+            ResolvedFilters::All => self.inner.scorer(reader, boost),
             filters => {
-                let inner = self.inner.scorer(reader, total_boost)?;
+                let inner = self.inner.scorer(reader, boost)?;
                 Ok(Box::new(FastRangeFilteredScorer::new_positioned(
                     inner, filters,
                 )))
@@ -449,15 +441,14 @@ impl Weight for FastRangeFilteredWeight {
         target: DocId,
         boost: Score,
     ) -> tantivy::Result<(SeekDangerResult, Box<dyn Scorer>)> {
-        let total_boost = boost * self.boost;
         match self.resolve_filters(reader)? {
             ResolvedFilters::Empty => Ok((
                 SeekDangerResult::SeekLowerBound(TERMINATED),
                 Box::new(EmptyScorer),
             )),
-            ResolvedFilters::All => self.inner.scorer_danger(reader, target, total_boost),
+            ResolvedFilters::All => self.inner.scorer_danger(reader, target, boost),
             filters => {
-                let (res, inner) = self.inner.scorer_danger(reader, target, total_boost)?;
+                let (res, inner) = self.inner.scorer_danger(reader, target, boost)?;
                 let final_res = match res {
                     SeekDangerResult::Found if filters.matches(target) => SeekDangerResult::Found,
                     SeekDangerResult::Found => {
@@ -480,16 +471,7 @@ impl Weight for FastRangeFilteredWeight {
                 "Document #({doc}) does not match"
             )));
         }
-        let inner = self.inner.explain(reader, doc)?;
-        if self.boost == 1.0 {
-            Ok(inner)
-        } else {
-            let score = inner.value() * self.boost;
-            let mut exp =
-                Explanation::new_with_string(format!("Boost x{} of ...", self.boost), score);
-            exp.add_detail(inner);
-            Ok(exp)
-        }
+        self.inner.explain(reader, doc)
     }
 
     fn count(&self, reader: &SegmentReader) -> tantivy::Result<u32> {
@@ -564,47 +546,14 @@ impl Weight for FastRangeFilteredWeight {
         reader: &SegmentReader,
         callback: &mut dyn FnMut(DocId, Score),
     ) -> tantivy::Result<()> {
-        let boost = self.boost;
         match self.resolve_filters(reader)? {
             ResolvedFilters::Empty => Ok(()),
-            ResolvedFilters::All => {
-                if boost == 1.0 {
-                    self.inner.for_each(reader, callback)
-                } else {
-                    self.inner
-                        .for_each(reader, &mut |doc, score| callback(doc, score * boost))
+            ResolvedFilters::All => self.inner.for_each(reader, callback),
+            filters => self.inner.for_each(reader, &mut |doc, score| {
+                if filters.matches(doc) {
+                    callback(doc, score);
                 }
-            }
-            ResolvedFilters::One(filter) => {
-                if boost == 1.0 {
-                    self.inner.for_each(reader, &mut |doc, score| {
-                        if filter.matches(doc) {
-                            callback(doc, score);
-                        }
-                    })
-                } else {
-                    self.inner.for_each(reader, &mut |doc, score| {
-                        if filter.matches(doc) {
-                            callback(doc, score * boost);
-                        }
-                    })
-                }
-            }
-            ResolvedFilters::Many(filters) => {
-                if boost == 1.0 {
-                    self.inner.for_each(reader, &mut |doc, score| {
-                        if filters.iter().all(|f| f.matches(doc)) {
-                            callback(doc, score);
-                        }
-                    })
-                } else {
-                    self.inner.for_each(reader, &mut |doc, score| {
-                        if filters.iter().all(|f| f.matches(doc)) {
-                            callback(doc, score * boost);
-                        }
-                    })
-                }
-            }
+            }),
         }
     }
 
@@ -664,49 +613,18 @@ impl Weight for FastRangeFilteredWeight {
         reader: &SegmentReader,
         callback: &mut dyn FnMut(DocId, Score) -> Score,
     ) -> tantivy::Result<()> {
-        let boost = self.boost;
         match self.resolve_filters(reader)? {
             ResolvedFilters::Empty => Ok(()),
-            ResolvedFilters::All => {
-                if boost == 1.0 {
-                    self.inner.for_each_pruning(threshold, reader, callback)
-                } else {
-                    let mut cur_outer = threshold;
-                    let mut cur_inner = (cur_outer / boost).next_down();
-                    self.inner
-                        .for_each_pruning(cur_inner, reader, &mut |doc, score| {
-                            let boosted = score * boost;
-                            if boosted > cur_outer {
-                                cur_outer = callback(doc, boosted);
-                                cur_inner = (cur_outer / boost).next_down();
-                            }
-                            cur_inner
-                        })
-                }
-            }
+            ResolvedFilters::All => self.inner.for_each_pruning(threshold, reader, callback),
             filters => {
-                if boost == 1.0 {
-                    let mut cur = threshold;
-                    self.inner
-                        .for_each_pruning(threshold, reader, &mut |doc, score| {
-                            if filters.matches(doc) {
-                                cur = callback(doc, score);
-                            }
-                            cur
-                        })
-                } else {
-                    let mut cur_outer = threshold;
-                    let mut cur_inner = (cur_outer / boost).next_down();
-                    self.inner
-                        .for_each_pruning(cur_inner, reader, &mut |doc, score| {
-                            let boosted = score * boost;
-                            if boosted > cur_outer && filters.matches(doc) {
-                                cur_outer = callback(doc, boosted);
-                                cur_inner = (cur_outer / boost).next_down();
-                            }
-                            cur_inner
-                        })
-                }
+                let mut current = threshold;
+                self.inner
+                    .for_each_pruning(threshold, reader, &mut |doc, score| {
+                        if filters.matches(doc) {
+                            current = callback(doc, score);
+                        }
+                        current
+                    })
             }
         }
     }
@@ -959,7 +877,7 @@ mod tests {
             .unwrap();
         assert_eq!(wand_top, ref_top);
 
-        // 4. Boosted WAND parity
+        // 4. Boosted top-K parity
         let boosted = FastRangeFilteredQuery::new(
             or_query(),
             vec![CachedFastFieldRangeQuery::new(
@@ -972,11 +890,16 @@ mod tests {
             )],
             Some(2.5),
         );
-        let boosted_wand = searcher
+        let boosted_top = searcher
             .search(&boosted, &TopDocs::with_limit(20).order_by_score())
             .unwrap();
-        assert_eq!(boosted_wand.len(), ref_top.len());
-        for ((bs, ba), (rs, ra)) in boosted_wand.iter().zip(ref_top.iter()) {
+        let boosted_ref = tantivy::query::BoostQuery::new(Box::new(reference), 2.5);
+        let expected = searcher
+            .search(&boosted_ref, &TopDocs::with_limit(20).order_by_score())
+            .unwrap();
+        assert_eq!(boosted_top, expected);
+        assert_eq!(boosted_top.len(), ref_top.len());
+        for ((bs, ba), (rs, ra)) in boosted_top.iter().zip(ref_top.iter()) {
             assert_eq!(ba, ra);
             assert!((bs - rs * 2.5).abs() < 1e-4, "{bs} vs {}", rs * 2.5);
         }

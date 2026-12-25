@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bytes::Bytes;
 use chrono::{DateTime as ChronoDateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
-use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tantivy::index::{IndexSortByField, Order};
@@ -426,16 +426,12 @@ impl CompiledSchema {
         doc.add_text(self.id_field, id);
         doc.add_text(self.source_field, trimmed);
 
-        // Fast path for flat dynamic objects with no nested containers or duplicate keys.
+        check_owned_keys(entries)?;
+        // Flat objects can emit each unique key directly.
         let flat = entries
             .iter()
             .all(|(_, v)| !matches!(v, OwnedValue::Object(_) | OwnedValue::Array(_)));
-        if flat
-            && !entries
-                .iter()
-                .enumerate()
-                .any(|(i, (k, _))| entries[..i].iter().any(|(prev, _)| prev == k))
-        {
+        if flat {
             for (key, value) in entries {
                 if !matches!(value, OwnedValue::Null) {
                     doc.add_text(self.exists_field, key);
@@ -443,7 +439,7 @@ impl CompiledSchema {
             }
         } else {
             let mut exists_paths = HashSet::with_capacity(entries.len());
-            collect_owned_entries_exists(entries, "", &mut exists_paths);
+            collect_owned_entries_exists(entries, "", &mut exists_paths)?;
             for path in exists_paths {
                 doc.add_text(self.exists_field, &path);
             }
@@ -637,11 +633,59 @@ impl ExistsTracker {
     }
 }
 
+// Most objects have few keys. Keep their decoded names inline and switch
+// to a hash set once a linear scan would become expensive.
+struct DocumentKeys<'a> {
+    inline: [Cow<'a, str>; 16],
+    len: usize,
+    large: Option<HashSet<Cow<'a, str>>>,
+}
+
+impl<'a> DocumentKeys<'a> {
+    fn new() -> Self {
+        Self {
+            inline: [const { Cow::Borrowed("") }; 16],
+            len: 0,
+            large: None,
+        }
+    }
+
+    fn check<E: de::Error>(&mut self, key: Cow<'a, str>) -> std::result::Result<(), E> {
+        if self.len < self.inline.len() {
+            if self.inline[..self.len].contains(&key) {
+                return Err(E::custom(format!("duplicate document key '{key}'")));
+            }
+            self.inline[self.len] = key;
+            self.len += 1;
+        } else {
+            let keys = self.large.get_or_insert_with(|| {
+                let mut keys = HashSet::with_capacity(self.inline.len() * 2);
+                keys.extend(self.inline.iter_mut().map(std::mem::take));
+                keys
+            });
+            if let Some(duplicate) = keys.replace(key) {
+                return Err(E::custom(format!("duplicate document key '{duplicate}'")));
+            }
+        }
+        Ok(())
+    }
+}
+
+// OwnedValue retains duplicate keys, while a reader decoding _source as
+// serde_json::Value would only see the last occurrence.
+fn check_owned_keys(entries: &[(String, OwnedValue)]) -> serde_json::Result<()> {
+    let mut keys = DocumentKeys::new();
+    for (key, _) in entries {
+        keys.check::<serde_json::Error>(Cow::Borrowed(key))?;
+    }
+    Ok(())
+}
+
 fn collect_owned_entries_exists<'a>(
     entries: &'a [(String, OwnedValue)],
     prefix: &str,
     exists: &mut HashSet<Cow<'a, str>>,
-) -> bool {
+) -> serde_json::Result<bool> {
     let mut present = false;
     for (key, value) in entries {
         let path = if prefix.is_empty() {
@@ -649,40 +693,33 @@ fn collect_owned_entries_exists<'a>(
         } else {
             Cow::Owned(format!("{prefix}.{key}"))
         };
-        if collect_owned_value_exists(&path, value, exists) {
+        if collect_owned_value_exists(&path, value, exists)? {
             exists.insert(path);
             present = true;
         }
     }
-    present
+    Ok(present)
 }
 
 fn collect_owned_value_exists<'a>(
     path: &str,
     value: &'a OwnedValue,
     exists: &mut HashSet<Cow<'a, str>>,
-) -> bool {
+) -> serde_json::Result<bool> {
     match value {
-        OwnedValue::Null => false,
+        OwnedValue::Null => Ok(false),
         OwnedValue::Array(items) => {
             let mut present = false;
             for item in items {
-                present |= collect_owned_value_exists(path, item, exists);
+                present |= collect_owned_value_exists(path, item, exists)?;
             }
-            present
+            Ok(present)
         }
         OwnedValue::Object(entries) => {
-            let mut present = false;
-            for (key, val) in entries {
-                let sub = format!("{path}.{key}");
-                if collect_owned_value_exists(&sub, val, exists) {
-                    exists.insert(Cow::Owned(sub));
-                    present = true;
-                }
-            }
-            present
+            check_owned_keys(entries)?;
+            collect_owned_entries_exists(entries, path, exists)
         }
-        _ => true,
+        _ => Ok(true),
     }
 }
 
@@ -716,12 +753,15 @@ impl<'de> Visitor<'de> for RootDocSeed<'_, '_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<(), A::Error> {
-        visit_mapped_object(self.state, "", map)?;
+        visit_mapped_object(Some(self.state), "", map)?;
         Ok(())
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        while seq
+            .next_element_seed(MappedValueSeed::validate_only())?
+            .is_some()
+        {}
         self.state.err = Some(AppError::Invalid(
             "document source must be a JSON object".into(),
         ));
@@ -771,52 +811,61 @@ impl<'de> Visitor<'de> for RootDocSeed<'_, '_> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct SourceKey<'a>(#[serde(borrow)] Cow<'a, str>);
+
+/// Validate a bulk source even if there is no index to build a document for.
+pub(crate) fn validate_document_json(raw: &str) -> serde_json::Result<()> {
+    let mut de = serde_json::Deserializer::from_str(raw);
+    MappedValueSeed::validate_only().deserialize(&mut de)?;
+    de.end()
+}
+
+// With no indexing state, validate only. Even unmapped subtrees are stored
+// verbatim, so they must respect the source reader's number and depth limits.
 fn visit_mapped_object<'de, A: MapAccess<'de>>(
-    state: &mut StreamDocState<'_>,
+    mut state: Option<&mut StreamDocState<'_>>,
     prefix: &str,
     mut map: A,
 ) -> std::result::Result<bool, A::Error> {
     let mut present = false;
     let mut path_buf = String::new();
-    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-        if state.err.is_some() {
-            map.next_value::<IgnoredAny>()?;
-            continue;
-        }
-        let path: &str = if prefix.is_empty() {
-            key.as_ref()
-        } else {
-            path_buf.clear();
-            path_buf.push_str(prefix);
-            path_buf.push('.');
-            path_buf.push_str(&key);
-            &path_buf
-        };
-        let targets = state.schema.source_lookup.get(path);
-        let is_prefix = state.schema.nested_prefixes.contains(path);
-        if targets.is_none() && !is_prefix {
-            map.next_value::<IgnoredAny>()?;
-            continue;
-        }
-        let exists_id = state.schema.exists_path_ids.get(path).copied();
-        let value_present = map.next_value_seed(MappedValueSeed {
-            state,
-            path,
-            targets: targets.map(Vec::as_slice),
-            is_prefix,
-        })?;
-        if value_present {
-            if let Some(id) = exists_id {
-                state.exists.mark(id);
+    let mut keys = DocumentKeys::new();
+    while let Some(SourceKey(key)) = map.next_key()? {
+        if let Some(state) = state.as_deref_mut().filter(|s| s.err.is_none()) {
+            let path: &str = if prefix.is_empty() {
+                &key
+            } else {
+                path_buf.clear();
+                path_buf.push_str(prefix);
+                path_buf.push('.');
+                path_buf.push_str(&key);
+                &path_buf
+            };
+            let targets = state.schema.source_lookup.get(path).map(Vec::as_slice);
+            let is_prefix = state.schema.nested_prefixes.contains(path);
+            if map.next_value_seed(MappedValueSeed {
+                state: Some(state),
+                path,
+                targets,
+                is_prefix,
+            })? {
+                if let Some(&id) = state.schema.exists_path_ids.get(path) {
+                    state.exists.mark(id);
+                }
+                present = true;
             }
-            present = true;
+        } else {
+            map.next_value_seed(MappedValueSeed::validate_only())?;
         }
+        keys.check::<A::Error>(key)?;
     }
     Ok(present)
 }
 
 struct MappedValueSeed<'a, 'b, 'p> {
-    state: &'b mut StreamDocState<'a>,
+    state: Option<&'b mut StreamDocState<'a>>,
     path: &'p str,
     targets: Option<&'a [(FieldSpec, Field)]>,
     is_prefix: bool,
@@ -834,22 +883,31 @@ impl<'de> DeserializeSeed<'de> for MappedValueSeed<'_, '_, '_> {
 }
 
 impl MappedValueSeed<'_, '_, '_> {
+    fn validate_only() -> Self {
+        Self {
+            state: None,
+            path: "",
+            targets: None,
+            is_prefix: false,
+        }
+    }
+
     #[inline]
     fn apply_leaf(self, leaf: JsonLeaf<'_>) -> bool {
-        if self.state.err.is_some() {
-            return false;
-        }
-        let Some(targets) = self.targets else {
+        let (Some(state), Some(targets)) = (self.state, self.targets) else {
             return false;
         };
-        let before = self.state.doc.len();
+        if state.err.is_some() {
+            return false;
+        }
+        let before = state.doc.len();
         for (fs, handle) in targets {
-            if let Err(err) = add_json_leaf(self.state.doc, *handle, fs, leaf) {
-                self.state.err = Some(err);
+            if let Err(err) = add_json_leaf(state.doc, *handle, fs, leaf) {
+                state.err = Some(err);
                 return false;
             }
         }
-        self.state.doc.len() > before
+        state.doc.len() > before
     }
 }
 
@@ -884,10 +942,10 @@ impl<'de> Visitor<'de> for MappedValueSeed<'_, '_, '_> {
         Ok(self.apply_leaf(JsonLeaf::Str(v)))
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<bool, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> std::result::Result<bool, A::Error> {
         let mut present = false;
         while let Some(item_present) = seq.next_element_seed(MappedValueSeed {
-            state: self.state,
+            state: self.state.as_deref_mut(),
             path: self.path,
             targets: self.targets,
             is_prefix: self.is_prefix,
@@ -897,12 +955,8 @@ impl<'de> Visitor<'de> for MappedValueSeed<'_, '_, '_> {
         Ok(present)
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<bool, A::Error> {
-        if !self.is_prefix || self.state.err.is_some() {
-            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-            return Ok(false);
-        }
-        visit_mapped_object(self.state, self.path, map)
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<bool, A::Error> {
+        visit_mapped_object(self.state.filter(|_| self.is_prefix), self.path, map)
     }
 }
 
@@ -922,7 +976,7 @@ fn leaf_as_text(leaf: JsonLeaf<'_>) -> Cow<'_, str> {
         JsonLeaf::Bool(b) => Cow::Borrowed(if b { "true" } else { "false" }),
         JsonLeaf::I64(n) => Cow::Owned(n.to_string()),
         JsonLeaf::U64(n) => Cow::Owned(n.to_string()),
-        JsonLeaf::F64(n) => Cow::Owned(n.to_string()),
+        JsonLeaf::F64(n) => Cow::Owned(Value::from(n).to_string()),
     }
 }
 
@@ -1080,12 +1134,7 @@ pub fn value_as_string(val: &Value) -> Option<String> {
 }
 
 fn value_as_text(val: &Value) -> Option<Cow<'_, str>> {
-    match val {
-        Value::String(s) => Some(Cow::Borrowed(s)),
-        Value::Number(n) => Some(Cow::Owned(n.to_string())),
-        Value::Bool(b) => Some(Cow::Borrowed(if *b { "true" } else { "false" })),
-        _ => None,
-    }
+    JsonLeaf::from_value(val).map(leaf_as_text)
 }
 
 pub fn value_as_i64(val: &Value) -> Option<i64> {
@@ -1988,6 +2037,40 @@ mod tests {
         assert_eq!(values("name"), expected);
         assert_eq!(values("name.raw"), expected);
         assert_eq!(values("name.short"), ["café", "3.5", "true", "false"]);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_detection_tracks_keys_across_the_inline_limit() -> Result<()> {
+        let mut keys = DocumentKeys::new();
+        for i in 0..16 {
+            keys.check::<serde_json::Error>(Cow::Owned(format!("field{i}")))?;
+        }
+        assert!(keys.large.is_none());
+        keys.check::<serde_json::Error>(Cow::Borrowed("field16"))?;
+        assert_eq!(keys.large.as_ref().unwrap().len(), 17);
+
+        let mapped = CompiledSchema::from_es_definition(
+            None,
+            Some(&json!({
+                "properties":{"field0":{"type":"long"}}
+            })),
+        )?;
+        let dynamic = CompiledSchema::from_es_definition(None, None)?;
+        let fields = (0..32)
+            .map(|i| format!(r#""field{i}":{i}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        for schema in [mapped, dynamic] {
+            schema.build_document_from_json_str("ok", &format!("{{{fields}}}"))??;
+            for duplicate in [r#"\u0066ield0"#, "field15", "field16", "field31"] {
+                let raw = format!(r#"{{{fields},"{duplicate}":42}}"#);
+                assert!(
+                    schema.build_document_from_json_str("dup", &raw).is_err(),
+                    "{raw}"
+                );
+            }
+        }
         Ok(())
     }
 

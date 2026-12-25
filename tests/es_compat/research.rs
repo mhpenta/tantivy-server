@@ -254,3 +254,28 @@ async fn discovery_merges_live_counts_across_indexes_and_flattened_arrays() {
         }
     }
 }
+
+#[tokio::test]
+async fn deleted_terms_do_not_consume_the_similarity_term_limit() {
+    let (_dir, app) = research_app().await;
+    // Document 2 is the only occurrence of "heat". The surviving equipment
+    // documents must still be selected before deleted postings are expunged.
+    request_ok(&app, Method::DELETE, "/research/_doc/2?refresh=true", None).await;
+    let query = json!({"query":{"more_like_this":{
+        "fields":["body"],"like":"heat equipment","min_term_freq":1,
+        "min_doc_freq":1,"max_query_terms":1
+    }},"sort":["_id"]});
+    for merge in [false, true] {
+        if merge {
+            request_ok(&app, Method::POST, "/research/_forcemerge", None).await;
+        }
+        let result = request_ok(&app, Method::POST, "/research/_search", Some(query.clone())).await;
+        let ids: Vec<_> = result["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["0", "1", "5"]);
+    }
+}

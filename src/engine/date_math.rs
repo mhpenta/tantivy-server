@@ -110,7 +110,8 @@ fn shift(
     } else {
         i64::from(count)
     };
-    let local = tz.from_utc_millis(ms)?.naive_local();
+    let dt = tz.from_utc_millis(ms)?;
+    let local = dt.naive_local();
     let shifted = match unit {
         Year | Month => {
             let n = Months::new(if unit == Year {
@@ -132,7 +133,7 @@ fn shift(
         Second => return ms.checked_add(signed * 1_000),
         Quarter => return None,
     };
-    Some(tz.local_naive_to_utc_ms(shifted))
+    Some(tz.local_ms_preferring_offset(shifted, *dt.offset()))
 }
 
 #[cfg(test)]
@@ -178,6 +179,28 @@ mod tests {
             assert!(query_date(&json!(expr), Start, now).is_none(), "{expr}");
         }
     }
+
+    #[test]
+    fn rounding_preserves_both_occurrences_of_a_repeated_hour() {
+        let tz = TimeZone::parse(Some("America/New_York")).unwrap();
+        for offset in ["-04:00", "-05:00"] {
+            for (expr, time) in [
+                ("/h", "01:00:00"),
+                ("/m", "01:20:00"),
+                ("/s", "01:20:35"),
+                ("+0d", "01:20:35.789"),
+            ] {
+                let anchor = format!("2024-11-03T01:20:35.789{offset}||{expr}");
+                let expected = format!("2024-11-03T{time}{offset}");
+                assert_eq!(
+                    aggregation_date(&json!(anchor), &tz, 0).unwrap(),
+                    tz.parse_agg_date(&json!(expected)).unwrap(),
+                    "{anchor}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn local_calendar_day_can_be_23_hours() {
         let tz = TimeZone::parse(Some("America/New_York")).unwrap();

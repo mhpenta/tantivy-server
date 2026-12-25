@@ -332,9 +332,14 @@ async fn malformed_ranges_never_reach_the_delete_writer() {
 }
 
 #[tokio::test]
-async fn scored_deletes_remove_exactly_the_search_matches() {
+async fn scored_and_reader_dependent_deletes_remove_exactly_the_search_matches() {
+    let similar = json!({"more_like_this":{
+        "fields":["body"],"like":"risk","min_term_freq":1,"min_doc_freq":1
+    }});
     let scored = json!({"function_score":{"query":{"match":{"body":"risk"}},"min_score":0.6}});
     for (route, query, expected) in [
+        (ES, similar.clone(), vec!["a", "b"]),
+        (V1, json!({"bool":{"filter":similar}}), vec!["a", "b"]),
         (ES, scored.clone(), vec!["a"]),
         (V1, json!({"bool":{"filter":scored}}), vec!["a"]),
         (ES, json!({"bool":{"must_not":scored}}), vec!["b", "c"]),
@@ -481,6 +486,30 @@ async fn scoring_error_after_a_match_does_not_queue_a_partial_delete() {
 }
 
 #[tokio::test]
+async fn non_finite_boosted_scores_fail_search_count_and_delete_together() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    seed(&app, "docs").await;
+    let overflow = json!({"query":{"bool":{
+        "must":{"function_score":{"weight":1e30}},"boost":1e10
+    }}});
+    for route in ["/docs/_count", "/docs/_search", ES, V1] {
+        let (status, err, _) = send_json(&app, Method::POST, route, Some(overflow.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{route} {err}");
+        assert!(
+            err["error"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("non-finite"),
+            "{route} {err}"
+        );
+    }
+    request_ok(&app, Method::POST, "/docs/_refresh", None).await;
+    assert_eq!(remaining(&app).await, ["a", "b", "c"]);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn filtered_aliases_are_rejected_before_any_publication() {
     let dir = TempDir::new().unwrap();
     let (app, engine) = test_app(&dir);
@@ -518,5 +547,62 @@ async fn filtered_aliases_are_rejected_before_any_publication() {
     let (status, _, _) = send_json(&app, Method::POST, "/one/_delete_by_query", Some(body)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(remaining(&app).await, ["a", "b", "c"]);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn outer_range_boost_does_not_change_inner_threshold_or_deletion() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    seed(&app, "docs").await;
+    // An outer zero boost may suppress the score, but only the function's
+    // own boost can make its score of 1 pass this threshold.
+    let zero = json!({"bool":{"boost":0,"filter":{"range":{"company_id":{"gte":2}}},
+        "must":{"function_score":{"weight":1,"boost":2,"min_score":1.5}}}});
+    assert_selection(&app, zero, &["b", "c"]).await;
+    // Compare a standard Boolean query with whole-segment and partial ranges.
+    let range = |lower| json!({"range":{"company_id":{"gte":lower}}});
+    for (filter, min_score, boost, expected) in [
+        (json!({"term":{"company_id":2}}), 1.5, 2.0, vec![]),
+        (range(1), 1.5, 2.0, vec![]),
+        (range(2), 1.5, 2.0, vec![]),
+        (range(2), 0.75, 0.5, vec!["b", "c"]),
+    ] {
+        let query = json!({"bool":{
+            "filter":filter,
+            "must":{"function_score":{"query":{"match_all":{}},"min_score":min_score,"weight":1}},
+            "boost":boost
+        }});
+        assert_selection(&app, query.clone(), &expected).await;
+        for extra in [
+            json!({}),
+            json!({"collapse":{"field":"company_id"}}),
+            json!({"aggs":{"groups":{"composite":{"sources":[{"id":{"terms":{"field":"company_id"}}}]}}}}),
+        ] {
+            let mut body = extra;
+            body["query"] = query.clone();
+            let result = request_ok(&app, Method::POST, "/docs/_search", Some(body)).await;
+            assert_eq!(result["hits"]["total"]["value"], expected.len(), "{result}");
+            let hits = result["hits"]["hits"].as_array().unwrap();
+            assert_eq!(hits.len(), expected.len(), "{result}");
+            for hit in hits {
+                assert_eq!(hit["_score"], boost, "{result}");
+            }
+            if let Some(aggs) = result.get("aggregations") {
+                assert_eq!(
+                    aggs["groups"]["buckets"].as_array().unwrap().len(),
+                    expected.len()
+                );
+            }
+        }
+        let response = request_ok(&app, Method::POST, ES, Some(json!({"query":query}))).await;
+        assert_eq!(response["deleted"], expected.len());
+        let survivors = if expected.is_empty() {
+            vec!["a", "b", "c"]
+        } else {
+            vec!["a"]
+        };
+        assert_eq!(remaining(&app).await, survivors);
+    }
     engine.shutdown().await;
 }

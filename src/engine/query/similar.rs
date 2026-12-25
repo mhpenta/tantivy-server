@@ -133,6 +133,7 @@ pub(super) fn compile(raw: &Value, ctx: CompileContext<'_>) -> Result<Box<dyn Qu
         }
     }
     terms.retain(|_, tf| *tf >= opts.min_term_freq.unwrap_or(2));
+    ctx.requires_searcher.set(true);
     Ok(apply_boost(
         Box::new(Similar {
             terms,
@@ -161,7 +162,7 @@ impl Query for Similar {
         })?;
         let mut ranked = Vec::new();
         for (term, tf) in &self.terms {
-            let df = searcher.doc_freq(term)?;
+            let df = super::live_doc_freq(searcher, term)?;
             if df == 0 || df < self.min_df || df > self.max_df {
                 continue;
             }

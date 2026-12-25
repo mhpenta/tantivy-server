@@ -50,7 +50,7 @@ impl<'a> TryFrom<&'a Value> for BoolOptions<'a> {
             groups,
             required_count: count("must") + count("filter"),
             minimum_should_match: groups.get("minimum_should_match"),
-            boost: options::boost(raw),
+            boost: options::checked_boost(raw, "bool")?,
         })
     }
 }
@@ -145,10 +145,9 @@ impl BoolOptions<'_> {
         // queries and runs batch fast-field filtering on `for_each_no_score`.
         let has_positive_inner = !must.is_empty() || (!should.is_empty() && min_should > 0);
         let has_optional_should = !should.is_empty() && min_should == 0;
-        let single_all_inner = must.len() == 1
-            && must[0].query.is::<AllQuery>()
-            && should.is_empty()
-            && must_not.is_empty();
+        // An exclusion must not change how Tantivy scores match_all in an intersection.
+        let single_all_inner =
+            must.len() == 1 && must[0].query.is::<AllQuery>() && should.is_empty();
         let can_wrap_fast_ranges = !fast_range_filters.is_empty()
             && has_positive_inner
             && !has_optional_should

@@ -143,3 +143,86 @@ async fn invalid_bulk_ids_fail_before_any_write() {
     assert_eq!(count["count"], 0);
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn bulk_validates_all_source_fields_before_writing_any_document() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    let mapping = json!({"mappings":{"properties":{
+        "n":{"type":"long"}, "nested":{"properties":{"n":{"type":"long"}}}
+    }}});
+    request_ok(&app, Method::PUT, "/mapped", Some(mapping)).await;
+    engine
+        .create_index("dynamic", Default::default())
+        .await
+        .unwrap();
+    let deep = format!(r#"{{"ignored":{}0{}}}"#, "[".repeat(130), "]".repeat(130));
+    // A bad source must invalidate the batch even if its own target is missing.
+    let mixed = r#"{"index":{"_index":"mapped"}}
+{"n":1}
+{"create":{"_index":"absent"}}
+{"n":1,"n":2}
+"#;
+    let (status, err) = send_raw(&app, Method::POST, "/_bulk", mixed).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
+    for index in ["mapped", "dynamic"] {
+        for bad in [
+            r#"{"n":33,"ignored":1e999}"#,
+            r#"{"ignored":[{"x":1e999}]}"#,
+            r#"{"n":{"ignored":"\ud800"}}"#,
+            &deep,
+            r#"{"n":1,"n":2}"#,
+            r#"{"n":1,"\u006e":2}"#,
+            r#"{"nested":[{"n":1,"n":2}]}"#,
+            r#"{"ignored":{"x":null,"x":2}}"#,
+        ] {
+            let lines = format!("{{\"index\":{{}}}}\n{{\"n\":1}}\n{{\"create\":{{}}}}\n{bad}\n");
+            let (status, err) =
+                send_raw(&app, Method::POST, &format!("/{index}/_bulk"), &lines).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{index} {bad} {err}");
+            assert!(
+                err["error"]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("bulk doc line 4"),
+                "{err}"
+            );
+        }
+        request_ok(&app, Method::POST, &format!("/{index}/_refresh"), None).await;
+        let count = request_ok(&app, Method::GET, &format!("/{index}/_count"), None).await;
+        assert_eq!(count["count"], 0);
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn numeric_keywords_use_the_same_json_spelling_in_bulk_and_put() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    let mapping = json!({"mappings":{"properties":{"k":{"type":"keyword"}}}});
+    request_ok(&app, Method::PUT, "/docs", Some(mapping)).await;
+    let source = json!({"k":[1.0,1e-8,-0.0]});
+    let data = format!("{{\"index\":{{}}}}\n{source}\n");
+    let (_, bulk) = send_raw(&app, Method::POST, "/docs/_bulk?refresh=true", &data).await;
+    assert_eq!(bulk["errors"], false, "{bulk}");
+    request_ok(
+        &app,
+        Method::PUT,
+        "/docs/_doc/put?refresh=true",
+        Some(source.clone()),
+    )
+    .await;
+    let search = json!({"aggs":{"keys":{"terms":{"field":"k"}}}});
+    let result = request_ok(&app, Method::POST, "/docs/_search", Some(search)).await;
+    let buckets = result["aggregations"]["keys"]["buckets"]
+        .as_array()
+        .unwrap();
+    assert_eq!(buckets.len(), 3, "{buckets:?}");
+    for number in source["k"].as_array().unwrap() {
+        assert!(
+            buckets.contains(&json!({"key":number.to_string(),"doc_count":2})),
+            "{buckets:?}"
+        );
+    }
+    engine.shutdown().await;
+}

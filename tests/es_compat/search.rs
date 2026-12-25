@@ -960,3 +960,42 @@ async fn nested_intervals_preserve_child_boundaries_and_filters() {
     }
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn match_all_range_threshold_is_unchanged_by_an_absent_exclusion() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    seed(&app, "docs").await;
+    let mut body = json!({"min_score":0.5,"query":{"bool":{
+        "must":{"match_all":{}},"filter":{"range":{"company_id":{"gte":2}}}
+    }}});
+    let plain = request_ok(&app, Method::POST, "/docs/_search", Some(body.clone())).await;
+    body["query"]["bool"]["must_not"] = json!({"term":{"body":"absent"}});
+    let excluded = request_ok(&app, Method::POST, "/docs/_search", Some(body)).await;
+    assert_eq!(plain["hits"]["total"]["value"], 0);
+    assert_eq!(plain["hits"], excluded["hits"]);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_bool_boosts_are_rejected_with_and_without_pruning() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    seed(&app, "docs").await;
+    for boost in [json!(-1), json!(1e100), json!("invalid")] {
+        for track in [true, false] {
+            let body = json!({"track_total_hits":track,"query":{"bool":{
+                "must":{"match":{"body":"risk"}},
+                "filter":{"range":{"company_id":{"gte":2}}},"boost":boost
+            }}});
+            let (status, error, _) =
+                send_json(&app, Method::POST, "/docs/_search", Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+            assert!(error["error"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("bool.boost"));
+        }
+    }
+    engine.shutdown().await;
+}

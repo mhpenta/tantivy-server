@@ -4,12 +4,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use tantivy::collector::Count;
-use tantivy::query::{EnableScoring, TermQuery};
-use tantivy::schema::IndexRecordOption;
+use tantivy::query::EnableScoring;
 use tantivy::{DocAddress, TantivyDocument, Term, TERMINATED};
 
 use super::{AggContext, PartialAggregation};
+use crate::engine::query::live_doc_freq;
 use crate::engine::schema::{analyze_terms, FieldKind, FieldSpec};
 use crate::engine::source_extract::{visit_source_paths, JsonLeaf};
 use crate::error::{AppError, Result};
@@ -200,13 +199,8 @@ pub(super) fn execute(raw: &Value, shards: &[AggContext<'_>]) -> Result<PartialA
             .schema
             .field_handle(&opts.field)
             .ok_or_else(|| AppError::Invalid("unmapped significant_text field".into()))?;
-        let deleted = ctx
-            .searcher
-            .segment_readers()
-            .iter()
-            .any(|s| s.num_deleted_docs() > 0);
         fg.scan(ctx, &opts, spec)?;
-        readers.push((ctx.searcher, field, deleted));
+        readers.push((ctx.searcher, field));
         background += ctx.searcher.num_docs();
     }
     let mut ranked = Vec::new();
@@ -222,13 +216,9 @@ pub(super) fn execute(raw: &Value, shards: &[AggContext<'_>]) -> Result<PartialA
             continue;
         }
         let mut bg = 0;
-        for &(searcher, field, deleted) in &readers {
+        for &(searcher, field) in &readers {
             let term = Term::from_field_text(field, &word);
-            bg += if deleted {
-                searcher.search(&TermQuery::new(term, IndexRecordOption::Basic), &Count)? as u64
-            } else {
-                searcher.doc_freq(&term)?
-            };
+            bg += live_doc_freq(searcher, &term)?;
         }
         let subset_rate = count as f64 / fg.docs as f64;
         let population_rate = bg as f64 / background as f64;

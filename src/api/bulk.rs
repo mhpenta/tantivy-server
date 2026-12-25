@@ -560,7 +560,7 @@ pub(super) fn parse_bulk_prepared(
                         builder.push_open(idx_name, target, prepared);
                     }
                     Err(err) => {
-                        serde_json::from_str::<IgnoredAny>(trimmed).map_err(|e| {
+                        crate::engine::schema::validate_document_json(trimmed).map_err(|e| {
                             AppError::Invalid(format!("bulk doc line {}: {e}", doc_i + 1))
                         })?;
                         builder.push_unresolved(idx_name, err, op, id);

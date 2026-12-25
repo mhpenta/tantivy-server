@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -5,8 +6,9 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use tantivy::index::SegmentId;
 use tantivy::query::Query;
-use tantivy::{Index, IndexReader, IndexWriter, TantivyDocument, Term};
+use tantivy::{Index, IndexReader, IndexWriter, SegmentMeta, TantivyDocument, TantivyError, Term};
 use tokio::sync::{mpsc, oneshot};
 
 mod mutations;
@@ -65,6 +67,53 @@ pub struct ForceMergeOptions {
     pub max_num_segments: Option<NonZeroUsize>,
     pub only_expunge_deletes: bool,
     pub flush: bool,
+}
+
+impl ForceMergeOptions {
+    fn merge_candidates(self, metas: &mut [SegmentMeta]) -> Vec<SegmentId> {
+        let target = self.max_num_segments.map_or(1, NonZeroUsize::get);
+        if metas.len() > target && (!self.only_expunge_deletes || self.max_num_segments.is_some()) {
+            // If expunging too, include every segment with deletions and
+            // only as many clean segments as needed to reach the cap.
+            let mut count = metas.len() - target + 1;
+            if self.only_expunge_deletes {
+                metas.sort_by_key(|m| (m.num_deleted_docs() == 0, m.num_docs()));
+                count = count.max(metas.partition_point(|m| m.num_deleted_docs() > 0));
+            } else {
+                metas.sort_by_key(|m| m.num_docs());
+            }
+            return metas[..count].iter().map(SegmentMeta::id).collect();
+        }
+        if self.only_expunge_deletes || (target == 1 && metas.len() == 1) {
+            return metas
+                .iter()
+                .filter(|m| m.num_deleted_docs() > 0)
+                .map(SegmentMeta::id)
+                .collect();
+        }
+        Vec::new()
+    }
+}
+
+// A concurrent merge may have removed the selected IDs in memory while its
+// meta.json is still being written. In Tantivy 0.27 garbage collection runs
+// on the same single-threaded segment updater as end_merge and save_metas.
+// Waiting for one queued task lets that publication finish even on slow disks.
+fn recheck_merge_selection(
+    writer: &IndexWriter,
+    selected: &[SegmentId],
+    published: Vec<SegmentMeta>,
+) -> tantivy::Result<Option<Vec<SegmentMeta>>> {
+    let selected: HashSet<_> = selected.iter().copied().collect();
+    let changed = |metas: &[SegmentMeta]| {
+        metas.iter().filter(|m| selected.contains(&m.id())).count() < selected.len()
+    };
+    if changed(&published) {
+        return Ok(Some(published));
+    }
+    writer.garbage_collect_files().wait()?;
+    let published = writer.index().searchable_segment_metas()?;
+    Ok(changed(&published).then_some(published))
 }
 
 pub enum WriteOp {
@@ -197,37 +246,20 @@ impl WriterHandle {
                 worker.commit()?;
             }
             let mut metas = worker.writer.index().searchable_segment_metas()?;
-            let to_merge: Vec<_> = if opts.only_expunge_deletes && opts.max_num_segments.is_none() {
-                metas
-                    .into_iter()
-                    .filter(|m| m.num_deleted_docs() > 0)
-                    .map(|m| m.id())
-                    .collect()
-            } else {
-                let target = opts.max_num_segments.map_or(1, NonZeroUsize::get);
-                if metas.len() > target {
-                    metas.sort_by_key(|m| m.num_docs());
-                    let merge_count = metas.len() - target + 1;
-                    metas
-                        .into_iter()
-                        .take(merge_count)
-                        .map(|m| m.id())
-                        .collect()
-                } else if opts.only_expunge_deletes
-                    || (target == 1 && metas.len() == 1 && metas[0].num_deleted_docs() > 0)
-                {
-                    metas
-                        .into_iter()
-                        .filter(|m| m.num_deleted_docs() > 0)
-                        .map(|m| m.id())
-                        .collect()
-                } else {
-                    Vec::new()
+            loop {
+                let to_merge = opts.merge_candidates(&mut metas);
+                if to_merge.is_empty() {
+                    break;
                 }
-            };
-
-            if !to_merge.is_empty() {
-                worker.writer.merge(&to_merge).wait()?;
+                match worker.writer.merge(&to_merge).wait() {
+                    Ok(_) => break,
+                    Err(err @ TantivyError::InvalidArgument(_)) => {
+                        let current = worker.writer.index().searchable_segment_metas()?;
+                        metas = recheck_merge_selection(&worker.writer, &to_merge, current)?
+                            .ok_or(err)?;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
             let _ = worker.writer.garbage_collect_files().wait()?;
             worker.reader.reload()?;
@@ -378,6 +410,51 @@ fn run_writer_loop(
 mod tests {
     use super::*;
     use tantivy::schema::{Schema, STRING};
+
+    #[test]
+    fn expunging_includes_all_dirty_segments_even_if_fewer_would_meet_the_cap() {
+        let index = Index::create_in_ram(Schema::builder().build());
+        let segment = |size| index.new_segment_meta(SegmentId::generate_random(), size);
+        let mut metas = [
+            segment(1),
+            segment(10).with_delete_meta(1, 1),
+            segment(20).with_delete_meta(1, 1),
+            segment(30).with_delete_meta(1, 1),
+        ];
+        let dirty: Vec<_> = metas[1..].iter().map(SegmentMeta::id).collect();
+        let opts = ForceMergeOptions {
+            only_expunge_deletes: true,
+            max_num_segments: NonZeroUsize::new(3),
+            ..Default::default()
+        };
+        assert_eq!(opts.merge_candidates(&mut metas), dirty);
+    }
+
+    #[test]
+    fn merge_conflicts_wait_for_publication_and_require_changed_ids() -> tantivy::Result<()> {
+        let mut schema = Schema::builder();
+        let id = schema.add_text_field("id", STRING);
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_with_num_threads(1, 20_000_000)?;
+        for value in ["first", "second"] {
+            writer.add_document(tantivy::doc!(id => value))?;
+            writer.commit()?;
+        }
+        let ids = index.searchable_segment_ids()?;
+        let old = index.searchable_segment_metas()?;
+        assert_eq!(ids.len(), 2);
+        // A real invalid request must not trigger another merge attempt.
+        assert!(recheck_merge_selection(&writer, &ids, old.clone())?.is_none());
+
+        // Feed in the snapshot a concurrent reader could have seen before
+        // the atomic rename, without relying on a particular filesystem delay.
+        let merged = writer.merge(&ids).wait()?.unwrap();
+        let fresh = recheck_merge_selection(&writer, &ids, old)?.unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].id(), merged.id());
+        assert_eq!(fresh[0].num_docs(), 2);
+        Ok(())
+    }
 
     #[test]
     fn refresh_param_defaults_only_when_missing_or_blank() {

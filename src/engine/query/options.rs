@@ -8,7 +8,7 @@ use tantivy::Score;
 use crate::engine::schema::{normalize_analyzer_name, Analyzer};
 use crate::error::{AppError, Result};
 
-fn checked_boost(raw: &Value, clause: &str) -> Result<Option<Score>> {
+pub(super) fn checked_boost(raw: &Value, clause: &str) -> Result<Option<Score>> {
     match raw.get("boost") {
         None | Some(Value::Null) => Ok(None),
         Some(value) => boost_value(value, clause).map(Some),

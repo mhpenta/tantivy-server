@@ -491,7 +491,8 @@ impl Weight for FunctionScoreWeight {
             boost_mode: self.boost_mode,
             max_boost: self.max_boost,
             min_score: self.min_score,
-            boost: self.boost * (boost as f64),
+            boost: self.boost,
+            outer_boost: boost,
             runtime_error: Arc::clone(&self.runtime_error),
             current_doc: TERMINATED,
             current_score: 0.0,
@@ -519,6 +520,7 @@ struct FunctionScoreScorer {
     max_boost: Option<f64>,
     min_score: Option<f64>,
     boost: f64,
+    outer_boost: Score,
     runtime_error: Arc<OnceLock<RuntimeQueryError>>,
     current_doc: DocId,
     current_score: Score,
@@ -536,7 +538,7 @@ impl FunctionScoreScorer {
             match self.eval_doc(doc, base_score) {
                 Ok(Some(final_score)) => {
                     self.current_doc = doc;
-                    self.current_score = final_score as Score;
+                    self.current_score = final_score;
                     return;
                 }
                 Ok(None) => {
@@ -554,7 +556,7 @@ impl FunctionScoreScorer {
         self.current_score = 0.0;
     }
 
-    fn eval_doc(&mut self, doc: DocId, base_score: f64) -> ScoreResult<Option<f64>> {
+    fn eval_doc(&mut self, doc: DocId, base_score: f64) -> ScoreResult<Option<Score>> {
         let mut final_score = match self.combine_functions(doc)? {
             None => base_score,
             Some(mut score) => {
@@ -576,7 +578,13 @@ impl FunctionScoreScorer {
                 return Ok(None);
             }
         }
-        Ok(Some(final_score))
+        // Only this function's own boost participates in its min_score.
+        // Scale the accepted score before narrowing it to Tantivy's f32.
+        let score = (final_score * f64::from(self.outer_boost)) as Score;
+        if !score.is_finite() {
+            return Err(ScoreError::NonFinite);
+        }
+        Ok(Some(score))
     }
 
     // Keep the absence of a matching function distinct from a score of zero.

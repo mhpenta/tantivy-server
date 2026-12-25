@@ -432,9 +432,9 @@ impl WriterHandle {
                 worker.commit()?;
             }
             let searcher = worker.reader.searcher();
-            // Tantivy disables scoring when applying a delete. Freeze scored
-            // and capped selections by ID while this writer owns the queue.
-            let (target, count) = if scoring || max_docs.is_some() {
+            // Direct deletes have only a schema. Resolve reader-dependent,
+            // scored and capped selections while this writer owns the queue.
+            let (target, count) = if compiled.requires_searcher || scoring || max_docs.is_some() {
                 compiled.execute(|query| select_delete_ids(&searcher, query, scoring, max_docs))?
             } else {
                 let count = compiled.execute(|query| Ok(searcher.search(query, &Count)?))?;

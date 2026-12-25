@@ -132,6 +132,22 @@ impl TimeZone {
         Some(self.local_naive_to_utc_ms(ndt))
     }
 
+    /// Keep the original occurrence of a repeated wall time when possible.
+    /// Crossing a transition can invalidate that offset, including in a DST gap.
+    pub(super) fn local_ms_preferring_offset(
+        &self,
+        ndt: NaiveDateTime,
+        preferred: FixedOffset,
+    ) -> i64 {
+        let candidate =
+            ndt.and_utc().timestamp_millis() - i64::from(preferred.local_minus_utc()) * 1000;
+        if self.offset_at_secs(candidate.div_euclid(1000)) == preferred {
+            candidate
+        } else {
+            self.local_naive_to_utc_ms(ndt)
+        }
+    }
+
     pub fn local_naive_to_utc_ms(&self, ndt: NaiveDateTime) -> i64 {
         let wall = ndt.and_utc();
         let offset = |secs| i64::from(self.offset_at_secs(secs).local_minus_utc());

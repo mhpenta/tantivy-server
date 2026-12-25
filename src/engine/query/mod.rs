@@ -17,7 +17,7 @@ pub mod seek_union;
 mod similar;
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
@@ -27,7 +27,7 @@ use tantivy::query::{
     Query, RegexQuery, TermQuery, TermSetQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
-use tantivy::{DateTime, Index, Score, Term};
+use tantivy::{DateTime, Index, Score, Searcher, Term};
 
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::query::clause::single_entry;
@@ -150,6 +150,7 @@ pub enum RuntimeQueryError {
 #[derive(Clone, Copy)]
 pub(crate) struct CompileContext<'a> {
     pub(crate) now_ms: i64,
+    requires_searcher: &'a Cell<bool>,
     names: Option<&'a RefCell<named::NamedQueries>>,
     pub(crate) schema: &'a CompiledSchema,
     pub(crate) index: &'a Index,
@@ -189,6 +190,8 @@ struct ClauseContext {
 
 pub struct CompiledQuery {
     pub(super) now_ms: i64,
+    // Reader-dependent rewrites cannot run in Tantivy's schema-only delete path.
+    pub(super) requires_searcher: bool,
     names: named::NamedQueries,
     pub query: Box<dyn Query>,
     pub highlight: HighlightSpec,
@@ -199,6 +202,7 @@ impl CompiledQuery {
     pub(super) fn match_all(now_ms: i64) -> Self {
         Self {
             now_ms,
+            requires_searcher: false,
             names: Default::default(),
             query: Box::new(tantivy::query::AllQuery),
             highlight: Default::default(),
@@ -263,6 +267,7 @@ pub(super) fn compile_query(
     now_ms: i64,
 ) -> Result<CompiledQuery> {
     let names = RefCell::default();
+    let requires_searcher = Cell::new(false);
     let mut highlight = HighlightSpec::default();
     let runtime_error = Arc::new(OnceLock::new());
     let query = compile_clause(
@@ -271,6 +276,7 @@ pub(super) fn compile_query(
         &mut highlight,
         CompileContext {
             now_ms,
+            requires_searcher: &requires_searcher,
             schema,
             index,
             runtime_error: &runtime_error,
@@ -280,11 +286,29 @@ pub(super) fn compile_query(
     )?;
     Ok(CompiledQuery {
         now_ms,
+        requires_searcher: requires_searcher.get(),
         names: names.into_inner(),
         query,
         highlight,
         runtime_error,
     })
+}
+
+/// Term selection and background counts use the same live population.
+/// Only segments with deletions need to read postings.
+pub(super) fn live_doc_freq(searcher: &Searcher, term: &Term) -> tantivy::Result<u64> {
+    let mut total = 0;
+    for segment in searcher.segment_readers() {
+        let index = segment.inverted_index(term.field())?;
+        let freq = match segment.alive_bitset() {
+            None => index.doc_freq(term)?,
+            Some(alive) => index
+                .read_postings(term, IndexRecordOption::Basic)?
+                .map_or(0, |postings| postings.doc_freq_given_deletes(alive)),
+        };
+        total += u64::from(freq);
+    }
+    Ok(total)
 }
 
 fn compile_clause(

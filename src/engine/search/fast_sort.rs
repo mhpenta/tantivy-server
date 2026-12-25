@@ -603,12 +603,12 @@ where
                 col.values.get_vals(chunk, &mut self.vals[..n]);
                 if let Some(lc) = self.local_cutoff {
                     if self.desc {
-                        for i in 0..n {
-                            let u = self.vals[i].to_u64();
+                        for (&doc, &value) in chunk.iter().zip(&self.vals) {
+                            let u = value.to_u64();
                             if u < lc {
                                 continue;
                             }
-                            if self.heap.push(RawEntry::present(u, chunk[i])) {
+                            if self.heap.push(RawEntry::present(u, doc)) {
                                 if let Some(worst) = self.heap.full_present_worst() {
                                     if worst > lc {
                                         self.local_cutoff = Some(worst);
@@ -618,12 +618,12 @@ where
                             }
                         }
                     } else {
-                        for i in 0..n {
-                            let u = self.vals[i].to_u64();
+                        for (&doc, &value) in chunk.iter().zip(&self.vals) {
+                            let u = value.to_u64();
                             if u > lc {
                                 continue;
                             }
-                            if self.heap.push(RawEntry::present(u, chunk[i])) {
+                            if self.heap.push(RawEntry::present(u, doc)) {
                                 if let Some(worst) = self.heap.full_present_worst() {
                                     if worst < lc {
                                         self.local_cutoff = Some(worst);
@@ -634,9 +634,9 @@ where
                         }
                     }
                 } else {
-                    for i in 0..n {
-                        let u = self.vals[i].to_u64();
-                        if self.heap.push(RawEntry::present(u, chunk[i])) {
+                    for (&doc, &value) in chunk.iter().zip(&self.vals) {
+                        let u = value.to_u64();
+                        if self.heap.push(RawEntry::present(u, doc)) {
                             if let Some(worst) = self.heap.full_present_worst() {
                                 self.local_cutoff = Some(worst);
                                 self.global.publish(worst);
@@ -650,8 +650,8 @@ where
                 let n = chunk.len();
                 self.opt_vals[..n].fill(None);
                 col.first_vals(chunk, &mut self.opt_vals[..n]);
-                for i in 0..n {
-                    let entry = match self.opt_vals[i] {
+                for (&doc, &value) in chunk.iter().zip(&self.opt_vals) {
+                    let entry = match value {
                         Some(v) => {
                             let u = v.to_u64();
                             if let Some(lc) = self.local_cutoff {
@@ -661,13 +661,13 @@ where
                                     continue;
                                 }
                             }
-                            RawEntry::present(u, chunk[i])
+                            RawEntry::present(u, doc)
                         }
                         None => {
                             if self.global.can_prune && self.local_cutoff.is_some() {
                                 continue;
                             }
-                            RawEntry::missing(chunk[i])
+                            RawEntry::missing(doc)
                         }
                     };
                     if self.heap.push(entry) {

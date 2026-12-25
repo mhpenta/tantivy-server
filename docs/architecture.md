@@ -31,7 +31,7 @@ Aliases represent index membership only. Creating an alias with a filter or anot
 
 Both `POST /{index}/_delete_by_query` and `POST /v1/indexes/{index}/delete_by_query` require a query. To delete at most one matching document, send `{"query":{"term":{"company_id":42}},"max_docs":1}`. The limit must be a positive integer. It can appear in the body or the URL. Conflicting values and unsupported request options return HTTP 400.
 
-The writer commits pending changes before selecting matches. For a capped or score-dependent delete, it collects the matching IDs in index scan order, checks for scoring errors, and queues a single deletion targeting those IDs. The reported count comes from that selection. Memory use grows with the selected IDs. Ordinary uncapped queries that do not need scores use Tantivy's direct query deletion.
+The writer commits pending changes before selecting matches. For a capped delete, a score-dependent query or a query containing `more_like_this`, it collects matching IDs in index scan order from one reader, checks for errors and queues a single deletion targeting those IDs. The reported count comes from that selection. Memory use grows with the selected IDs. Other uncapped queries use Tantivy's direct query deletion.
 
 ## Writes and visibility
 
@@ -39,17 +39,24 @@ Each open index owns a writer thread. It serializes mutations and tracks pending
 
 Document and bulk writes default to waiting for a commit and reader reload. With `refresh=true` or `refresh=wait_for`, concurrent requests can share a commit during `writer.group_commit_window_ms`. With `refresh=false`, requests can return before the changes are searchable. The writer commits pending changes periodically according to `writer.commit_interval_ms`.
 
+The Elasticsearch-compatible `_bulk` route validates the full JSON source of each `index` and `create` action, including unmapped fields. A duplicate key within an object, a number outside the JSON reader’s range or excessive nesting rejects the batch with HTTP 400 before any writes. Mapping errors remain per-item failures.
+
 ## Indexing and query execution
 
 The schema stores `_id` as an exact, sortable string and `_source` as JSON. A multi-field mapping can index a single source value as both analyzed text and an exact keyword, such as `category` and `category.keyword`.
 
-An index can optionally declare `settings.index.sort` (or flat `index.sort.field` / `index.sort.order`) with a single `long`, `date`, `double`, or `boolean` field that has doc values enabled. Tantivy sorts segments by that field at index and merge time. When a query sorts by that same field with `track_total_hits: false` and no scoring, the fast numeric sort collector stops scanning each segment once it collects `from + size` live hits.
+An index can declare `settings.index.sort` (or flat `index.sort.field` and `index.sort.order`) on one explicitly mapped `long`, `date`, `double` or `keyword` field with doc values. Tantivy sorts segments by that field at index and merge time. Boolean fields are unsupported.
+
+For a single `long` or `date` sort matching the index field and direction, the collector can stop after `from + size` live matches per segment. This requires `track_total_hits: false`, no scoring, no `search_after` and no aggregation that needs the remaining matches. Each document must have at most one value. When values are missing, the request must place them first for ascending order or last for descending order.
+
+A `bool.boost` must be finite and nonnegative. A nested `function_score` checks its own `min_score` before the enclosing Boolean boost scales the score. Search, count, aggregations and delete by query use the same rule.
 
 When a single-index search requests both hits (`size > 0`) and aggregations without `collapse` or `post_filter`, the engine composes the hits collector with fast-batch and native aggregation collectors in a single postings traversal. A Tantivy `Warmer` pre-warms numeric and date fast-field columns on newly committed or merged segments before publication and garbage-collects cache entries by live `SearcherGeneration`.
 
 ### Segment compaction and storage inspection
 
-- `POST /{index}/_forcemerge` and `POST /_forcemerge` accept `max_num_segments` (positive integer, default `1`), `only_expunge_deletes` (default `false`), and `flush` (default `true`). The route is exempt from the default HTTP request timeout. Explicit closed index targets return HTTP 400; wildcard and global targets skip closed indexes.
+- `POST /{index}/_forcemerge` and `POST /_forcemerge` accept `max_num_segments` (positive integer), `only_expunge_deletes` (default `false`) and `flush` (default `true`). By default the writer merges down to one segment. With `only_expunge_deletes=true`, it rewrites every segment containing deleted documents. If you also specify `max_num_segments`, it includes the smallest clean segments needed to meet that cap. The final segment count can be below the cap.
+- Force merge is exempt from the default HTTP request timeout. Explicit closed index targets return HTTP 400. Wildcard and global targets skip closed indexes.
 - `GET` or `POST` to `/{index}/_disk_usage` or `/_disk_usage` inspects Tantivy's `Searcher::space_usage()` and returns total `store_size_in_bytes`, `num_docs`, `deleted_docs`, `segments`, per-component bytes (`store`, `postings`, `positions`, `termdict`, `fast_fields`, `fieldnorms`, `deletes`), and per-field totals. `GET /_stats` and `GET /{index}/_stats` also report live `docs.deleted` and `segments.count`.
 
 The query compiler resolves fields against each index's schema. The custom `intervals` query uses token positions for ordered phrases and proximity matches. Highlighting reads the original text before source filtering, so a response can include a highlighted passage while omitting the full text from `_source`.
@@ -137,7 +144,7 @@ Use `significant_text` as a top-level aggregation on one indexed text field. It 
 
 `more_like_this` accepts 1–4 distinct indexed text fields and free text in `like`. Supply one string or up to 16 passages. Optional `unlike` removes analyzed terms from consideration. Use `bool.must_not` to exclude the original issuer or document. A short excerpt often needs `min_term_freq: 1`, since the default requires a term to appear twice in the input.
 
-Terms are selected per index by input frequency times inverse document frequency. The selected terms use normal search scoring. Results can differ from Elasticsearch in ranking and ties. `min_doc_freq` defaults to 5, `max_query_terms` to 25 and `minimum_should_match` to 30% with at least one term required. The query also supports `max_doc_freq`, `min_word_length`, `max_word_length`, `stop_words`, `boost` and `_name`. Input limits are 64 KiB of passages and stop words combined, 1,024 stop words, 4,096 candidate terms and 128 selected terms. Supply the passage text directly. Document references and inline document objects are unsupported.
+Terms are selected per index by input frequency times inverse document frequency. Only live documents count toward frequency thresholds and term selection, even before a merge removes deleted postings. The selected terms use normal search scoring. Results can differ from Elasticsearch in ranking and ties. `min_doc_freq` defaults to 5, `max_query_terms` to 25 and `minimum_should_match` to 30% with at least one term required. The query also supports `max_doc_freq`, `min_word_length`, `max_word_length`, `stop_words`, `boost` and `_name`. Input limits are 64 KiB of passages and stop words combined, 1,024 stop words, 4,096 candidate terms and 128 selected terms. Supply the passage text directly. Document references and inline document objects are unsupported.
 
 ### Grouped passages and positional queries
 
@@ -218,7 +225,7 @@ Unknown options, unsupported `format`, `time_zone` or `relation`, null bounds an
 
 Date ranges accept `now` or an explicit date followed by `||`. Each search resolves `now` once for all indexes, clauses and aggregation filters. For example, `gte: now-12M/M` and `lt: now/M` select the previous 12 complete UTC months. The units are `y`, `M`, `w`, `d`, `h` (also `H`), `m` and `s`. Use `+` or `-` for offsets and `/` to round to a single unit. Weeks start on Monday. Month and year shifts clamp to the last valid day.
 
-A date-only anchor starts at midnight. For example, `2024-02-29||+1y` resolves to midnight on February 28, 2025. Add `/d` to address the entire day. Rounding selects the first millisecond for `gte` and `lt`, and the last for `gt` and `lte`. Calendar histogram extended bounds and `date_range` aggregation bounds also accept date math in the aggregation time zone.
+A date-only anchor starts at midnight. For example, `2024-02-29||+1y` resolves to midnight on February 28, 2025. Add `/d` to address the entire day. Rounding selects the first millisecond for `gte` and `lt`, and the last for `gt` and `lte`. Calendar histogram extended bounds and `date_range` aggregation bounds also accept date math in the aggregation time zone. During a daylight saving transition that repeats an hour, rounding to an hour, minute or second keeps the original offset when valid. For example, in `America/New_York`, `2024-11-03T01:20:00-05:00||/h` rounds to `01:00-05:00`. Hourly histograms give the two occurrences separate buckets.
 
 This example searches filings submitted in 2024. It compares two overlapping topics within passages mentioning liquid cooling and lists each issuer by the calendar quarter when the filing arrived. A filing may discuss an earlier fiscal period.
 

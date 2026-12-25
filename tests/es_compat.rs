@@ -3438,3 +3438,68 @@ async fn forcemerge_disk_usage_and_stats_track_segments_and_deletes() {
 
 #[path = "es_compat/research.rs"]
 mod research;
+
+#[tokio::test]
+async fn forcemerge_with_a_segment_cap_also_expunges_large_segments() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    let mapping = json!({"mappings":{"properties":{"n":{"type":"long"}}}});
+    request_ok(&app, Method::PUT, "/docs", Some(mapping)).await;
+    for (batch, size) in [10, 2, 1].into_iter().enumerate() {
+        let mut data = String::new();
+        for n in 0..size {
+            let action = json!({"index":{"_id":format!("{batch}-{n}")}});
+            data += &format!("{action}\n{}\n", json!({"n":n}));
+        }
+        let (_, bulk) = send_raw(&app, Method::POST, "/docs/_bulk?refresh=true", &data).await;
+        assert_eq!(bulk["errors"], false, "{bulk}");
+    }
+    request_ok(&app, Method::DELETE, "/docs/_doc/0-0?refresh=true", None).await;
+    let before = request_ok(&app, Method::GET, "/docs/_stats", None).await;
+    assert_eq!(before["_all"]["primaries"]["segments"]["count"], 3);
+    assert_eq!(before["_all"]["primaries"]["docs"]["deleted"], 1);
+    request_ok(
+        &app,
+        Method::POST,
+        "/docs/_forcemerge?max_num_segments=2&only_expunge_deletes=true",
+        None,
+    )
+    .await;
+    let after = request_ok(&app, Method::GET, "/docs/_stats", None).await;
+    let primaries = &after["_all"]["primaries"];
+    assert_eq!(primaries["segments"]["count"], 2);
+    assert_eq!(primaries["docs"]["count"], 12);
+    assert_eq!(primaries["docs"]["deleted"], 0);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn forcemerge_rechecks_segments_during_background_compaction() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    let mapping = json!({"mappings":{"properties":{"body":{"type":"text"}}}});
+    request_ok(&app, Method::PUT, "/docs", Some(mapping)).await;
+    // The eighth commit can start an automatic merge as we request our own.
+    for i in 1..=8 {
+        request_ok(
+            &app,
+            Method::PUT,
+            &format!("/docs/_doc/{i}?refresh=true"),
+            Some(json!({"body":format!("term {i}")})),
+        )
+        .await;
+    }
+    request_ok(
+        &app,
+        Method::POST,
+        "/docs/_forcemerge?max_num_segments=1",
+        None,
+    )
+    .await;
+    let stats = request_ok(&app, Method::GET, "/docs/_stats", None).await;
+    assert_eq!(stats["_all"]["primaries"]["segments"]["count"], 1);
+    assert_eq!(stats["_all"]["primaries"]["docs"]["count"], 8);
+    let count = request_ok(&app, Method::GET, "/docs/_count", None).await;
+    assert_eq!(count["count"], 8);
+    engine.shutdown().await;
+}
