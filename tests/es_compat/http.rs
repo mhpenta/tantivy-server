@@ -1,6 +1,30 @@
 use super::*;
 
 #[tokio::test]
+async fn malformed_query_parameters_return_es_json_errors() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+    for path in [
+        "/_search?size=bad",
+        "/docs/_search?from=bad",
+        "/_search/scroll?scroll_id=a&scroll_id=b",
+        "/_count?q=a&q=b",
+        "/docs/_count?q=a&q=b",
+        "/_msearch?max_concurrent_searches=bad",
+        "/docs/_msearch?max_concurrent_searches=bad",
+        "/docs/_doc/1?refresh=true&refresh=false",
+        "/docs/_bulk?refresh=true&refresh=false",
+    ] {
+        let (status, err, headers) = send_json(&app, Method::POST, path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {err}");
+        assert_eq!(headers["content-type"], "application/json", "{path}");
+        assert_eq!(err["status"], 400, "{path}");
+        assert_eq!(err["error"]["type"], "parsing_exception", "{path}: {err}");
+    }
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn typed_request_bodies_preserve_json_errors_and_scroll_boundaries() {
     let tmp = TempDir::new().unwrap();
     let (app, engine) = test_app(&tmp);

@@ -1,6 +1,42 @@
 use super::*;
 
 #[tokio::test]
+async fn invalid_bulk_index_rejects_the_batch_before_any_write() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    engine
+        .create_index("docs", Default::default())
+        .await
+        .unwrap();
+    let index = engine.get_index("docs").await.unwrap();
+
+    let first = json!({"index": {"_index": "docs", "_id": "first"}});
+    for path in ["/docs/_bulk", "/_bulk"] {
+        for invalid in [
+            json!(7),
+            json!(1.5),
+            json!(true),
+            Value::Null,
+            json!([]),
+            json!({}),
+        ] {
+            let second = json!({"index": {"_index": invalid, "_id": "second"}});
+            let data = format!("{first}\n{{}}\n{second}\n{{}}\n");
+            let (status, err) = send_raw(&app, Method::POST, path, &data).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {invalid}: {err}");
+            assert_eq!(err["error"]["type"], "parsing_exception");
+            let reason = err["error"]["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("line 3") && reason.contains("_index"),
+                "{err}"
+            );
+        }
+    }
+    assert_eq!(index.count(None).await.unwrap(), 0);
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn bulk_accepts_payloads_larger_than_axum_2mb_default_limit() {
     let tmp = TempDir::new().unwrap();
     let (app, engine) = test_app(&tmp);

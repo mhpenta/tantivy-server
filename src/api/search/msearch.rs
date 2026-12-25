@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::time::Instant;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use futures_util::{stream, StreamExt};
@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{merge_search_body, EsSearchResponse};
-use crate::api::{json::QueryValue, SharedState};
+use crate::api::{
+    json::{EsQuery, QueryValue},
+    SharedState,
+};
 use crate::engine::IndexSelection;
 use crate::error::{AppError, Result};
 
@@ -28,7 +31,7 @@ pub(in crate::api) struct Params {
 
 pub(in crate::api) async fn all(
     State(state): State<SharedState>,
-    Query(params): Query<Params>,
+    EsQuery(params): EsQuery<Params>,
     body: Bytes,
 ) -> Result<Response> {
     batch(state, IndexSelection::All, params, body).await
@@ -36,7 +39,7 @@ pub(in crate::api) async fn all(
 pub(in crate::api) async fn indexed(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-    Query(params): Query<Params>,
+    EsQuery(params): EsQuery<Params>,
     body: Bytes,
 ) -> Result<Response> {
     let names = targets(&Value::String(index))?;

@@ -39,6 +39,8 @@ Each open index owns a writer thread. It serializes mutations and tracks pending
 
 Document and bulk writes default to waiting for a commit and reader reload. With `refresh=true` or `refresh=wait_for`, concurrent requests can share a commit during `writer.group_commit_window_ms`. With `refresh=false`, requests can return before the changes are searchable. The writer commits pending changes periodically according to `writer.commit_interval_ms`.
 
+On `/{index}/_bulk`, an action inherits the URL target only when it omits `_index`. On `/_bulk`, every action must supply `_index`. Both routes reject the entire batch with HTTP 400 before any writes if a supplied `_index` is `null` or any other non-string value.
+
 The Elasticsearch-compatible `_bulk` route validates the full JSON source of each `index` and `create` action, including unmapped fields. A duplicate key within an object, a number outside the JSON reader’s range or excessive nesting rejects the batch with HTTP 400 before any writes. Mapping errors remain per-item failures.
 
 Both `_update` and bulk `update` actions require a `doc` field. Omit `doc_as_upsert` for the default of `false`, or pass a JSON boolean. Explicit `null` is invalid. An invalid flag rejects the entire bulk request before any writes.

@@ -2,7 +2,7 @@ use std::num::NonZeroU64;
 use std::time::Instant;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -59,7 +59,7 @@ fn created_response(write: WriteResult) -> (StatusCode, Json<EsWriteResponse>) {
 pub async fn create_auto_id(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-    Query(q): Query<RefreshQuery>,
+    EsQuery(q): EsQuery<RefreshQuery>,
     Json(source): Json<Value>,
 ) -> Result<(StatusCode, Json<EsWriteResponse>)> {
     let id = Uuid::new_v4().to_string();
@@ -75,7 +75,7 @@ pub async fn create_auto_id(
 pub async fn put_document(
     State(state): State<SharedState>,
     Path((index, id)): Path<(String, String)>,
-    Query(q): Query<RefreshQuery>,
+    EsQuery(q): EsQuery<RefreshQuery>,
     Json(source): Json<Value>,
 ) -> Result<(StatusCode, Json<EsWriteResponse>)> {
     let refresh = q.policy()?;
@@ -95,7 +95,7 @@ pub async fn put_document(
 pub async fn create_document(
     State(state): State<SharedState>,
     Path((index, id)): Path<(String, String)>,
-    Query(q): Query<RefreshQuery>,
+    EsQuery(q): EsQuery<RefreshQuery>,
     Json(source): Json<Value>,
 ) -> Result<(StatusCode, Json<EsWriteResponse>)> {
     let refresh = q.policy()?;
@@ -129,7 +129,7 @@ pub async fn get_document(
 pub async fn delete_document(
     State(state): State<SharedState>,
     Path((index, id)): Path<(String, String)>,
-    Query(q): Query<RefreshQuery>,
+    EsQuery(q): EsQuery<RefreshQuery>,
 ) -> Result<(StatusCode, Json<EsWriteResponse>)> {
     let refresh = q.policy()?;
     let write = state
@@ -155,7 +155,7 @@ pub(super) struct UpdateRequest {
 pub async fn update_document(
     State(state): State<SharedState>,
     Path((index, id)): Path<(String, String)>,
-    Query(q): Query<RefreshQuery>,
+    EsQuery(q): EsQuery<RefreshQuery>,
     EsJson(body): EsJson<UpdateRequest>,
 ) -> Result<Json<EsWriteResponse>> {
     let refresh = q.policy()?;
@@ -177,7 +177,7 @@ pub async fn update_document(
 
 pub async fn bulk_all(
     State(state): State<SharedState>,
-    Query(q): Query<RefreshQuery>,
+    EsQuery(q): EsQuery<RefreshQuery>,
     body: Bytes,
 ) -> Result<Json<EsBulkResponse>> {
     execute_bulk(state, None, q.policy()?, body).await
@@ -186,7 +186,7 @@ pub async fn bulk_all(
 pub async fn bulk_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-    Query(q): Query<RefreshQuery>,
+    EsQuery(q): EsQuery<RefreshQuery>,
     body: Bytes,
 ) -> Result<Json<EsBulkResponse>> {
     execute_bulk(state, Some(index), q.policy()?, body).await

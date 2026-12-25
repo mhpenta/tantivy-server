@@ -1,4 +1,4 @@
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -7,7 +7,7 @@ pub(super) mod msearch;
 mod response;
 use response::EsSearchResponse;
 
-use super::json::{DefaultJson, QueryValue, SearchBody};
+use super::json::{DefaultJson, EsQuery, QueryValue, SearchBody};
 use crate::api::{index_selection, split_index_names, SharedState};
 use crate::engine::{
     schema::parse_es_duration, IndexSelection, ScrollAccess, ScrollSelection, SearchRequest,
@@ -37,7 +37,7 @@ pub struct ScrollBody {
 pub async fn search_all(
     State(state): State<SharedState>,
     Extension(access): Extension<ScrollAccess>,
-    Query(params): Query<SearchQueryParams>,
+    EsQuery(params): EsQuery<SearchQueryParams>,
     DefaultJson(SearchBody(body)): DefaultJson<SearchBody>,
 ) -> Result<Json<EsSearchResponse>> {
     let req = merge_search_body(params, body)?;
@@ -53,7 +53,7 @@ pub async fn search_index(
     State(state): State<SharedState>,
     Extension(access): Extension<ScrollAccess>,
     Path(index): Path<String>,
-    Query(params): Query<SearchQueryParams>,
+    EsQuery(params): EsQuery<SearchQueryParams>,
     DefaultJson(SearchBody(body)): DefaultJson<SearchBody>,
 ) -> Result<Json<EsSearchResponse>> {
     let names = split_index_names(&index)?;
@@ -73,7 +73,7 @@ pub(super) struct ScrollQueryParams {
 pub async fn continue_scroll(
     State(state): State<SharedState>,
     Extension(access): Extension<ScrollAccess>,
-    Query(params): Query<ScrollQueryParams>,
+    EsQuery(params): EsQuery<ScrollQueryParams>,
     DefaultJson(body): DefaultJson<ScrollBody>,
 ) -> Result<Json<EsSearchResponse>> {
     let id = params.scroll_id.or(body.scroll_id);
@@ -180,7 +180,7 @@ pub(super) fn query_string(q: String) -> Value {
 
 pub async fn count_all(
     State(state): State<SharedState>,
-    Query(params): Query<CountQueryParams>,
+    EsQuery(params): EsQuery<CountQueryParams>,
     DefaultJson(body): DefaultJson<CountRequest>,
 ) -> Result<Json<Value>> {
     execute_count(state, IndexSelection::All, params, body).await
@@ -189,7 +189,7 @@ pub async fn count_all(
 pub async fn count_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-    Query(params): Query<CountQueryParams>,
+    EsQuery(params): EsQuery<CountQueryParams>,
     DefaultJson(body): DefaultJson<CountRequest>,
 ) -> Result<Json<Value>> {
     let names = split_index_names(&index)?;

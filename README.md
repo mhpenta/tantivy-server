@@ -50,7 +50,7 @@ Define mappings for fields you want to search or aggregate by value. Unmapped fi
 
 ## Configuration
 
-[config.example.yaml](config.example.yaml) documents the full YAML schema and defaults. Common environment overrides:
+[config.example.yaml](config.example.yaml) documents the full YAML schema and defaults. Unset environment variables leave those settings unchanged. If a text override contains invalid Unicode, startup fails with an error naming the variable. Data and TLS paths accept native filesystem paths.
 
 | Variable | Setting |
 |---|---|

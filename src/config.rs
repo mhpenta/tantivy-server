@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -80,18 +81,22 @@ fn default_cache_dir() -> PathBuf {
     PathBuf::from("./data/acme")
 }
 
+// An absent override keeps the configured value. Invalid text must fail
+// startup without including its contents in the error (it may be a key).
+fn env_text(get: &impl Fn(&str) -> Option<OsString>, name: &str) -> Result<Option<String>> {
+    get(name)
+        .map(|v| {
+            v.into_string()
+                .map_err(|_| AppError::Invalid(format!("invalid {name}: expected Unicode text")))
+        })
+        .transpose()
+}
+
 impl TlsConfig {
     // Apply environment values before validation so a deployment can supply
     // just the mode in YAML. Never carry settings across a mode change.
-    fn apply_env(&mut self, get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<()> {
-        let text = |name: &str| {
-            get(name)
-                .map(|v| {
-                    v.into_string()
-                        .map_err(|_| AppError::Invalid(format!("invalid {name}")))
-                })
-                .transpose()
-        };
+    fn apply_env(&mut self, get: impl Fn(&str) -> Option<OsString>) -> Result<()> {
+        let text = |name: &str| env_text(&get, name);
         if let Some(mode) = text("TANTIVY_SERVER_TLS_MODE")? {
             match mode.as_str() {
                 "off" => *self = Self::Off,
@@ -439,7 +444,7 @@ impl Config {
             Config::default()
         };
 
-        cfg.apply_env_overrides()?;
+        cfg.apply_env_overrides(|name| std::env::var_os(name))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -473,38 +478,39 @@ impl Config {
         })
     }
 
-    fn apply_env_overrides(&mut self) -> Result<()> {
-        self.tls.apply_env(|name| std::env::var_os(name))?;
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_HOST") {
+    fn apply_env_overrides(&mut self, get: impl Fn(&str) -> Option<OsString>) -> Result<()> {
+        self.tls.apply_env(&get)?;
+        let text = |name: &str| env_text(&get, name);
+        if let Some(v) = text("TANTIVY_SERVER_HOST")? {
             self.server.host = v;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_PORT") {
+        if let Some(v) = text("TANTIVY_SERVER_PORT")? {
             self.server.port = v
                 .parse()
                 .map_err(|_| AppError::Invalid(format!("invalid TANTIVY_SERVER_PORT: {v}")))?;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_REQUEST_TIMEOUT_SECS") {
+        if let Some(v) = text("TANTIVY_SERVER_REQUEST_TIMEOUT_SECS")? {
             self.server.request_timeout_secs = v.parse().map_err(|_| {
                 AppError::Invalid(format!("invalid TANTIVY_SERVER_REQUEST_TIMEOUT_SECS: {v}"))
             })?;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_REQUESTS_PER_SECOND") {
+        if let Some(v) = text("TANTIVY_SERVER_REQUESTS_PER_SECOND")? {
             self.server.requests_per_second = v.parse().map_err(|_| {
                 AppError::Invalid("invalid TANTIVY_SERVER_REQUESTS_PER_SECOND".into())
             })?;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_MAX_CONCURRENT_REQUESTS") {
+        if let Some(v) = text("TANTIVY_SERVER_MAX_CONCURRENT_REQUESTS")? {
             self.server.max_concurrent_requests = v.parse().map_err(|_| {
                 AppError::Invalid("invalid TANTIVY_SERVER_MAX_CONCURRENT_REQUESTS".into())
             })?;
         }
-        if let Some(v) = std::env::var_os("TANTIVY_SERVER_DATA_DIR") {
+        if let Some(v) = get("TANTIVY_SERVER_DATA_DIR") {
             self.data.dir = v.into();
         }
-        if let Some(v) = std::env::var_os("TANTIVY_SERVER_DATA_REQUIRED_FILE") {
+        if let Some(v) = get("TANTIVY_SERVER_DATA_REQUIRED_FILE") {
             self.data.required_file = (!v.is_empty()).then(|| v.into());
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_AUTH_ENABLED") {
+        if let Some(v) = text("TANTIVY_SERVER_AUTH_ENABLED")? {
             self.auth.enabled = parse_bool_env("TANTIVY_SERVER_AUTH_ENABLED", &v)?;
         }
         for (name, keys) in [
@@ -514,69 +520,69 @@ impl Config {
                 &mut self.auth.read_only_api_keys,
             ),
         ] {
-            let Ok(v) = std::env::var(name) else { continue };
+            let Some(v) = text(name)? else { continue };
             *keys = v
                 .split(',')
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_WRITER_HEAP_MB") {
+        if let Some(v) = text("TANTIVY_SERVER_WRITER_HEAP_MB")? {
             self.writer.heap_mb = v.parse().map_err(|_| {
                 AppError::Invalid(format!("invalid TANTIVY_SERVER_WRITER_HEAP_MB: {v}"))
             })?;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_WRITER_NUM_THREADS") {
+        if let Some(v) = text("TANTIVY_SERVER_WRITER_NUM_THREADS")? {
             self.writer.num_threads = v.parse().map_err(|_| {
                 AppError::Invalid(format!("invalid TANTIVY_SERVER_WRITER_NUM_THREADS: {v}"))
             })?;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_WRITER_COMMIT_INTERVAL_MS") {
+        if let Some(v) = text("TANTIVY_SERVER_WRITER_COMMIT_INTERVAL_MS")? {
             self.writer.commit_interval_ms = v.parse().map_err(|_| {
                 AppError::Invalid(format!(
                     "invalid TANTIVY_SERVER_WRITER_COMMIT_INTERVAL_MS: {v}"
                 ))
             })?;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_LOGGING_LEVEL") {
+        if let Some(v) = text("TANTIVY_SERVER_LOGGING_LEVEL")? {
             self.logging.level = v;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_LOGGING_FORMAT") {
+        if let Some(v) = text("TANTIVY_SERVER_LOGGING_FORMAT")? {
             self.logging.format = v.parse()?;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_BACKUP_TEMP_DIR") {
+        if let Some(v) = text("TANTIVY_SERVER_BACKUP_TEMP_DIR")? {
             self.backup.temp_dir = v;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_BACKUP_STORE") {
+        if let Some(v) = text("TANTIVY_SERVER_BACKUP_STORE")? {
             self.backup.store = v;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_BACKUP_ENDPOINT") {
+        if let Some(v) = text("TANTIVY_SERVER_BACKUP_ENDPOINT")? {
             self.backup.endpoint = v;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_BACKUP_REGION") {
+        if let Some(v) = text("TANTIVY_SERVER_BACKUP_REGION")? {
             self.backup.region = v;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_BACKUP_FORCE_PATH_STYLE") {
+        if let Some(v) = text("TANTIVY_SERVER_BACKUP_FORCE_PATH_STYLE")? {
             self.backup.force_path_style =
                 parse_bool_env("TANTIVY_SERVER_BACKUP_FORCE_PATH_STYLE", &v)?;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_BACKUP_COMMAND_TIMEOUT_SECS") {
+        if let Some(v) = text("TANTIVY_SERVER_BACKUP_COMMAND_TIMEOUT_SECS")? {
             self.backup.command_timeout_secs = v.parse().map_err(|_| {
                 AppError::Invalid(format!(
                     "invalid TANTIVY_SERVER_BACKUP_COMMAND_TIMEOUT_SECS: {v}"
                 ))
             })?;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_BACKUP_GCS_BUCKET") {
+        if let Some(v) = text("TANTIVY_SERVER_BACKUP_GCS_BUCKET")? {
             self.backup.gcs_bucket = v;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_BACKUP_GCS_PREFIX") {
+        if let Some(v) = text("TANTIVY_SERVER_BACKUP_GCS_PREFIX")? {
             self.backup.gcs_prefix = v;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_BACKUP_SCHEDULE") {
+        if let Some(v) = text("TANTIVY_SERVER_BACKUP_SCHEDULE")? {
             self.backup.schedule = v;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_BACKUP_RETENTION_COUNT") {
+        if let Some(v) = text("TANTIVY_SERVER_BACKUP_RETENTION_COUNT")? {
             self.backup.retention_count = v.parse().map_err(|_| {
                 AppError::Invalid(format!(
                     "invalid TANTIVY_SERVER_BACKUP_RETENTION_COUNT: {v}"
@@ -638,6 +644,52 @@ fn parse_bool_env(name: &str, v: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_overrides_preserve_omitted_settings() {
+        let mut cfg = Config::parse_yaml(
+            "server: {port: 9300}\nauth: {api_keys: [original], read_only_api_keys: [reader]}",
+        )
+        .unwrap();
+        cfg.apply_env_overrides(|name| match name {
+            "TANTIVY_SERVER_AUTH_ENABLED" => Some("true".into()),
+            "TANTIVY_SERVER_AUTH_API_KEYS" => Some("one, two".into()),
+            _ => None,
+        })
+        .unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.auth.enabled);
+        assert_eq!(cfg.auth.api_keys, ["one", "two"]);
+        assert_eq!(cfg.auth.read_only_api_keys, ["reader"]);
+        assert_eq!(cfg.server.port, 9300);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_overrides_fail_without_exposing_values_but_paths_keep_their_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let value = OsString::from_vec(b"secret-\xff".to_vec());
+        for key in [
+            "TANTIVY_SERVER_AUTH_ENABLED",
+            "TANTIVY_SERVER_AUTH_API_KEYS",
+            "TANTIVY_SERVER_AUTH_READ_ONLY_API_KEYS",
+            "TANTIVY_SERVER_PORT",
+            "TANTIVY_SERVER_BACKUP_STORE",
+        ] {
+            let err = Config::default()
+                .apply_env_overrides(|name| (name == key).then(|| value.clone()))
+                .unwrap_err();
+            assert!(matches!(err, AppError::Invalid(ref msg) if msg.contains(key)));
+            assert!(!err.to_string().contains("secret"));
+        }
+
+        let mut cfg = Config::default();
+        cfg.apply_env_overrides(|name| (name == "TANTIVY_SERVER_DATA_DIR").then(|| value.clone()))
+            .unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.data.dir.as_os_str(), value);
+    }
 
     #[test]
     fn roles_and_request_limits() {

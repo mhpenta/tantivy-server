@@ -1,5 +1,5 @@
 use axum::body::Bytes;
-use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize, Serializer};
 use uuid::Uuid;
@@ -222,7 +222,13 @@ impl<'de> Deserialize<'de> for ParsedMetaSpec {
                 let mut id = None;
                 while let Some(key) = map.next_key()? {
                     match key {
-                        MetaKey::Index => index = map.next_value::<OptionString>()?.0,
+                        MetaKey::Index => {
+                            // Only an omitted _index may inherit the URL target.
+                            index =
+                                Some(map.next_value::<String>().map_err(|err| {
+                                    A::Error::custom(format_args!("_index: {err}"))
+                                })?);
+                        }
                         MetaKey::Id => id = Some(map.next_value::<BulkIdValue>()?.0),
                         MetaKey::Other => {
                             map.next_value::<IgnoredAny>()?;
@@ -233,30 +239,6 @@ impl<'de> Deserialize<'de> for ParsedMetaSpec {
             }
         }
         deserializer.deserialize_map(SpecVisitor)
-    }
-}
-
-struct OptionString(Option<String>);
-
-impl<'de> Deserialize<'de> for OptionString {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = OptionString;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("any JSON value")
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
-                Ok(OptionString(Some(v.to_owned())))
-            }
-            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
-                Ok(OptionString(Some(v)))
-            }
-            ignore_json_values!(OptionString(None), bool, i64, u64, f64, unit, seq, map);
-        }
-        deserializer.deserialize_any(V)
     }
 }
 
