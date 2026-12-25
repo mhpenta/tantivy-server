@@ -5,7 +5,7 @@ use super::{
     agg::execute_aggregations,
     index,
     result::SearchResult,
-    scroll::{PinnedScrollShard, ScrollOptions, ScrollSelection},
+    scroll::ScrollSelection,
     search::{self, cmp_sort_keys, SortSpec},
     Engine, SearchRequest, SearchResponse,
 };
@@ -70,30 +70,11 @@ impl Engine {
             ));
         }
         if let Some(ttl) = request.scroll_ttl {
-            let mut pinned_shards: Vec<PinnedScrollShard> = Vec::with_capacity(handles.len());
+            let mut readers = Vec::with_capacity(handles.len());
             for handle in handles {
-                let shard = handle.pin_for_scroll(&request, now_ms).await?;
-                if let Some(first) = pinned_shards.first() {
-                    SortSpec::check_compatible(&first.sort_specs, &shard.sort_specs)?;
-                }
-                pinned_shards.push(shard);
+                readers.push(handle.pin_for_scroll().await?);
             }
-
-            return self
-                .scrolls
-                .start(
-                    pinned_shards,
-                    ScrollOptions {
-                        page_size: request.size,
-                        track_scores: request.track_scores,
-                        force_scoring: request.requires_scoring_for_filter(),
-                        has_explicit_sort: request.sort.is_some(),
-                        source_filter: request.source_filter,
-                        hl_req: request.highlight,
-                        ttl,
-                    },
-                )
-                .await;
+            return self.scrolls.start(readers, request, now_ms, ttl).await;
         }
 
         let mut shards = Vec::with_capacity(handles.len());

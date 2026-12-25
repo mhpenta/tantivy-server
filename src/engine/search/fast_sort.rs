@@ -7,7 +7,6 @@
 //! `track_total_hits == false`).
 
 use std::cmp::Ordering;
-use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
@@ -20,7 +19,10 @@ use tantivy::{
     TERMINATED,
 };
 
-use super::{cmp_sort_candidate, SortCandidate, SortKeys, SortMissing, SortSpec, SortValue};
+use super::{
+    merge_sorted_segments, SortCandidate, SortKeys, SortMissing, SortSpec, SortValue,
+    SortedSegmentFruit,
+};
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::schema::FieldKind;
 
@@ -155,21 +157,6 @@ impl FastNumericSortCollector {
         }
     }
 
-    #[inline]
-    fn load_global_cutoff(&self) -> Option<u64> {
-        self.global.load()
-    }
-
-    #[inline]
-    fn publish_global_cutoff(&self, val: u64) {
-        self.global.publish(val);
-    }
-
-    #[inline]
-    fn seg_pruned_by_cutoff(&self, seg_best: u64, cutoff: u64) -> bool {
-        self.global.seg_pruned(seg_best, cutoff)
-    }
-
     fn collect_typed_segment<T>(
         &self,
         weight: &dyn Weight,
@@ -177,83 +164,48 @@ impl FastNumericSortCollector {
         reader: &SegmentReader,
         open: ColumnOpener<T>,
         to_sort_value: impl Fn(u64) -> SortValue,
-    ) -> tantivy::Result<FastSortFruit>
+    ) -> tantivy::Result<SortedSegmentFruit>
     where
-        T: MonotonicallyMappableToU64
-            + PartialOrd
-            + Copy
-            + Default
-            + fmt::Debug
-            + Send
-            + Sync
-            + 'static,
+        T: MonotonicallyMappableToU64 + Default,
     {
-        // Fast segment-level prune before scanning postings when total hits are not
-        // tracked and a global cutoff is already established. When `track_total_hits`
-        // is true we defer column opening until the first matching batch so segments
-        // with zero matches never open fast-field columns unnecessarily.
-        let mut opened_col: Option<Option<Column<T>>> = None;
-        let cache = self.fast_field_cache.as_deref();
-        if !self.track_total_hits {
-            if let Some(cutoff) = self.load_global_cutoff() {
-                let col_opt = open(reader, &self.field, cache)?;
-                let pruned = match &col_opt {
-                    None => true,
-                    Some(col) if col.num_docs() == 0 => true,
-                    Some(col) => {
-                        let seg_best = if self.desc {
-                            col.max_value().to_u64()
-                        } else {
-                            col.min_value().to_u64()
-                        };
-                        self.seg_pruned_by_cutoff(seg_best, cutoff)
-                    }
-                };
-                if pruned {
-                    return Ok(FastSortFruit {
-                        candidates: Vec::new(),
-                        total_matches: 0,
-                        error: None,
-                    });
-                }
-                opened_col = Some(col_opt);
+        // Only inspect the column before the first match if we can prune
+        // the whole segment or use the index's existing sort order.
+        let cutoff = if self.track_total_hits {
+            None
+        } else {
+            self.global.load()
+        };
+        let column = if self.index_sorted || cutoff.is_some() {
+            let column = SortColumn::opened(
+                open(reader, &self.field, self.fast_field_cache.as_deref())?,
+                self.desc,
+            );
+            if cutoff.is_some_and(|c| column.can_skip(&self.global, c)) {
+                return Ok(SortedSegmentFruit::default());
             }
-        }
-
-        // Pre-sorted early termination when segment doc_ids are already ordered
-        // identically to this query's `(sort_value, doc_id)` order.
-        if self.index_sorted {
-            let col_opt = match opened_col {
-                Some(col_opt) => col_opt,
-                None => open(reader, &self.field, cache)?,
-            };
-            if let Some(col) = col_opt
-                .as_ref()
-                .filter(|c| self.cardinality_matches_index_sort(c.get_cardinality()))
+            if let SortColumn::Ready {
+                values,
+                cardinality,
+                ..
+            } = &column
             {
-                return self.collect_presorted_segment(
-                    weight,
-                    segment_ord,
-                    reader,
-                    col,
-                    &to_sort_value,
-                );
+                if self.cardinality_matches_index_sort(*cardinality) {
+                    return self.collect_presorted_segment(
+                        weight,
+                        segment_ord,
+                        reader,
+                        values,
+                        &to_sort_value,
+                    );
+                }
             }
-            opened_col = Some(col_opt);
-        }
+            column
+        } else {
+            SortColumn::Unopened
+        };
 
         let alive = reader.alive_bitset();
-        let mut state = TypedFastSortSegment::new(
-            segment_ord,
-            reader.clone(),
-            self.field.clone(),
-            self.fast_field_cache.clone(),
-            self.desc,
-            self.missing,
-            self.limit,
-            Arc::clone(&self.global),
-            opened_col,
-        );
+        let mut state = TypedFastSortSegment::new(self, segment_ord, reader, column);
         let mut alive_buf = [0u32; BATCH_LEN];
 
         weight.for_each_no_score(reader, &mut |docs| {
@@ -275,11 +227,7 @@ impl FastNumericSortCollector {
             }
         })?;
 
-        let fruit = state.finish(&to_sort_value);
-        if let Some(err) = fruit.error {
-            return Err(err);
-        }
-        Ok(fruit)
+        state.finish(&to_sort_value)
     }
 
     /// Fast path for segments whose `doc_id` order already matches the requested sort.
@@ -296,16 +244,9 @@ impl FastNumericSortCollector {
         reader: &SegmentReader,
         col: &Column<T>,
         to_sort_value: &impl Fn(u64) -> SortValue,
-    ) -> tantivy::Result<FastSortFruit>
+    ) -> tantivy::Result<SortedSegmentFruit>
     where
-        T: MonotonicallyMappableToU64
-            + PartialOrd
-            + Copy
-            + Default
-            + fmt::Debug
-            + Send
-            + Sync
-            + 'static,
+        T: MonotonicallyMappableToU64 + Default,
     {
         let alive = reader.alive_bitset();
         let mut top_docs: Vec<DocId> = Vec::with_capacity(self.limit.min(64));
@@ -353,10 +294,9 @@ impl FastNumericSortCollector {
         }
 
         if top_docs.is_empty() {
-            return Ok(FastSortFruit {
-                candidates: Vec::new(),
+            return Ok(SortedSegmentFruit {
                 total_matches,
-                error: None,
+                ..Default::default()
             });
         }
 
@@ -410,34 +350,66 @@ impl FastNumericSortCollector {
         // (so every subsequent segment with worse max/min can be safely pruned).
         if top_docs.len() >= self.limit {
             if let Some(cutoff) = last_present {
-                self.publish_global_cutoff(cutoff);
+                self.global.publish(cutoff);
             }
         }
 
-        Ok(FastSortFruit {
+        Ok(SortedSegmentFruit {
             candidates,
             total_matches,
-            error: None,
+            max_score: None,
         })
     }
 }
 
-pub(super) struct FastSortFruit {
-    candidates: Vec<SortCandidate>,
-    total_matches: u64,
-    error: Option<TantivyError>,
+enum SortColumn<T> {
+    Unopened,
+    Missing,
+    Ready {
+        values: Column<T>,
+        cardinality: Cardinality,
+        best: u64,
+    },
+    // Keep counting matches after the segment can no longer improve the heap.
+    CountOnly,
+    // SegmentCollector cannot return errors until harvest.
+    Failed(TantivyError),
+}
+
+impl<T: MonotonicallyMappableToU64> SortColumn<T> {
+    fn opened(column: Option<Column<T>>, desc: bool) -> Self {
+        let Some(values) = column.filter(|col| col.values.num_vals() > 0) else {
+            return Self::Missing;
+        };
+        Self::Ready {
+            cardinality: values.get_cardinality(),
+            best: if desc {
+                values.max_value()
+            } else {
+                values.min_value()
+            }
+            .to_u64(),
+            values,
+        }
+    }
+
+    fn can_skip(&self, global: &GlobalCutoff, cutoff: u64) -> bool {
+        match self {
+            Self::Ready {
+                cardinality, best, ..
+            } => {
+                (*cardinality == Cardinality::Full || global.can_prune)
+                    && global.seg_pruned(*best, cutoff)
+            }
+            Self::Missing => global.can_prune,
+            _ => false,
+        }
+    }
 }
 
 struct TypedFastSortSegment<T>
 where
-    T: MonotonicallyMappableToU64
-        + PartialOrd
-        + Copy
-        + Default
-        + fmt::Debug
-        + Send
-        + Sync
-        + 'static,
+    T: MonotonicallyMappableToU64 + Default,
 {
     segment_ord: SegmentOrdinal,
     reader: SegmentReader,
@@ -445,13 +417,9 @@ where
     fast_field_cache: Option<Arc<FastFieldCache>>,
     desc: bool,
     global: Arc<GlobalCutoff>,
-    opened_col: Option<Option<Column<T>>>,
+    column: SortColumn<T>,
     total_matches: u64,
     heap: RawTopK,
-    skip_values: bool,
-    col_err: Option<TantivyError>,
-    seg_best: Option<u64>,
-    is_full: bool,
     local_cutoff: Option<u64>,
     vals: [T; BATCH_LEN],
     opt_vals: [Option<T>; BATCH_LEN],
@@ -461,43 +429,25 @@ where
 
 impl<T> TypedFastSortSegment<T>
 where
-    T: MonotonicallyMappableToU64
-        + PartialOrd
-        + Copy
-        + Default
-        + fmt::Debug
-        + Send
-        + Sync
-        + 'static,
+    T: MonotonicallyMappableToU64 + Default,
 {
-    #[allow(clippy::too_many_arguments)]
     fn new(
+        collector: &FastNumericSortCollector,
         segment_ord: SegmentOrdinal,
-        reader: SegmentReader,
-        field: String,
-        fast_field_cache: Option<Arc<FastFieldCache>>,
-        desc: bool,
-        missing: SortMissing,
-        limit: usize,
-        global: Arc<GlobalCutoff>,
-        opened_col: Option<Option<Column<T>>>,
+        reader: &SegmentReader,
+        column: SortColumn<T>,
     ) -> Self {
-        let local_cutoff = global.load();
         Self {
             segment_ord,
-            reader,
-            field,
-            fast_field_cache,
-            desc,
-            global,
-            opened_col,
+            reader: reader.clone(),
+            field: collector.field.clone(),
+            fast_field_cache: collector.fast_field_cache.clone(),
+            desc: collector.desc,
+            global: Arc::clone(&collector.global),
+            column,
             total_matches: 0,
-            heap: RawTopK::new(limit, desc, missing),
-            skip_values: false,
-            col_err: None,
-            seg_best: None,
-            is_full: false,
-            local_cutoff,
+            heap: RawTopK::new(collector.limit, collector.desc, collector.missing),
+            local_cutoff: collector.global.load(),
             vals: [T::default(); BATCH_LEN],
             opt_vals: [None; BATCH_LEN],
             doc_buf: [0; BATCH_LEN],
@@ -527,45 +477,18 @@ where
     }
 
     fn process_batch(&mut self, docs: &[DocId], open: ColumnOpener<T>) {
-        if docs.is_empty() || self.col_err.is_some() {
+        if docs.is_empty() {
             return;
         }
         self.total_matches += docs.len() as u64;
-        if self.skip_values {
-            return;
+        if matches!(self.column, SortColumn::Unopened) {
+            self.column = match open(&self.reader, &self.field, self.fast_field_cache.as_deref()) {
+                Ok(col) => SortColumn::opened(col, self.desc),
+                Err(err) => SortColumn::Failed(err),
+            };
         }
-
-        if self.opened_col.is_none() {
-            match open(&self.reader, &self.field, self.fast_field_cache.as_deref()) {
-                Ok(col_opt) => {
-                    if let Some(col) = &col_opt {
-                        self.is_full = col.get_cardinality() == Cardinality::Full;
-                        if col.num_docs() > 0 {
-                            self.seg_best = Some(if self.desc {
-                                col.max_value().to_u64()
-                            } else {
-                                col.min_value().to_u64()
-                            });
-                        }
-                    }
-                    self.opened_col = Some(col_opt);
-                }
-                Err(e) => {
-                    self.col_err = Some(e);
-                    return;
-                }
-            }
-        } else if self.seg_best.is_none() {
-            if let Some(Some(col)) = &self.opened_col {
-                self.is_full = col.get_cardinality() == Cardinality::Full;
-                if col.num_docs() > 0 {
-                    self.seg_best = Some(if self.desc {
-                        col.max_value().to_u64()
-                    } else {
-                        col.min_value().to_u64()
-                    });
-                }
-            }
+        if matches!(self.column, SortColumn::CountOnly | SortColumn::Failed(_)) {
+            return;
         }
 
         if let Some(gc) = self.global.load() {
@@ -576,28 +499,29 @@ where
             });
         }
 
-        let Some(Some(col)) = &self.opened_col else {
-            if self.global.can_prune && self.local_cutoff.is_some() {
-                self.skip_values = true;
-                return;
-            }
+        if self
+            .local_cutoff
+            .is_some_and(|c| self.column.can_skip(&self.global, c))
+        {
+            self.column = SortColumn::CountOnly;
+            return;
+        }
+        let SortColumn::Ready {
+            values: col,
+            cardinality,
+            ..
+        } = &self.column
+        else {
             for &doc in docs {
                 self.heap.push(RawEntry::missing(doc));
             }
             if self.heap.is_full() {
-                self.skip_values = true;
+                self.column = SortColumn::CountOnly;
             }
             return;
         };
 
-        if let (Some(sb), Some(lc)) = (self.seg_best, self.local_cutoff) {
-            if (self.is_full || self.global.can_prune) && self.global.seg_pruned(sb, lc) {
-                self.skip_values = true;
-                return;
-            }
-        }
-
-        if self.is_full {
+        if *cardinality == Cardinality::Full {
             for chunk in docs.chunks(BATCH_LEN) {
                 let n = chunk.len();
                 col.values.get_vals(chunk, &mut self.vals[..n]);
@@ -688,13 +612,12 @@ where
         }
     }
 
-    fn finish(self, to_sort_value: &impl Fn(u64) -> SortValue) -> FastSortFruit {
-        if let Some(err) = self.col_err {
-            return FastSortFruit {
-                candidates: Vec::new(),
-                total_matches: self.total_matches,
-                error: Some(err),
-            };
+    fn finish(
+        self,
+        to_sort_value: &impl Fn(u64) -> SortValue,
+    ) -> tantivy::Result<SortedSegmentFruit> {
+        if let SortColumn::Failed(err) = self.column {
+            return Err(err);
         }
         let candidates = self
             .heap
@@ -713,11 +636,11 @@ where
                 }
             })
             .collect();
-        FastSortFruit {
+        Ok(SortedSegmentFruit {
             candidates,
             total_matches: self.total_matches,
-            error: None,
-        }
+            max_score: None,
+        })
     }
 }
 
@@ -751,7 +674,7 @@ enum FastNumericSortSegmentInner {
 pub(super) struct FastNumericSortSegmentCollector(FastNumericSortSegmentInner);
 
 impl SegmentCollector for FastNumericSortSegmentCollector {
-    type Fruit = FastSortFruit;
+    type Fruit = tantivy::Result<SortedSegmentFruit>;
 
     #[inline]
     fn collect(&mut self, doc: DocId, _score: Score) {
@@ -804,26 +727,16 @@ impl Collector for FastNumericSortCollector {
     ) -> tantivy::Result<Self::Child> {
         Ok(FastNumericSortSegmentCollector(match self.kind {
             NumericSortKind::I64 => FastNumericSortSegmentInner::I64(TypedFastSortSegment::new(
+                self,
                 segment_local_id,
-                segment.clone(),
-                self.field.clone(),
-                self.fast_field_cache.clone(),
-                self.desc,
-                self.missing,
-                self.limit,
-                Arc::clone(&self.global),
-                None,
+                segment,
+                SortColumn::Unopened,
             )),
             NumericSortKind::Date => FastNumericSortSegmentInner::Date(TypedFastSortSegment::new(
+                self,
                 segment_local_id,
-                segment.clone(),
-                self.field.clone(),
-                self.fast_field_cache.clone(),
-                self.desc,
-                self.missing,
-                self.limit,
-                Arc::clone(&self.global),
-                None,
+                segment,
+                SortColumn::Unopened,
             )),
         }))
     }
@@ -837,7 +750,7 @@ impl Collector for FastNumericSortCollector {
         weight: &dyn Weight,
         segment_ord: SegmentOrdinal,
         reader: &SegmentReader,
-    ) -> tantivy::Result<FastSortFruit> {
+    ) -> tantivy::Result<<Self::Child as SegmentCollector>::Fruit> {
         match self.kind {
             NumericSortKind::I64 => {
                 self.collect_typed_segment(weight, segment_ord, reader, open_i64, |u| {
@@ -850,42 +763,17 @@ impl Collector for FastNumericSortCollector {
                 })
             }
         }
+        // Surface failures immediately when using the direct collection path.
+        .map(Ok)
     }
 
     fn merge_fruits(
         &self,
-        segment_fruits: Vec<FastSortFruit>,
-    ) -> tantivy::Result<(Vec<SortCandidate>, u64)> {
-        let mut total_matches = 0u64;
-        let mut non_empty: Vec<Vec<SortCandidate>> = Vec::new();
-        for fruit in segment_fruits {
-            if let Some(err) = fruit.error {
-                return Err(err);
-            }
-            total_matches += fruit.total_matches;
-            if !fruit.candidates.is_empty() {
-                non_empty.push(fruit.candidates);
-            }
-        }
-        let specs = &self.sort_specs;
-        let sorted = match non_empty.len() {
-            0 => Vec::new(),
-            1 => {
-                let mut only = non_empty.pop().unwrap();
-                only.sort_by(|a, b| cmp_sort_candidate(a, b, specs));
-                only
-            }
-            _ => {
-                let mut merged = super::TopKHeap::new(self.limit);
-                for seg_cands in non_empty {
-                    for cand in seg_cands {
-                        merged.push_with(cand, |a, b| cmp_sort_candidate(a, b, specs));
-                    }
-                }
-                merged.into_sorted_vec(|a, b| cmp_sort_candidate(a, b, specs))
-            }
-        };
-        Ok((sorted, total_matches))
+        segment_fruits: Vec<<Self::Child as SegmentCollector>::Fruit>,
+    ) -> tantivy::Result<Self::Fruit> {
+        let (candidates, total_matches, _) =
+            merge_sorted_segments(segment_fruits, &self.sort_specs, self.limit)?;
+        Ok((candidates, total_matches))
     }
 }
 
@@ -1050,6 +938,52 @@ mod tests {
     use crate::engine::search::{run_search_with_executor, SortedTopDocsCollector};
 
     #[test]
+    fn missing_and_failed_columns_are_opened_only_once() -> tantivy::Result<()> {
+        let mut schema = Schema::builder();
+        let id = schema.add_i64_field("id", NumericOptions::default().set_fast());
+        let index = Index::create_in_ram(schema.build());
+        let mut writer = index.writer_with_num_threads(1, 15_000_000)?;
+        for i in 0..4i64 {
+            writer.add_document(doc!(id => i))?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let reader = searcher.segment_reader(0);
+        let specs = [SortSpec::Field {
+            name: "rank".into(),
+            kind: FieldKind::I64,
+            desc: true,
+            missing: SortMissing::Last,
+        }];
+        let collector = FastNumericSortCollector::try_new(&specs, 2, true, None, None).unwrap();
+        let segment =
+            || TypedFastSortSegment::<i64>::new(&collector, 0, reader, SortColumn::Unopened);
+        let never_open: ColumnOpener<i64> = |_, _, _| panic!("unexpected column open");
+        let mut missing = segment();
+        missing.process_batch(&[], never_open);
+        missing.process_batch(&[0], |_, _, _| Ok(None));
+        missing.process_batch(&[1], never_open);
+        missing.process_batch(&[2, 3], never_open);
+        let fruit = missing.finish(&|_| panic!("unexpected value"))?;
+        assert_eq!(fruit.total_matches, 4);
+        assert_eq!(fruit.candidates.len(), 2);
+        assert!(fruit
+            .candidates
+            .iter()
+            .all(|c| c.keys == SortKeys::Single(SortValue::Missing)));
+
+        let mut failed = segment();
+        failed.process_batch(&[0], |_, _, _| {
+            Err(TantivyError::InvalidArgument("failed".into()))
+        });
+        failed.process_batch(&[1, 2, 3], never_open);
+        assert!(
+            matches!(failed.finish(&|_| unreachable!()), Err(TantivyError::InvalidArgument(msg)) if msg == "failed")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn fast_numeric_sort_matches_general_collector_across_segments_deletes_and_missing() {
         let mut sb = Schema::builder();
         let id = sb.add_i64_field("id", NumericOptions::default().set_indexed().set_fast());
@@ -1069,12 +1003,20 @@ mod tests {
         let base_ms: i64 = 1_577_836_800_000;
         let day_ms: i64 = 86_400_000;
 
-        // 4 segments: newest first, oldest last, one with missing values, one with deletes.
-        for seg in 0..4i64 {
+        // Include sparse, fully missing, and multivalued segments alongside dense ones.
+        for seg in 0..6i64 {
             for i in 0..100i64 {
                 let doc_id = seg * 1000 + i;
-                if seg == 2 && i % 5 == 0 {
+                if seg == 4 || (seg == 2 && i % 5 == 0) {
                     writer.add_document(doc!(id => doc_id)).unwrap();
+                } else if seg == 5 {
+                    writer
+                        .add_document(doc!(
+                            id => doc_id,
+                            dt => DateTime::from_timestamp_millis(base_ms + i * day_ms),
+                            dt => DateTime::from_timestamp_millis(base_ms + (2000 + i) * day_ms),
+                        ))
+                        .unwrap();
                 } else {
                     let offset = match seg {
                         0 => 1500 + (i % 40), // newest

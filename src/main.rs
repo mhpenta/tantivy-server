@@ -33,11 +33,9 @@ struct Cli {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let cfg_path = cli.config.or_else(|| {
-        std::env::var("TANTIVY_SERVER_CONFIG")
-            .ok()
-            .map(PathBuf::from)
-    });
+    let cfg_path = cli
+        .config
+        .or_else(|| std::env::var_os("TANTIVY_SERVER_CONFIG").map(PathBuf::from));
 
     let cfg = match Config::load(cfg_path.as_deref()) {
         Ok(c) => c,
@@ -77,13 +75,18 @@ async fn run(cfg: Config) -> Result<()> {
 
 async fn serve(cfg: Config, listener: TcpListener, engine: Arc<Engine>) -> Result<()> {
     let addr = listener.local_addr()?;
+    let shutdown = shutdown_signal()
+        .map_err(|e| AppError::Internal(format!("failed to register shutdown signals: {e}")))?;
     let metrics = Arc::new(Metrics::new());
-    let snapshots = BackupManager::from_config(
-        cfg.backup.clone(),
-        Arc::clone(&engine),
-        Arc::clone(&metrics),
-    )?
-    .map(Arc::new);
+    // Configuring a path-style S3 profile may invoke the AWS CLI.
+    let snapshots = {
+        let backup = cfg.backup.clone();
+        let engine = Arc::clone(&engine);
+        let metrics = Arc::clone(&metrics);
+        tokio::task::spawn_blocking(move || BackupManager::from_config(backup, engine, metrics))
+            .await??
+            .map(Arc::new)
+    };
     let mut scheduler = match &snapshots {
         Some(mgr) => BackupScheduler::start(&cfg.backup, Arc::clone(mgr))?,
         None => None,
@@ -107,7 +110,7 @@ async fn serve(cfg: Config, listener: TcpListener, engine: Arc<Engine>) -> Resul
     let router = build_router(state);
     tracing::info!(%addr, revision = env!("TANTIVY_SERVER_GIT_REVISION"), "tantivy-server listening");
     let result = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown)
         .await;
 
     if let Some(ref mut s) = scheduler {
@@ -119,23 +122,27 @@ async fn serve(cfg: Config, listener: TcpListener, engine: Arc<Engine>) -> Resul
     result.map_err(AppError::from)
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
+// Register before serving so setup errors fail startup and reach main.
+#[cfg(unix)]
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            Some(()) = interrupt.recv() => {},
+            Some(()) = terminate.recv() => {},
+            else => tracing::error!("shutdown signal streams closed"),
         }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    })
+}
 
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
-    }
+#[cfg(windows)]
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    Ok(async move {
+        if interrupt.recv().await.is_none() {
+            tracing::error!("shutdown signal stream closed");
+        }
+    })
 }

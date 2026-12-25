@@ -342,7 +342,7 @@ impl CompiledSchema {
             .as_object()
             .ok_or_else(|| AppError::Invalid("document source must be a JSON object".into()))?;
 
-        let raw_source = serde_json::to_string(source)?;
+        let raw_source = serde_json::to_string(source).map_err(AppError::SerializeJson)?;
         let mut doc = TantivyDocument::with_capacity(self.doc_capacity(raw_source.len()));
         doc.add_text(self.id_field, id);
         doc.add_text(self.source_field, &raw_source);
@@ -1959,6 +1959,8 @@ mod tests {
     use serde_json::json;
     use tantivy::schema::Value as _;
 
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
     #[test]
     fn partial_dates_include_the_complete_utc_period() {
         for (partial, first, last) in [
@@ -2041,7 +2043,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_detection_tracks_keys_across_the_inline_limit() -> Result<()> {
+    fn duplicate_detection_tracks_keys_across_the_inline_limit() -> TestResult {
         let mut keys = DocumentKeys::new();
         for i in 0..16 {
             keys.check::<serde_json::Error>(Cow::Owned(format!("field{i}")))?;
@@ -2075,7 +2077,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_json_builder_matches_value_builder_for_mapped_and_dynamic() -> Result<()> {
+    fn streaming_json_builder_matches_value_builder_for_mapped_and_dynamic() -> TestResult {
         let mappings = json!({"properties": {
             "title": {"type": "text", "fields": {"raw": {"type": "keyword"}}},
             "count": {"type": "long"},

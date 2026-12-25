@@ -637,6 +637,224 @@ async fn supported_match_and_query_string_options_remain_usable() {
 }
 
 #[tokio::test]
+async fn long_fields_reject_overflow_in_documents_and_exact_queries() {
+    let (_dir, app, engine) = query_options_fixture().await;
+    for n in [
+        json!(i64::MAX as u64 + 1),
+        json!(u64::MAX),
+        json!(i64::MAX as f64),
+        json!(1e40),
+        json!(-1e40),
+    ] {
+        let (status, body, _) = send_json(
+            &app,
+            Method::PUT,
+            "/reports/_doc/overflow",
+            Some(json!({"rank":n})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{n}: {body}");
+        for query in [json!({"term":{"rank":n}}), json!({"terms":{"rank":[1,n]}})] {
+            assert_query_error(&app, query, "invalid integer term").await;
+        }
+    }
+
+    let docs = r#"{"index":{"_id":"max"}}
+{"rank":9223372036854775807}
+{"index":{"_id":"too-large"}}
+{"rank":9223372036854775808}
+{"index":{"_id":"min"}}
+{"rank":-9223372036854775808}
+{"index":{"_id":"integral"}}
+{"rank":42.0}
+"#;
+    let (status, bulk) = send_raw(&app, Method::POST, "/reports/_bulk?refresh=true", docs).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bulk["items"][1]["index"]["status"], 400, "{bulk}");
+    for (n, id) in [(i64::MIN, "min"), (i64::MAX, "max"), (42, "integral")] {
+        assert_report_ids(&app, json!({"term":{"rank":n}}), &[id]).await;
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn dis_max_credits_the_best_clause_and_a_fraction_of_each_other_match() {
+    let (_dir, app, engine) = query_options_fixture().await;
+    // A scores 6 once. B scores 4, 3 and 1. D only matches the last clause.
+    let queries = json!([
+        {"terms":{"rank":[1],"boost":6}},
+        {"terms":{"rank":[2],"boost":4,"_name":"rank"}},
+        {"bool":{"must":{"terms":{"rank":[2],"boost":3}},
+                 "filter":{"match":{"body":"warrant"}}}},
+        {"ids":{"values":["b","d"],"_name":"id"}}
+    ]);
+    for (options, expected) in [
+        (json!({}), [("a", 6.0), ("b", 4.0), ("d", 1.0)]),
+        (
+            json!({"tie_breaker":null,"boost":null}),
+            [("a", 6.0), ("b", 4.0), ("d", 1.0)],
+        ),
+        (
+            json!({"tie_breaker":null,"boost":2}),
+            [("a", 12.0), ("b", 8.0), ("d", 2.0)],
+        ),
+        (
+            json!({"tie_breaker":0.25,"boost":2}),
+            [("a", 12.0), ("b", 10.0), ("d", 2.0)],
+        ),
+        (
+            json!({"tie_breaker":1,"boost":null}),
+            [("b", 8.0), ("a", 6.0), ("d", 1.0)],
+        ),
+    ] {
+        let mut clause = options;
+        clause["queries"] = queries.clone();
+        clause["_name"] = json!("group");
+        let result = request_ok(
+            &app,
+            Method::POST,
+            "/reports/_search",
+            Some(json!({"query":{"dis_max":clause}})),
+        )
+        .await;
+        let hits = result["hits"]["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), expected.len(), "{result}");
+        for (hit, (id, score)) in hits.iter().zip(expected) {
+            assert_eq!(hit["_id"], id, "{result}");
+            assert_eq!(hit["_score"], score, "{hit}");
+            if id == "b" {
+                assert_eq!(hit["matched_queries"], json!(["group", "id", "rank"]));
+            }
+        }
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn dis_max_rejects_invalid_options_and_children() {
+    let (_dir, app, engine) = query_options_fixture().await;
+    for (clause, reason) in [
+        (json!([]), "object"),
+        (json!({}), "queries"),
+        (json!({"queries":{}}), "queries"),
+        (json!({"queries":[]}), "queries"),
+        (json!({"queries":[{}]}), "queries"),
+        (json!({"queries":[null]}), "object"),
+        (json!({"queries":[{"match_all":{}},{"bogus":{}}]}), "bogus"),
+        (
+            json!({"queries":[{"match_all":{}}],"unknown":true}),
+            "unknown",
+        ),
+        (json!({"queries":[{"match_all":{}}],"_name":2}), "_name"),
+    ] {
+        assert_query_error(&app, json!({"dis_max":clause}), reason).await;
+    }
+    for (key, value) in [
+        ("boost", json!(-1)),
+        ("boost", json!(1e50)),
+        ("tie_breaker", json!(-0.01)),
+        ("tie_breaker", json!(1.01)),
+        ("tie_breaker", json!("0.25")),
+    ] {
+        let query = json!({"dis_max":{"queries":[{"match_all":{}}],(key):value}});
+        assert_query_error(&app, query, key).await;
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn multi_match_rejects_invalid_boosts_in_all_modes() {
+    let (_dir, app, engine) = query_options_fixture().await;
+    for kind in ["best_fields", "most_fields", "phrase", "phrase_prefix"] {
+        for field in ["body^-2", "body^1e50", "body^NaN", "body^oops", "body^"] {
+            assert_query_error(
+                &app,
+                json!({"multi_match":{
+                    "query":"Acme", "fields":[field], "type":kind
+                }}),
+                "boost",
+            )
+            .await;
+        }
+        for boost in [json!(-1), json!(1e50), json!("invalid")] {
+            assert_query_error(
+                &app,
+                json!({"multi_match":{
+                    "query":"Acme", "fields":["body"], "type":kind, "boost":boost
+                }}),
+                "boost",
+            )
+            .await;
+        }
+        assert_query_error(
+            &app,
+            json!({"multi_match":{
+                "query":"Acme", "fields":["body^1e30"], "type":kind, "boost":1e30
+            }}),
+            "boost",
+        )
+        .await;
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn phrase_terms_and_intervals_validate_boosts_before_scoring() {
+    let (_dir, app, engine) = query_options_fixture().await;
+    for boost in [json!(-1), json!(1e50), json!("invalid")] {
+        for query in [
+            json!({"match_phrase":{"body":{"query":"Acme", "boost":boost}}}),
+            json!({"match_phrase_prefix":{"body":{"query":"Acme", "boost":boost}}}),
+            json!({"terms":{"rank":[1], "boost":boost}}),
+            json!({"intervals":{"body":{"match":{"query":"Acme"}}, "boost":boost}}),
+            json!({"intervals":{"body":{"match":{"query":"Acme"}, "boost":boost}}}),
+        ] {
+            assert_query_error(&app, query, "boost").await;
+        }
+    }
+    assert_query_error(
+        &app,
+        json!({"intervals":{
+            "body":{"match":{"query":"Acme"}, "boost":1e30}, "boost":1e30
+        }}),
+        "boost",
+    )
+    .await;
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn multi_match_phrase_limits_do_not_wrap() {
+    let (_dir, app, engine) = query_options_fixture().await;
+    for (kind, field) in [
+        ("phrase", "slop"),
+        ("phrase_prefix", "slop"),
+        ("phrase_prefix", "max_expansions"),
+    ] {
+        for value in [u64::from(u32::MAX) + 1, u64::MAX] {
+            assert_query_error(
+                &app,
+                json!({"multi_match":{
+                    "query":"Acme new", "fields":["body"], "type":kind, (field):value
+                }}),
+                field,
+            )
+            .await;
+        }
+    }
+    assert_report_ids(
+        &app,
+        json!({"multi_match":{
+            "query":"Acme cap", "fields":["body"], "type":"phrase_prefix",
+            "slop":1, "max_expansions":u32::MAX
+        }}),
+        &["a", "d"],
+    )
+    .await;
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn unsupported_query_options_are_actionable_bad_requests() {
     let (_dir, app, engine) = query_options_fixture().await;
     for (query, reason) in [

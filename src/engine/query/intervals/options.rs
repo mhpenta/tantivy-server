@@ -1,7 +1,7 @@
 use serde_json::{Map, Value};
 use tantivy::Score;
 
-use crate::engine::query::options::boost;
+use crate::engine::query::options::{checked_boost, score_boost};
 use crate::error::{AppError, Result};
 
 pub(in crate::engine::query) struct IntervalOptions<'a> {
@@ -24,12 +24,9 @@ impl<'a> TryFrom<&'a Value> for IntervalOptions<'a> {
                 let number = value
                     .as_f64()
                     .ok_or_else(|| AppError::Invalid("intervals boost must be numeric".into()))?;
-                if !number.is_finite() || number < 0.0 {
-                    return Err(AppError::Invalid(
-                        "intervals boost must be finite nonnegative".into(),
-                    ));
-                }
-                top_boost = number as Score;
+                top_boost = score_boost(number).ok_or_else(|| {
+                    AppError::Invalid("intervals boost must be finite nonnegative".into())
+                })?;
             } else if field.replace((name.as_str(), value)).is_some() {
                 return Err(AppError::Invalid(
                     "intervals query must specify exactly one field".into(),
@@ -41,11 +38,13 @@ impl<'a> TryFrom<&'a Value> for IntervalOptions<'a> {
         let rule = raw_rule
             .as_object()
             .ok_or_else(|| AppError::Invalid("intervals rule must be an object".into()))?;
-        Ok(Self {
-            field,
-            boost: top_boost * boost(raw_rule).unwrap_or(1.0),
-            rule,
-        })
+        let boost = top_boost * checked_boost(raw_rule, "intervals")?.unwrap_or(1.0);
+        if !boost.is_finite() {
+            return Err(AppError::Invalid(
+                "combined intervals boost is too large".into(),
+            ));
+        }
+        Ok(Self { field, boost, rule })
     }
 }
 

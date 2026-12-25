@@ -321,6 +321,10 @@ pub(super) struct PausedIndex {
 }
 
 impl PausedIndex {
+    pub(super) fn is_for(&self, index: &Arc<ManagedIndex>) -> bool {
+        Arc::ptr_eq(&self.index, index)
+    }
+
     pub(super) fn retire(mut self) {
         self.state.lifecycle = Lifecycle::Retired;
     }
@@ -354,6 +358,13 @@ pub struct ManagedIndex {
 /// when a commit occurs between searches on different indexes.
 pub(super) struct SearchShard {
     managed: Arc<ManagedIndex>,
+    reader: PinnedReader,
+}
+
+pub(super) struct ScrollReader {
+    pub(super) index_name: String,
+    pub(super) lifetime: Weak<()>,
+    schema: Arc<CompiledSchema>,
     reader: PinnedReader,
 }
 
@@ -499,6 +510,19 @@ impl ManagedIndex {
         self.stop_writer(StopReason::Shutdown).await
     }
 
+    // Called by the blocking restore worker before it rolls back the files.
+    pub(super) fn shutdown_unpublished(self) -> Result<()> {
+        if let Some(handle) = self
+            .state
+            .blocking_write()
+            .lifecycle
+            .take_open(Lifecycle::Stopped)
+        {
+            handle.shutdown()?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn pause(self: &Arc<Self>) -> Result<PausedIndex> {
         let mut paused = PausedIndex {
             index: Arc::clone(self),
@@ -626,29 +650,6 @@ impl ManagedIndex {
     pub async fn searcher_index_and_cache(&self) -> Result<(Searcher, Index, Arc<FastFieldCache>)> {
         let reader = self.read_handle().await?.pin();
         Ok((reader.searcher, reader.index, reader.cache))
-    }
-
-    pub(super) async fn pin_for_scroll(
-        &self,
-        request: &SearchRequest,
-        now_ms: i64,
-    ) -> Result<PinnedScrollShard> {
-        let handle = self.read_handle().await?;
-        let reader = handle.pin();
-        // The cursor must expire on close, even when the same UUID is reopened.
-        let lifetime = Arc::downgrade(&handle.scroll_lifetime);
-        drop(handle);
-
-        let plan = reader.plan(&self.schema, request, now_ms)?;
-        Ok(PinnedScrollShard {
-            lifetime,
-            index_name: self.name.clone(),
-            searcher: reader.searcher,
-            schema: Arc::clone(&self.schema),
-            fast_field_cache: reader.cache,
-            compiled: plan.compiled,
-            sort_specs: plan.sort_specs,
-        })
     }
 
     /// Returns `(hits, misses, cached_entries)` for this index's `FastFieldCache`, if open.
@@ -882,6 +883,17 @@ impl ManagedIndex {
         .await?
     }
 
+    pub(super) async fn pin_for_scroll(&self) -> Result<ScrollReader> {
+        let handle = self.read_handle().await?;
+        Ok(ScrollReader {
+            index_name: self.name.clone(),
+            // Capture the same opening as the reader, even if the UUID is reused.
+            lifetime: Arc::downgrade(&handle.scroll_lifetime),
+            schema: Arc::clone(&self.schema),
+            reader: handle.pin(),
+        })
+    }
+
     pub(super) async fn pin_search(self: Arc<Self>) -> Result<SearchShard> {
         let reader = self.read_handle().await?.pin();
         Ok(SearchShard {
@@ -934,6 +946,21 @@ impl PinnedReader {
             compiled,
             agg_query,
             sort_specs,
+        })
+    }
+}
+
+impl ScrollReader {
+    pub(super) fn plan(self, request: &SearchRequest, now_ms: i64) -> Result<PinnedScrollShard> {
+        let plan = self.reader.plan(&self.schema, request, now_ms)?;
+        Ok(PinnedScrollShard {
+            lifetime: self.lifetime,
+            index_name: self.index_name,
+            searcher: self.reader.searcher,
+            schema: self.schema,
+            fast_field_cache: self.reader.cache,
+            compiled: plan.compiled,
+            sort_specs: plan.sort_specs,
         })
     }
 }
@@ -1323,7 +1350,7 @@ fn compute_disk_usage(searcher: &Searcher) -> Result<IndexDiskUsage> {
 
 pub(super) fn stage_metadata(dir: &Path, meta: &IndexMetadata) -> Result<tempfile::TempPath> {
     let tmp = dir.join(format!("{META_FILE_NAME}.tmp"));
-    let bytes = serde_json::to_vec_pretty(meta)?;
+    let bytes = serde_json::to_vec_pretty(meta).map_err(AppError::SerializeJson)?;
     fs::write(&tmp, bytes)?;
     Ok(tempfile::TempPath::try_from_path(tmp)?)
 }

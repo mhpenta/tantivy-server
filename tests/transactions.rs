@@ -14,7 +14,7 @@ async fn fixture() -> (TempDir, Engine) {
     let dir = TempDir::new().unwrap();
     let engine = Engine::open(
         DataConfig {
-            dir: dir.path().display().to_string(),
+            dir: dir.path().to_path_buf(),
             ..Default::default()
         },
         WriterConfig {
@@ -177,7 +177,7 @@ async fn alias_publish_failure_restores_an_already_renamed_file() {
 }
 
 #[test]
-fn cancelled_first_page_releases_scroll_registration() {
+fn scroll_planning_waits_for_the_blocking_pool_and_releases_failed_reservations() {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -199,8 +199,24 @@ fn cancelled_first_page_releases_scroll_registration() {
             assert_eq!(e.active_scroll_count(), 1);
             drop(first);
             assert_eq!(e.active_scroll_count(), 0);
+
+            let mut cleared = Box::pin(e.search_es_with_scroll(&names, &body, Some("1m")));
+            assert!(futures_util::poll!(&mut cleared).is_pending());
+            assert_eq!(e.clear_scroll(&[], true).unwrap(), 1);
+
+            // Even a query rejected by the compiler must yield to the runtime
+            // while the only blocking worker is occupied.
+            let invalid = json!({"query": {"unknown_clause": {}}});
+            let mut bad = Box::pin(e.search_es_with_scroll(&names, &invalid, Some("1m")));
+            assert!(futures_util::poll!(&mut bad).is_pending());
+            assert_eq!(e.active_scroll_count(), 1);
             drop(release);
             worker.await.unwrap();
+            assert!(matches!(cleared.await, Err(AppError::ScrollNotFound)));
+            assert!(
+                matches!(bad.await, Err(AppError::Invalid(msg)) if msg.contains("unknown_clause"))
+            );
+            assert_eq!(e.active_scroll_count(), 0);
             e.shutdown().await;
         });
 }

@@ -280,7 +280,7 @@ pub async fn bulk(State(state): State<SharedState>, body: Bytes) -> Result<Json<
 }
 
 fn parse_bulk(body: Bytes) -> Result<BulkRequest> {
-    let req: V1BulkRequest = serde_json::from_slice(&body)?;
+    let req: V1BulkRequest = serde_json::from_slice(&body).map_err(AppError::invalid_json)?;
     let mut grouped = BulkRequest::default();
     for (i, op) in req.operations.into_iter().enumerate() {
         if op.index.trim().is_empty() {

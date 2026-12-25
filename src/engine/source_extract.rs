@@ -40,12 +40,14 @@ impl<'a> JsonLeaf<'a> {
 
     #[inline]
     pub(crate) fn as_i64(self) -> Option<i64> {
+        // i64::MAX rounds up to 2^63 as an f64, so the upper bound is exclusive.
+        const I64_RANGE: std::ops::Range<f64> = i64::MIN as f64..-(i64::MIN as f64);
         match self {
             Self::I64(n) => Some(n),
-            Self::U64(n) => Some(n.min(i64::MAX as u64) as i64),
-            Self::F64(f) => (f.is_finite() && f.fract() == 0.0).then_some(f as i64),
+            Self::U64(n) => i64::try_from(n).ok(),
+            Self::F64(f) if I64_RANGE.contains(&f) && f.fract() == 0.0 => Some(f as i64),
             Self::Str(s) => s.trim().parse::<i64>().ok(),
-            Self::Bool(_) => None,
+            Self::F64(_) | Self::Bool(_) => None,
         }
     }
 

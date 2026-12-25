@@ -125,6 +125,51 @@ fn boolean_groups_keep_defaults_scores_and_highlight_scope() -> Result<()> {
 }
 
 #[test]
+fn dis_max_preserves_scoring_and_filter_context() -> Result<()> {
+    let (schema, index) = fixture()?;
+    let searcher = index.reader()?.searcher();
+    let hits = |raw: Value| -> Result<Vec<(Score, DocAddress)>> {
+        let compiled = compile_es_query(&raw, &schema, &index)?;
+        Ok(searcher.search(&compiled.query, &TopDocs::with_limit(4).order_by_score())?)
+    };
+    let risk = json!({"match":{"body":"risk"}});
+    let market = json!({"match":{"body":"market"}});
+    let group = json!({"dis_max":{"queries":[risk,market]}});
+    assert_eq!(
+        hits(json!({"dis_max":{"queries":[risk]}}))?,
+        hits(risk.clone())?
+    );
+    let mut individual = hits(risk)?;
+    individual.extend(hits(market)?);
+    let scores = hits(group.clone())?;
+    assert_eq!(scores.len(), 4);
+    for (score, addr) in scores {
+        let best = individual
+            .iter()
+            .filter(|(_, doc)| *doc == addr)
+            .map(|(s, _)| *s)
+            .reduce(Score::max)
+            .unwrap();
+        assert_eq!(score, best);
+    }
+    let compiled = compile_es_query(&group, &schema, &index)?;
+    assert_eq!(compiled.highlight.terms["body"].len(), 2);
+    let filtered = json!({"bool":{"filter":{"dis_max":{"queries":[
+        {"match":{"body":"credit"}},{"match":{"body":"outlook"}}
+    ]}}}});
+    let compiled = compile_es_query(&filtered, &schema, &index)?;
+    assert!(compiled.highlight.terms.is_empty());
+    assert_eq!(
+        searcher.search(&compiled.query, &tantivy::collector::Count)?,
+        2
+    );
+    let repeated = json!({"dis_max":{"queries":[{"match_all":{}},{"match_all":{}}],
+        "tie_breaker":0.5}});
+    assert_eq!(hits(repeated)?, hits(json!({"match_all":{"boost":1.5}}))?);
+    Ok(())
+}
+
+#[test]
 fn nested_queries_preserve_parent_context_and_dotted_fields() -> Result<()> {
     let (schema, index) = fixture()?;
     let searcher = index.reader()?.searcher();

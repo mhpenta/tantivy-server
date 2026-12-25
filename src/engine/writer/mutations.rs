@@ -197,7 +197,9 @@ impl PendingDocuments {
         id: &str,
     ) -> Result<Option<Value>> {
         match self.sources.get(id) {
-            Some(Some(raw)) => Ok(Some(serde_json::from_slice(raw)?)),
+            Some(Some(raw)) => serde_json::from_slice(raw)
+                .map(Some)
+                .map_err(AppError::StoredJson),
             Some(None) => Ok(None),
             None => ManagedIndex::read_document(searcher, schema, id),
         }

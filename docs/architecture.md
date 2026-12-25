@@ -53,6 +53,27 @@ A `bool.boost` must be finite and nonnegative. A nested `function_score` checks 
 
 When a single-index search requests both hits (`size > 0`) and aggregations without `collapse` or `post_filter`, the engine composes the hits collector with fast-batch and native aggregation collectors in a single postings traversal. A Tantivy `Warmer` pre-warms numeric and date fast-field columns on newly committed or merged segments before publication and garbage-collects cache entries by live `SearcherGeneration`.
 
+### Ranking alternatives with `dis_max`
+
+Use `dis_max` when several clauses express the same intent. For a company lookup, an exact ticker match can compete with a name match and a name prefix.
+
+```json
+{
+  "query": {
+    "dis_max": {
+      "queries": [
+        { "term": { "ticker": { "value": "CAT", "boost": 10 } } },
+        { "match": { "name": "cat" } },
+        { "match_phrase_prefix": { "name": "cat" } }
+      ],
+      "tie_breaker": 0.1
+    }
+  }
+}
+```
+
+Supply a nonempty `queries` array. A document must match at least one clause. The highest score counts in full, and `tie_breaker` sets the fraction of each other score to add. It defaults to `0` and accepts values through `1`. With scores of 6, 4 and 2, the example yields 6.6. An optional `boost` scales the combined score. You can name the group and its children independently with `_name`.
+
 ### Segment compaction and storage inspection
 
 - `POST /{index}/_forcemerge` and `POST /_forcemerge` accept `max_num_segments` (positive integer), `only_expunge_deletes` (default `false`) and `flush` (default `true`). By default the writer merges down to one segment. With `only_expunge_deletes=true`, it rewrites every segment containing deleted documents. If you also specify `max_num_segments`, it includes the smallest clean segments needed to meet that cap. The final segment count can be below the cap.

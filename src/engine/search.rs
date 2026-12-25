@@ -1520,11 +1520,47 @@ struct SortedTopDocsCollector {
     fast_field_cache: Option<Arc<FastFieldCache>>,
 }
 
+#[derive(Default)]
 struct SortedSegmentFruit {
     candidates: Vec<SortCandidate>,
     total_matches: u64,
     max_score: Option<f64>,
-    error: Option<TantivyError>,
+}
+
+// Both collectors return at most `limit` candidates per segment. Reuse a lone
+// segment's allocation and only build a global heap when segments compete.
+fn merge_sorted_segments(
+    segments: Vec<tantivy::Result<SortedSegmentFruit>>,
+    specs: &[SortSpec],
+    limit: usize,
+) -> tantivy::Result<(Vec<SortCandidate>, u64, Option<f64>)> {
+    let mut total_matches = 0;
+    let mut max_score: Option<f64> = None;
+    let mut non_empty = Vec::new();
+    for segment in segments {
+        let segment = segment?;
+        total_matches += segment.total_matches;
+        if let Some(score) = segment.max_score {
+            max_score = Some(max_score.map_or(score, |best| best.max(score)));
+        }
+        if !segment.candidates.is_empty() {
+            non_empty.push(segment.candidates);
+        }
+    }
+
+    let cmp = |a: &SortCandidate, b: &SortCandidate| cmp_sort_candidate(a, b, specs);
+    let sorted = if non_empty.len() <= 1 {
+        let mut candidates = non_empty.pop().unwrap_or_default();
+        candidates.sort_by(cmp);
+        candidates
+    } else {
+        let mut heap = TopKHeap::new(limit);
+        for candidate in non_empty.into_iter().flatten() {
+            heap.push_with(candidate, cmp);
+        }
+        heap.into_sorted_vec(cmp)
+    };
+    Ok((sorted, total_matches, max_score))
 }
 
 // A trailing ascending _id breaks ties. Within one segment the dictionary
@@ -1684,48 +1720,12 @@ impl Collector for SortedTopDocsCollector {
         &self,
         segment_fruits: Vec<<Self::Child as SegmentCollector>::Fruit>,
     ) -> tantivy::Result<Self::Fruit> {
-        let mut total_matches = 0u64;
-        let mut max_score: Option<f64> = None;
-        let mut non_empty_segments: Vec<Vec<SortCandidate>> = Vec::new();
-
-        for fruit in segment_fruits {
-            if let Some(msg) = fruit.error {
-                return Err(msg);
-            }
-            total_matches += fruit.total_matches;
-            if let Some(ms) = fruit.max_score {
-                max_score = Some(max_score.map_or(ms, |m| m.max(ms)));
-            }
-            if !fruit.candidates.is_empty() {
-                non_empty_segments.push(fruit.candidates);
-            }
-        }
-
-        let specs = &self.sort_specs;
-        let sorted = match non_empty_segments.len() {
-            0 => Vec::new(),
-            1 => {
-                let mut only = non_empty_segments.pop().unwrap();
-                only.sort_by(|a, b| cmp_sort_candidate(a, b, specs));
-                only
-            }
-            _ => {
-                let mut merged = TopKHeap::new(self.limit);
-                for seg_cands in non_empty_segments {
-                    for cand in seg_cands {
-                        merged.push_with(cand, |a, b| cmp_sort_candidate(a, b, specs));
-                    }
-                }
-                merged.into_sorted_vec(|a, b| cmp_sort_candidate(a, b, specs))
-            }
-        };
-
-        Ok((sorted, total_matches, max_score))
+        merge_sorted_segments(segment_fruits, &self.sort_specs, self.limit)
     }
 }
 
 impl SegmentCollector for SortedTopDocsSegmentCollector {
-    type Fruit = SortedSegmentFruit;
+    type Fruit = tantivy::Result<SortedSegmentFruit>;
 
     #[inline]
     fn collect(&mut self, doc: DocId, score: Score) {
@@ -1768,29 +1768,24 @@ impl SegmentCollector for SortedTopDocsSegmentCollector {
     }
 
     fn harvest(self) -> Self::Fruit {
-        let mut candidates = self.heap.into_vec();
-        let mut error = self.error;
-        match self.readers.readers.into_inner() {
-            Some(Err(err)) => error = Some(err),
-            Some(Ok(SegmentOrder { ids: Some(ids), .. })) => {
-                for candidate in &mut candidates {
-                    match SegmentOrder::id_key(&ids, candidate.addr.doc_id) {
-                        Ok(id) => candidate.keys.push(id),
-                        Err(err) => {
-                            error = Some(err.into());
-                            break;
-                        }
-                    }
-                }
-            }
-            _ => {}
+        if let Some(error) = self.error {
+            return Err(error);
         }
-        SortedSegmentFruit {
+        let mut candidates = self.heap.into_vec();
+        if let Some(SegmentOrder { ids: Some(ids), .. }) =
+            self.readers.readers.into_inner().transpose()?
+        {
+            for candidate in &mut candidates {
+                candidate
+                    .keys
+                    .push(SegmentOrder::id_key(&ids, candidate.addr.doc_id)?);
+            }
+        }
+        Ok(SortedSegmentFruit {
             candidates,
             total_matches: self.total_matches,
             max_score: self.max_score,
-            error,
-        }
+        })
     }
 }
 
@@ -2094,6 +2089,48 @@ mod tests {
             filter.read_source(raw).unwrap(),
             Some(json!({"a.b":"keep"}))
         );
+    }
+
+    #[test]
+    fn sorted_merge_preserves_ties_totals_scores_and_errors() {
+        let specs = [SortSpec::Score { desc: true }];
+        let hit = |segment, doc, score: Score| SortCandidate {
+            addr: DocAddress::new(segment, doc),
+            score,
+            keys: SortKeys::Single(SortValue::F64(score.into())),
+        };
+        let segments = vec![
+            Ok(SortedSegmentFruit {
+                candidates: vec![hit(1, 0, 7.0), hit(1, 1, 9.0)],
+                total_matches: 3,
+                max_score: Some(9.0),
+            }),
+            // A segment can contribute to the total and maximum even when all
+            // of its hits precede the search_after cursor.
+            Ok(SortedSegmentFruit {
+                candidates: Vec::new(),
+                total_matches: 4,
+                max_score: Some(10.0),
+            }),
+            Ok(SortedSegmentFruit {
+                candidates: vec![hit(0, 2, 7.0)],
+                total_matches: 1,
+                max_score: Some(7.0),
+            }),
+        ];
+        let (hits, total, max_score) = merge_sorted_segments(segments, &specs, 2).unwrap();
+        assert_eq!(total, 8);
+        assert_eq!(max_score, Some(10.0));
+        assert_eq!(
+            hits.iter().map(|hit| hit.addr).collect::<Vec<_>>(),
+            [DocAddress::new(1, 1), DocAddress::new(0, 2)]
+        );
+
+        let error = TantivyError::InvalidArgument("failed segment".into());
+        assert!(matches!(
+            merge_sorted_segments(vec![Ok(SortedSegmentFruit::default()), Err(error)], &specs, 2),
+            Err(TantivyError::InvalidArgument(message)) if message == "failed segment"
+        ));
     }
 
     #[test]

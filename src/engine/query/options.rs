@@ -16,15 +16,16 @@ pub(super) fn checked_boost(raw: &Value, clause: &str) -> Result<Option<Score>> 
 }
 
 pub(super) fn boost_value(value: &Value, clause: &str) -> Result<Score> {
-    value
-        .as_f64()
-        .map(|n| n as Score)
-        .filter(|n| n.is_finite() && *n >= 0.0)
-        .ok_or_else(|| {
-            AppError::Invalid(format!(
-                "{clause}.boost must be a finite non-negative number"
-            ))
-        })
+    value.as_f64().and_then(score_boost).ok_or_else(|| {
+        AppError::Invalid(format!(
+            "{clause}.boost must be a finite non-negative number"
+        ))
+    })
+}
+
+pub(super) fn score_boost(number: f64) -> Option<Score> {
+    let boost = number as Score;
+    (number >= 0.0 && boost.is_finite()).then_some(boost)
 }
 
 fn unsupported(clause: &str, name: &str) -> AppError {
@@ -97,6 +98,7 @@ impl<'a> TryFrom<&'a Value> for MatchInput<'a> {
                     }
                 }
                 let mut input = Self::expanded(query, raw)?;
+                input.options.boost = checked_boost(raw, "match")?;
                 input.options.analyzer = match obj.get("analyzer") {
                     None => None,
                     Some(Value::String(name)) if name == Analyzer::KeywordLowercase.as_str() => {
@@ -138,7 +140,7 @@ impl<'a> MatchInput<'a> {
             options: MatchOptions {
                 operator,
                 analyzer: None,
-                boost: checked_boost(raw, "match")?,
+                boost: None,
             },
             fuzziness: raw.get("fuzziness"),
             minimum_should_match: raw.get("minimum_should_match"),
@@ -154,6 +156,7 @@ pub(super) struct PhraseOptions<'a> {
     pub(super) text: &'a str,
     #[serde(default)]
     pub(super) slop: u32,
+    #[serde(skip)]
     pub(super) boost: Option<Score>,
     #[serde(rename = "analyzer")]
     pub(super) analyzer_override: Option<&'a str>,
@@ -179,9 +182,59 @@ impl<'a> PhraseOptions<'a> {
                 )))
             }
         };
+        options.boost = checked_boost(raw, clause)?;
         options.max_expansions = (clause == "match_phrase_prefix")
             .then_some(options.max_expansions.unwrap_or(DEFAULT_MAX_EXPANSIONS));
         Ok(options)
+    }
+}
+
+fn checked_tie_breaker(raw: &Value, clause: &str) -> Result<Score> {
+    let Some(value) = raw.get("tie_breaker").filter(|v| !v.is_null()) else {
+        return Ok(0.0);
+    };
+    let tie = value
+        .as_f64()
+        .ok_or_else(|| AppError::Invalid(format!("{clause} tie_breaker must be numeric")))?;
+    if !(0.0..=1.0).contains(&tie) {
+        return Err(AppError::Invalid(format!(
+            "{clause} tie_breaker must be in [0.0, 1.0]"
+        )));
+    }
+    Ok(tie as Score)
+}
+
+pub(super) struct DisMaxOptions<'a> {
+    pub(super) queries: &'a [Value],
+    pub(super) tie_breaker: Score,
+    pub(super) boost: Option<Score>,
+}
+
+impl<'a> TryFrom<&'a Value> for DisMaxOptions<'a> {
+    type Error = AppError;
+
+    fn try_from(raw: &'a Value) -> Result<Self> {
+        let obj = raw
+            .as_object()
+            .ok_or_else(|| AppError::Invalid("dis_max must be an object".into()))?;
+        let queries = obj
+            .get("queries")
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty())
+            .ok_or_else(|| {
+                AppError::Invalid("dis_max requires a non-empty 'queries' array".into())
+            })?;
+        for key in obj.keys() {
+            match key.as_str() {
+                "queries" | "_name" | "tie_breaker" | "boost" => {}
+                other => return Err(unsupported("dis_max", other)),
+            }
+        }
+        Ok(Self {
+            queries,
+            tie_breaker: checked_tie_breaker(raw, "dis_max")?,
+            boost: checked_boost(raw, "dis_max")?,
+        })
     }
 }
 
@@ -218,34 +271,39 @@ impl<'a> TryFrom<&'a Value> for MultiMatchOptions<'a> {
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("best_fields");
-        let (mode, boost) = match kind {
+        let mode = match kind {
             "best_fields" | "most_fields" => {
-                let mut input = MatchInput::expanded(query, raw)?;
-                // Each field uses its mapped analyzer and its own ^boost.
-                // Apply the overall boost once after combining the queries.
-                let boost = input.options.boost.take();
-                let mode = if kind == "best_fields" {
+                let input = MatchInput::expanded(query, raw)?;
+                if kind == "best_fields" {
                     MultiMatchType::BestFields(input)
                 } else {
                     MultiMatchType::MostFields(input)
-                };
-                (mode, boost)
+                }
             }
             "phrase" | "phrase_prefix" => {
-                // Multi-match ignores malformed optional numbers. Standalone
-                // phrase queries validate those fields strictly.
+                // Keep defaults for non-integer options, but never truncate a
+                // supplied u64 into a different phrase query.
+                let limit = |name: &str, default: u32| {
+                    let Some(n) = obj.get(name).and_then(Value::as_u64) else {
+                        return Ok(default);
+                    };
+                    u32::try_from(n).map_err(|_| {
+                        AppError::Invalid(format!(
+                            "multi_match.{name} must not exceed {}",
+                            u32::MAX
+                        ))
+                    })
+                };
                 let phrase = PhraseOptions {
                     text,
-                    slop: obj.get("slop").and_then(Value::as_u64).unwrap_or(0) as u32,
-                    max_expansions: (kind == "phrase_prefix").then(|| {
-                        obj.get("max_expansions")
-                            .and_then(Value::as_u64)
-                            .map_or(DEFAULT_MAX_EXPANSIONS, |n| n as u32)
-                    }),
+                    slop: limit("slop", 0)?,
+                    max_expansions: (kind == "phrase_prefix")
+                        .then(|| limit("max_expansions", DEFAULT_MAX_EXPANSIONS))
+                        .transpose()?,
                     analyzer_override: None,
                     boost: None,
                 };
-                (MultiMatchType::Phrase(phrase), boost(raw))
+                MultiMatchType::Phrase(phrase)
             }
             other => {
                 return Err(AppError::Invalid(format!(
@@ -253,20 +311,10 @@ impl<'a> TryFrom<&'a Value> for MultiMatchOptions<'a> {
                 )))
             }
         };
-        let tie_breaker = match obj.get("tie_breaker") {
-            None | Some(Value::Null) => 0.0,
-            Some(value) => {
-                let tie = value.as_f64().ok_or_else(|| {
-                    AppError::Invalid("multi_match tie_breaker must be numeric".into())
-                })?;
-                if !(0.0..=1.0).contains(&tie) {
-                    return Err(AppError::Invalid(
-                        "multi_match tie_breaker must be in [0.0, 1.0]".into(),
-                    ));
-                }
-                tie as Score
-            }
-        };
+        // Each field has its own ^boost. Apply the overall boost once, after
+        // combining the queries, regardless of the multi_match mode.
+        let boost = checked_boost(raw, "multi_match")?;
+        let tie_breaker = checked_tie_breaker(raw, "multi_match")?;
         Ok(Self {
             fields,
             mode,
@@ -276,17 +324,31 @@ impl<'a> TryFrom<&'a Value> for MultiMatchOptions<'a> {
     }
 }
 
-pub(super) fn parse_field_boost(field: &str) -> (&str, Option<Score>) {
-    if let Some((name, suffix)) = field.rsplit_once('^') {
-        if let Ok(boost) = suffix.parse::<f64>() {
-            return (name, boost.is_finite().then_some(boost as Score));
+pub(super) fn parse_field_boost<'a>(
+    selector: &'a str,
+    clause: &str,
+) -> Result<(&'a str, Option<Score>)> {
+    let (name, boost) = match selector.split_once('^') {
+        Some((name, suffix)) => {
+            let boost = suffix
+                .parse::<f64>()
+                .ok()
+                .and_then(score_boost)
+                .ok_or_else(|| {
+                    AppError::Invalid(format!(
+                        "invalid {clause} field boost '{selector}', expected field^number"
+                    ))
+                })?;
+            (name, Some(boost))
         }
+        None => (selector, None),
+    };
+    if name.trim().is_empty() {
+        return Err(AppError::Invalid(format!(
+            "{clause} field name cannot be empty"
+        )));
     }
-    (field, None)
-}
-
-pub(super) fn boost(raw: &Value) -> Option<Score> {
-    raw.get("boost").and_then(Value::as_f64).map(|b| b as Score)
+    Ok((name, boost))
 }
 
 pub(super) struct QueryStringOptions<'a> {
@@ -563,7 +625,7 @@ impl<'a> TryFrom<&'a Value> for TermsOptions<'a> {
         Ok(Self {
             field,
             values,
-            boost: boost(raw),
+            boost: checked_boost(raw, "terms")?,
         })
     }
 }

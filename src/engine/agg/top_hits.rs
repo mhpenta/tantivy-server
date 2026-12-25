@@ -11,7 +11,7 @@ use crate::engine::search::{
     annotate_hits, cmp_sort_keys, execute_single_index_hits, HitContext, SearchContext, SortSpec,
     SourceFilter,
 };
-use crate::error::Result;
+use crate::error::{AppError, Result};
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -34,7 +34,7 @@ struct TopHitsOptions<'a> {
 
 impl<'a> TopHitsOptions<'a> {
     fn parse(raw: &'a Map<String, Value>, schema: &CompiledSchema) -> Result<Self> {
-        let page = Page::deserialize(raw)?;
+        let page = Page::deserialize(raw).map_err(AppError::invalid_json)?;
         let sort = raw.get("sort");
         let sort_specs = match sort {
             Some(value) => SortSpec::parse_es_sort(value, schema)?,

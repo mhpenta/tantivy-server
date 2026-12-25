@@ -99,7 +99,7 @@ impl SearchRequest {
             track_scores,
             min_score,
             timeout,
-        } = SearchOptions::deserialize(&body)?;
+        } = SearchOptions::deserialize(&body).map_err(AppError::invalid_json)?;
         let timeout = timeout.map(SearchTimeout::duration).transpose()?;
         let obj = body
             .as_object_mut()

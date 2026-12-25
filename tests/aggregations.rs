@@ -9,7 +9,7 @@ async fn fixture() -> (TempDir, Engine) {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(
         DataConfig {
-            dir: dir.path().to_string_lossy().into_owned(),
+            dir: dir.path().to_path_buf(),
             ..Default::default()
         },
         WriterConfig {
@@ -614,7 +614,7 @@ async fn single_pass_hits_and_aggs_matches_separate_execution() {
     let dir = TempDir::new().unwrap();
     let engine = Engine::open(
         DataConfig {
-            dir: dir.path().to_string_lossy().into(),
+            dir: dir.path().to_path_buf(),
             ..Default::default()
         },
         WriterConfig {

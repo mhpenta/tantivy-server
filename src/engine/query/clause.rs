@@ -9,13 +9,13 @@ use super::function_score::compile_function_score;
 use super::intervals::IntervalOptions;
 use super::named::query_name;
 use super::options::{
-    self, MatchInput, MultiMatchOptions, NestedOptions, Operator, PatternKind, PhraseOptions,
-    QueryStringOptions, TermOptions, TermsOptions,
+    self, DisMaxOptions, MatchInput, MultiMatchOptions, NestedOptions, Operator, PatternKind,
+    PhraseOptions, QueryStringOptions, TermOptions, TermsOptions,
 };
 use super::{
-    apply_boost, compile_exists, compile_ids, compile_match_field, compile_multi_match,
-    compile_pattern, compile_phrase_field, compile_term, compile_terms, query_string, range,
-    ClauseContext, CompileContext, HighlightSpec,
+    apply_boost, compile_dis_max, compile_exists, compile_ids, compile_match_field,
+    compile_multi_match, compile_pattern, compile_phrase_field, compile_term, compile_terms,
+    query_string, range, ClauseContext, CompileContext, HighlightSpec,
 };
 use crate::error::{AppError, Result};
 
@@ -102,6 +102,7 @@ pub(super) fn compile(
         }
         "more_like_this" => super::similar::compile(value, ctx)?,
         "bool" => BoolOptions::try_from(value)?.compile(mode, hl, ctx)?,
+        "dis_max" => compile_dis_max(DisMaxOptions::try_from(value)?, mode, hl, ctx)?,
         "term" => {
             priority = Priority::Exact;
             compile_term(TermOptions::try_from(value)?, ctx.now_ms, schema, mode, hl)?

@@ -302,7 +302,7 @@ impl Engine {
 }
 
 pub(crate) struct BulkResolver {
-    registry: Registry,
+    registry: Arc<Registry>,
 }
 
 impl BulkResolver {

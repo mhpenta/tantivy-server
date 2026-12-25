@@ -33,6 +33,12 @@ cors:
 backup:
   # Supports file:///path, local:///path, gs://bucket/prefix, or s3://bucket/prefix
   store: ""
+  # Deadline per aws or gcloud command, in seconds. Increase for slow transfers.
+  command_timeout_secs: 300
+  # Optional S3-compatible endpoint and region. Path style puts the bucket in the URL path.
+  endpoint: ""
+  region: ""
+  force_path_style: false
   gcs_bucket: ""
   gcs_prefix: "snapshots"
   schedule: "" # 5-field UTC cron expression, e.g. "0 2 * * *"

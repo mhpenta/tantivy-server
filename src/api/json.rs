@@ -176,7 +176,7 @@ async fn read_body<S: Send + Sync, T: DeserializeOwned>(
     }
     serde_json::from_slice(&bytes)
         .map(Some)
-        .map_err(|e| AppError::from(e).into_response())
+        .map_err(|e| AppError::invalid_json(e).into_response())
 }
 
 impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for AppJson<T> {

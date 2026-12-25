@@ -82,9 +82,10 @@ impl Engine {
 
     pub(crate) async fn health_report(&self) -> HealthReport {
         let mut issues = Vec::new();
-        let required = &self.data_cfg.required_file;
-        if !required.is_empty() && !tokio::fs::try_exists(required).await.unwrap_or(false) {
-            issues.push(format!("required_file missing: {required}"));
+        if let Some(required) = &self.data_cfg.required_file {
+            if !tokio::fs::try_exists(required).await.unwrap_or(false) {
+                issues.push(format!("required_file missing: {}", required.display()));
+            }
         }
 
         // Read each index once. Readiness checks concrete names, including

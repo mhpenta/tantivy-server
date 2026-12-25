@@ -193,7 +193,7 @@ impl HighlightRequest {
             .get("fields")
             .and_then(Value::as_object)
             .ok_or_else(|| AppError::Invalid("highlight requires 'fields' object".into()))?;
-        let defaults = HighlightOptions::deserialize(raw)?;
+        let defaults = HighlightOptions::deserialize(raw).map_err(AppError::invalid_json)?;
         let plain = defaults
             .style
             .is_some_and(|s| s.eq_ignore_ascii_case("plain"));
@@ -229,7 +229,7 @@ impl HighlightRequest {
         let mut fields = BTreeMap::new();
         for (name, value) in fields_obj {
             let opts = if value.is_object() {
-                HighlightOptions::deserialize(value)?
+                HighlightOptions::deserialize(value).map_err(AppError::invalid_json)?
             } else {
                 HighlightOptions::default()
             };

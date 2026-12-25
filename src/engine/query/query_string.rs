@@ -11,7 +11,7 @@ use tantivy::{Index, Score, Term};
 use crate::engine::highlight::wildcard_matches;
 use crate::engine::query::boolean::at_least;
 use crate::engine::query::options::{
-    Operator, PatternInput, PatternKind, PatternOptions, QueryStringOptions,
+    parse_field_boost, Operator, PatternInput, PatternKind, PatternOptions, QueryStringOptions,
 };
 use crate::engine::query::range::{self, DateBounds};
 use crate::engine::query::{
@@ -54,26 +54,7 @@ fn resolve_fields<'a, 's>(
     let mut fields = BTreeMap::<_, Target>::new();
     let mut display_only = None;
     for selector in selectors {
-        let (name, boost) = match selector.split_once('^') {
-            Some((name, suffix)) => {
-                let boost = suffix
-                    .parse::<Score>()
-                    .ok()
-                    .filter(|b| b.is_finite() && *b >= 0.0)
-                    .ok_or_else(|| {
-                        AppError::Invalid(format!(
-                            "invalid query_string field boost '{selector}', expected field^number"
-                        ))
-                    })?;
-                (name, Some(boost))
-            }
-            None => (selector, None),
-        };
-        if name.trim().is_empty() {
-            return Err(AppError::Invalid(
-                "query_string field name cannot be empty".into(),
-            ));
-        }
+        let (name, boost) = parse_field_boost(selector, "query_string")?;
         let pattern = name.contains(['*', '?']);
         let mut add = |spec: &'a FieldSpec| -> Result<()> {
             if spec.indexed || spec.fast {

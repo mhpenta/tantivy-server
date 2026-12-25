@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
 use axum::extract::{Path, State};
@@ -8,6 +9,7 @@ use serde_json::{json, Map, Value};
 
 use super::json::{DefaultJson, EsJson, EsQuery};
 use crate::api::{split_index_names, SharedState};
+use crate::engine::index::IndexDiskUsage;
 use crate::engine::writer::ForceMergeOptions;
 use crate::engine::{AliasOp, AliasOptions, CreateIndexRequest};
 use crate::error::Result;
@@ -154,21 +156,23 @@ pub struct DiskUsageParams {
 pub async fn disk_usage_all(
     State(state): State<SharedState>,
     EsQuery(params): EsQuery<DiskUsageParams>,
-) -> Result<Json<Value>> {
+) -> Result<Json<BTreeMap<String, IndexDiskUsage>>> {
     let _ = params.run_expensive_tasks;
-    let usage = state.engine.disk_usage(&[], params.flush).await?;
-    Ok(Json(serde_json::to_value(usage)?))
+    state.engine.disk_usage(&[], params.flush).await.map(Json)
 }
 
 pub async fn disk_usage_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
     EsQuery(params): EsQuery<DiskUsageParams>,
-) -> Result<Json<Value>> {
+) -> Result<Json<BTreeMap<String, IndexDiskUsage>>> {
     let _ = params.run_expensive_tasks;
     let names = split_index_names(&index);
-    let usage = state.engine.disk_usage(&names, params.flush).await?;
-    Ok(Json(serde_json::to_value(usage)?))
+    state
+        .engine
+        .disk_usage(&names, params.flush)
+        .await
+        .map(Json)
 }
 
 pub async fn get_aliases_all(State(state): State<SharedState>) -> Result<Json<Value>> {

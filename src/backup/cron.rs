@@ -233,7 +233,7 @@ mod tests {
             ..Default::default()
         };
         let data = crate::config::DataConfig {
-            dir: tmp.path().join("data").display().to_string(),
+            dir: tmp.path().join("data"),
             ..Default::default()
         };
         let engine = crate::engine::Engine::open(data, Default::default()).unwrap();

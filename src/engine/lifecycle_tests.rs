@@ -21,7 +21,7 @@ const LIMIT: Duration = Duration::from_secs(5);
 async fn setup() -> (tempfile::TempDir, Arc<Engine>, Arc<BackupManager>) {
     let dir = tempfile::tempdir().unwrap();
     let data = DataConfig {
-        dir: dir.path().join("data").display().to_string(),
+        dir: dir.path().join("data"),
         ..Default::default()
     };
     let writer = WriterConfig {
@@ -44,6 +44,37 @@ async fn setup() -> (tempfile::TempDir, Arc<Engine>, Arc<BackupManager>) {
         .unwrap()
         .unwrap();
     (dir, engine, Arc::new(manager))
+}
+
+#[tokio::test]
+async fn bulk_resolution_keeps_one_catalog_view_across_publications() -> crate::error::Result<()> {
+    let (_dir, engine, _) = setup().await;
+    let original = engine.get_index("idx").await?;
+    let references = Arc::strong_count(&original);
+    let before = engine.bulk_resolver().await;
+    // A snapshot shares the registry instead of cloning every index handle.
+    assert_eq!(Arc::strong_count(&original), references);
+    engine
+        .update_aliases(vec![AliasOp::Add {
+            index: "idx".into(),
+            alias: "current".into(),
+        }])
+        .await?;
+    let aliased = engine.bulk_resolver().await;
+    assert!(before.resolve("current").is_err());
+    engine.delete_index("idx").await?;
+    let deleted = engine.bulk_resolver().await;
+    engine.create_index("idx", Default::default()).await?;
+    let after = engine.bulk_resolver().await;
+
+    assert!(Arc::ptr_eq(&aliased.resolve("current")?, &original));
+    assert!(Arc::ptr_eq(&before.resolve("idx")?, &original));
+    assert!(!original.is_open().await);
+    assert!(deleted.resolve("idx").is_err());
+    assert!(after.resolve("current").is_err());
+    assert!(!Arc::ptr_eq(&after.resolve("idx")?, &original));
+    engine.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -136,6 +167,42 @@ async fn explicit_close_survives_restart_but_shutdown_leaves_open_indexes_open()
     assert_eq!(opened.uuid, created.uuid);
     assert!(opened.disk_size_bytes > 0);
     restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn snapshot_admission_is_exclusive_and_checks_published_names_after_restart() {
+    let (dir, engine, manager) = setup().await;
+    // Neither worker can finish while snapshot_indexes is waiting for the catalog.
+    let gate = engine.catalog.registry.write().await;
+    let (a, b) = tokio::join!(
+        manager.start_snapshot("snap", Default::default()),
+        manager.start_snapshot("snap", Default::default())
+    );
+    assert!(matches!(
+        (a, b),
+        (Ok(()), Err(AppError::Conflict(_))) | (Err(AppError::Conflict(_)), Ok(()))
+    ));
+    drop(gate);
+    timeout(LIMIT, manager.stop()).await.unwrap();
+    let cfg = BackupConfig {
+        store: dir.path().join("backups").display().to_string(),
+        ..Default::default()
+    };
+    let restarted = Arc::new(
+        BackupManager::from_config(cfg, engine.clone(), Default::default())
+            .unwrap()
+            .unwrap(),
+    );
+    assert!(matches!(
+        restarted.start_snapshot("snap", Default::default()).await,
+        Err(AppError::Conflict(_))
+    ));
+    assert_eq!(
+        restarted.snapshot_status("snap").await.unwrap().status,
+        crate::backup::SnapshotState::Completed
+    );
+    restarted.stop().await;
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -292,6 +359,64 @@ async fn failed_install_preserves_previous_index_and_cleans_staging() {
         assert_eq!(dir.path().join("data").read_dir().unwrap().count(), 1);
     }
     engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn batch_install_failure_rolls_back_new_and_replaced_indexes() {
+    let (dir, engine, _) = setup().await;
+    let src = dir.path().join("source");
+    engine.snapshot_copy("idx", &src).await.unwrap();
+    let old = engine.get_index("idx").await.unwrap();
+    old.put_document("live", json!({}), false, RefreshPolicy::WaitFor)
+        .await
+        .unwrap();
+    let mut stages = Vec::new();
+    for name in ["last", "idx", "added"] {
+        stages.push(engine.stage_restore(name, src.clone()).await.unwrap());
+    }
+    // Force failure when opening the last replacement, after all validations.
+    let root = &engine.catalog.root_dir;
+    let last = fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| load_metadata(p).is_ok_and(|meta| meta.name == "last"))
+        .unwrap();
+    fs::remove_file(last.join("meta.json")).unwrap();
+    assert!(engine.restore_staged(stages).await.is_err());
+    assert!(Arc::ptr_eq(&engine.get_index("idx").await.unwrap(), &old));
+    assert!(old.get_document("live").await.unwrap().is_some());
+    old.put_document("after", json!({}), false, RefreshPolicy::WaitFor)
+        .await
+        .unwrap();
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    assert!(engine.get_index("added").await.is_err());
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_reverts_an_interrupted_restore_batch() {
+    let (_dir, engine, _) = setup().await;
+    let root = &engine.catalog.root_dir;
+    let pending = root.join(".restore-pending");
+    let idx = engine.get_index("idx").await.unwrap();
+    let stage = root.join(".creating-test");
+    engine.snapshot_copy("idx", &stage).await.unwrap();
+    idx.put_document("live", json!({}), false, RefreshPolicy::WaitFor)
+        .await
+        .unwrap();
+    engine.shutdown().await;
+    fs::create_dir_all(pending.join("old")).unwrap();
+    fs::create_dir_all(pending.join("new/added")).unwrap();
+    fs::rename(&idx.dir, pending.join("old/idx")).unwrap();
+    fs::rename(stage, &idx.dir).unwrap();
+    fs::create_dir(root.join("added")).unwrap();
+    let restarted =
+        Engine::open(engine.data_cfg.clone(), engine.catalog.writer_cfg.clone()).unwrap();
+    let restored = restarted.get_index("idx").await.unwrap();
+    assert!(restored.get_document("live").await.unwrap().is_some());
+    assert!(!root.join("added").exists());
+    assert!(!pending.exists());
+    restarted.shutdown().await;
 }
 
 #[tokio::test]

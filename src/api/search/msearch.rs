@@ -99,7 +99,9 @@ async fn item(state: &SharedState, default: &[String], pair: (Bytes, Bytes)) -> 
     let names = if metadata.trim_ascii().is_empty() {
         default.to_vec()
     } else {
-        let QueryValue(Value::Object(header)) = serde_json::from_slice(&metadata)? else {
+        let QueryValue(Value::Object(header)) =
+            serde_json::from_slice(&metadata).map_err(AppError::invalid_json)?
+        else {
             return Err(AppError::Invalid("msearch header must be an object".into()));
         };
         if let Some(k) = header.keys().find(|k| *k != "index") {
@@ -112,7 +114,9 @@ async fn item(state: &SharedState, default: &[String], pair: (Bytes, Bytes)) -> 
             None => default.to_vec(),
         }
     };
-    let QueryValue(Value::Object(obj)) = serde_json::from_slice(&body)? else {
+    let QueryValue(Value::Object(obj)) =
+        serde_json::from_slice(&body).map_err(AppError::invalid_json)?
+    else {
         return Err(AppError::Invalid("msearch body must be an object".into()));
     };
     if obj.contains_key("scroll") {

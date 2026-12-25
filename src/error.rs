@@ -65,6 +65,9 @@ pub enum AppError {
     #[error("corrupt stored document: {0}")]
     StoredJson(#[source] serde_json::Error),
 
+    #[error("JSON serialization failed: {0}")]
+    SerializeJson(#[source] serde_json::Error),
+
     #[error("filesystem error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -84,12 +87,6 @@ impl From<tantivy::TantivyError> for AppError {
             tantivy::TantivyError::InvalidArgument(msg) => AppError::Invalid(msg),
             other => AppError::Tantivy(other.into()),
         }
-    }
-}
-
-impl From<serde_json::Error> for AppError {
-    fn from(err: serde_json::Error) -> Self {
-        AppError::Invalid(format!("json parse error: {err}"))
     }
 }
 
@@ -134,6 +131,12 @@ impl<'a> ErrorInfo<'a> {
 }
 
 impl AppError {
+    // JSON errors also come from storage and response serialization. Only
+    // request decoders should report them as client errors.
+    pub(crate) fn invalid_json(err: serde_json::Error) -> Self {
+        Self::Invalid(format!("json parse error: {err}"))
+    }
+
     pub fn status_and_type(&self) -> (StatusCode, &'static str, Option<String>, bool) {
         let info = self.info();
         (
@@ -196,6 +199,7 @@ impl AppError {
                 ErrorInfo::new(StatusCode::PAYLOAD_TOO_LARGE, "content_too_long_exception")
             }
             AppError::StoredJson(_)
+            | AppError::SerializeJson(_)
             | AppError::Io(_)
             | AppError::Tantivy(_)
             | AppError::Worker(_)

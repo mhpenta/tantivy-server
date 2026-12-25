@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::RwLock;
@@ -165,13 +166,31 @@ impl BackupManager {
     ) -> Result<()> {
         validate_snapshot_name(snapshot_name)?;
 
-        let mut jobs = self.admit().await?;
-        if jobs.contains_key(snapshot_name) {
-            return Err(AppError::Conflict(format!(
-                "snapshot '{snapshot_name}' already exists"
-            )));
-        }
-        jobs.insert(
+        // Reserve the operation through the manifest check and handoff to the
+        // worker. Status readers need the jobs lock while the store is busy.
+        let _reservation = {
+            let _admission = self.admit().await?;
+            self.operations.token()
+        };
+        let (store, layout) = self.store.clone();
+        let upload = SnapshotUpload {
+            store,
+            layout,
+            name: snapshot_name.to_owned(),
+            private_keys: Mutex::default(),
+        };
+        let upload = crate::blocking(move || {
+            if upload.is_published()? {
+                return Err(AppError::Conflict(format!(
+                    "snapshot '{}' already exists",
+                    upload.name
+                )));
+            }
+            Ok(Arc::new(upload))
+        })
+        .await?;
+        // A failed attempt has no completion marker and can be retried.
+        self.jobs.write().await.insert(
             snapshot_name.to_string(),
             SnapshotStatus {
                 name: snapshot_name.to_string(),
@@ -184,19 +203,15 @@ impl BackupManager {
         );
 
         let mgr = Arc::clone(self);
-        let name = snapshot_name.to_string();
         self.operations.spawn(async move {
-            mgr.run_snapshot(&name, req).await;
+            mgr.run_snapshot(upload, req).await;
         });
         Ok(())
     }
 
     pub async fn list_snapshots(&self) -> Result<Vec<SnapshotSummary>> {
         let (store, layout) = self.store.clone();
-        let refs = tokio::task::spawn_blocking(move || list_completed_snapshots(&store, &layout))
-            .await
-            .map_err(|e| AppError::Internal(format!("list snapshots panicked: {e}")))??
-            .0;
+        let (refs, _) = crate::blocking(move || list_completed_snapshots(&store, &layout)).await?;
 
         let mut out = Vec::with_capacity(refs.len() + 1);
         let mut seen = HashSet::new();
@@ -231,24 +246,19 @@ impl BackupManager {
         let (store, layout) = self.store.clone();
         validate_snapshot_name(snapshot_name)?;
 
-        {
-            let jobs = self.jobs.read().await;
-            if let Some(job) = jobs.get(snapshot_name) {
-                if job.status != SnapshotState::Completed {
-                    return Ok(job.clone());
-                }
-            }
-        }
+        let failed = match self.jobs.read().await.get(snapshot_name).cloned() {
+            Some(job) if job.status == SnapshotState::Running => return Ok(job),
+            other => other,
+        };
 
         let name_owned = snapshot_name.to_string();
-        let manifest = tokio::task::spawn_blocking(move || -> Result<SnapshotManifest> {
-            let bytes = store.read_bytes(&layout.manifest_path(&name_owned), MAX_MANIFEST_BYTES)?;
-            let manifest: SnapshotManifest = serde_json::from_slice(&bytes)?;
-            validate_manifest(&layout, &name_owned, &manifest)?;
-            Ok(manifest)
-        })
-        .await
-        .map_err(|e| AppError::Internal(format!("snapshot status panicked: {e}")))??;
+        // A remote write can succeed even when its acknowledgement is lost.
+        // Only report a failed attempt if there is no published manifest.
+        let manifest =
+            match crate::blocking(move || read_manifest(&store, &layout, &name_owned)).await {
+                Err(err @ AppError::NotFound(_)) => return failed.ok_or(err),
+                result => result?,
+            };
 
         Ok(SnapshotStatus {
             name: snapshot_name.to_string(),
@@ -281,8 +291,7 @@ impl BackupManager {
                 result
             })
         };
-        job.await
-            .map_err(|e| AppError::Internal(format!("restore worker failed: {e}")))?
+        job.await?
     }
 
     async fn restore_snapshot_inner(
@@ -294,22 +303,14 @@ impl BackupManager {
         req: RestoreRequest,
     ) -> Result<()> {
         let name_owned = snapshot_name.to_string();
-        let store_c = store.clone();
-        let layout_c = layout.clone();
-        let manifest = tokio::task::spawn_blocking(move || -> Result<SnapshotManifest> {
-            let bytes =
-                store_c.read_bytes(&layout_c.manifest_path(&name_owned), MAX_MANIFEST_BYTES)?;
-            let manifest: SnapshotManifest = serde_json::from_slice(&bytes)?;
-            validate_manifest(&layout_c, &name_owned, &manifest)?;
-            Ok(manifest)
-        })
-        .await
-        .map_err(|e| AppError::Internal(format!("read manifest panicked: {e}")))??;
+        let manifest_store = store.clone();
+        let manifest =
+            crate::blocking(move || read_manifest(&manifest_store, &layout, &name_owned)).await?;
 
         let selected: Vec<ManifestIndex> = if req.indexes.is_empty() {
             manifest.indexes
         } else {
-            let by_name: HashMap<String, ManifestIndex> = manifest
+            let mut by_name: HashMap<String, ManifestIndex> = manifest
                 .indexes
                 .into_iter()
                 .map(|m| (m.name.clone(), m))
@@ -322,10 +323,10 @@ impl BackupManager {
                         "duplicate index '{idx_name}' in restore request"
                     )));
                 }
-                let item = by_name.get(idx_name).ok_or_else(|| {
+                let item = by_name.remove(idx_name).ok_or_else(|| {
                     AppError::Invalid(format!("index '{idx_name}' is absent from snapshot"))
                 })?;
-                out.push(item.clone());
+                out.push(item);
             }
             out
         };
@@ -333,6 +334,7 @@ impl BackupManager {
         let started = Instant::now();
         tracing::info!(snapshot = %snapshot_name, indexes = selected.len(), "snapshot restore started");
 
+        let mut staged = Vec::with_capacity(selected.len());
         for item in selected {
             let base = temp_dir.to_owned();
             let store_dl = store.clone();
@@ -359,8 +361,9 @@ impl BackupManager {
                 Ok(temp_root)
             })
             .await?;
-            engine.restore_from(&item.name, temp_root).await?;
+            staged.push(engine.stage_restore(&item.name, temp_root).await?);
         }
+        engine.restore_staged(staged).await?;
 
         tracing::info!(
             snapshot = %snapshot_name,
@@ -388,10 +391,11 @@ impl BackupManager {
         })
     }
 
-    async fn run_snapshot(&self, snapshot_name: &str, req: SnapshotRequest) {
+    async fn run_snapshot(&self, upload: Arc<SnapshotUpload>, req: SnapshotRequest) {
         let started = Instant::now();
+        let snapshot_name = upload.name.as_str();
         tracing::info!(snapshot = %snapshot_name, indexes = ?req.indexes, "snapshot started");
-        let res = AssertUnwindSafe(self.execute_snapshot(snapshot_name, req))
+        let res = AssertUnwindSafe(self.execute_snapshot(Arc::clone(&upload), req))
             .catch_unwind()
             .await
             .unwrap_or_else(|_| Err(AppError::Internal("snapshot worker panicked".into())));
@@ -410,6 +414,10 @@ impl BackupManager {
                 );
             }
             Err(e) => {
+                let attempt = Arc::clone(&upload);
+                if let Err(err) = crate::blocking(move || attempt.rollback()).await {
+                    tracing::warn!(snapshot = %snapshot_name, error = %err, "snapshot rollback failed");
+                }
                 self.metrics.record_backup("failed", duration);
                 let mut jobs = self.jobs.write().await;
                 if let Some(job) = jobs.get_mut(snapshot_name) {
@@ -424,10 +432,9 @@ impl BackupManager {
 
     async fn execute_snapshot(
         &self,
-        snapshot_name: &str,
+        upload: Arc<SnapshotUpload>,
         req: SnapshotRequest,
     ) -> Result<SnapshotManifest> {
-        let (store, layout) = self.store.clone();
         let all_stats = self.engine.snapshot_indexes().await;
 
         let mut selected: Vec<IndexInfo> = if req.indexes.is_empty() {
@@ -448,16 +455,13 @@ impl BackupManager {
         }
 
         // Load known blobs from prior completed snapshots for incremental segment deduplication.
-        let store_kb = store.clone();
-        let layout_kb = layout.clone();
+        let source = Arc::clone(&upload);
         let mut inventory =
-            tokio::task::spawn_blocking(move || load_known_blobs(&store_kb, &layout_kb))
-                .await
-                .map_err(|e| AppError::Internal(format!("load known blobs panicked: {e}")))?;
+            crate::blocking(move || Ok(load_known_blobs(&source.store, &source.layout))).await?;
 
         let mut manifest = SnapshotManifest {
             format_version: SNAPSHOT_FORMAT_INCREMENTAL,
-            snapshot: snapshot_name.to_string(),
+            snapshot: upload.name.clone(),
             timestamp: Utc::now(),
             indexes: Vec::with_capacity(selected.len()),
         };
@@ -467,9 +471,7 @@ impl BackupManager {
             let copy =
                 crate::blocking(move || Self::make_temp_dir(&base, "tantivy-snapshot-")).await?;
             let copied = self.engine.snapshot_copy(&stat.name, copy.path()).await;
-            let store_up = store.clone();
-            let layout_up = layout.clone();
-            let snap_name = snapshot_name.to_owned();
+            let upload = Arc::clone(&upload);
             let fallback_uuid = stat.uuid.clone();
             // Drop this index's temporary files on the blocking pool on both
             // success and failure. Move the dedup maps instead of cloning them.
@@ -478,14 +480,7 @@ impl BackupManager {
                 if info.uuid.is_empty() {
                     info.uuid = fallback_uuid;
                 }
-                let item = upload_index_snapshot(
-                    &store_up,
-                    &layout_up,
-                    &snap_name,
-                    info,
-                    copy.path(),
-                    &mut inventory,
-                )?;
+                let item = upload.upload_index(info, copy.path(), &mut inventory)?;
                 Ok((item, inventory))
             })
             .await?;
@@ -493,25 +488,12 @@ impl BackupManager {
             manifest.indexes.push(item);
         }
 
-        let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-        if manifest_bytes.len() > MAX_MANIFEST_BYTES {
-            return Err(AppError::Internal("manifest exceeds 8 MiB".into()));
-        }
-        let manifest_key = layout.manifest_path(snapshot_name);
         let retention = self.cfg.retention_count;
-        let store_fin = store.clone();
-        let layout_fin = layout.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            store_fin.put_bytes_if_absent(&manifest_key, &manifest_bytes, "application/json")?;
-            if let Err(e) = enforce_retention(&store_fin, &layout_fin, retention) {
-                tracing::warn!(error = %e, "retention cleanup failed");
-            }
-            Ok(())
+        crate::blocking(move || {
+            upload.publish(&manifest, retention)?;
+            Ok(manifest)
         })
         .await
-        .map_err(|e| AppError::Internal(format!("finalize snapshot panicked: {e}")))??;
-
-        Ok(manifest)
     }
 }
 
@@ -520,92 +502,140 @@ struct BlobInventory {
     present: HashMap<String, u64>,
 }
 
-fn upload_index_snapshot(
-    store: &BackupStore,
-    layout: &StoreLayout,
-    snapshot_name: &str,
-    info: IndexInfo,
-    copy_dir: &Path,
-    inventory: &mut BlobInventory,
-) -> Result<ManifestIndex> {
-    let index_name = &info.name;
-    let generation = &info.uuid;
-    let mut rel_files = Vec::new();
-    collect_files_rel(copy_dir, copy_dir, &mut rel_files)?;
-    rel_files.sort();
+struct SnapshotUpload {
+    store: BackupStore,
+    layout: StoreLayout,
+    name: String,
+    // Track only successful conditional writes of snapshot-private files.
+    // Conflicting objects and shared blobs must survive a failed attempt.
+    private_keys: Mutex<Vec<String>>,
+}
 
-    let mut files = Vec::with_capacity(rel_files.len());
-    let mut bytes_uploaded = 0u64;
-    let mut bytes_reused = 0u64;
-
-    for rel_path in rel_files {
-        let full_path = copy_dir.join(&rel_path);
-        let size = fs::metadata(&full_path)?.len();
-        let is_immutable_segment = is_immutable_tantivy_segment_file(&rel_path);
-
-        if is_immutable_segment && !generation.is_empty() {
-            let blob_key = layout.blob_path(index_name, generation, &rel_path);
-            if let (Some(prev), Some(&remote_size)) = (
-                inventory.known.get(&blob_key),
-                inventory.present.get(&blob_key),
-            ) {
-                if prev.size == size && remote_size == size {
-                    files.push(SnapshotFile {
-                        rel_path,
-                        object_path: blob_key,
-                        size,
-                        checksum_sha256: prev.checksum_sha256.clone(),
-                        shared: true,
-                    });
-                    bytes_reused += size;
-                    continue;
-                }
-            }
-        }
-
-        let (actual_size, checksum) = sha256_file(&full_path)?;
-        let (object_path, shared) = if is_immutable_segment && !generation.is_empty() {
-            let blob_key = layout.blob_path(index_name, generation, &rel_path);
-            if inventory.present.contains_key(&blob_key) {
-                (
-                    layout.snapshot_file_path(snapshot_name, index_name, &rel_path),
-                    false,
-                )
-            } else {
-                (blob_key, true)
-            }
-        } else {
-            (
-                layout.snapshot_file_path(snapshot_name, index_name, &rel_path),
-                false,
-            )
-        };
-
-        store.put_file_if_absent(&object_path, &full_path, "application/octet-stream")?;
-        bytes_uploaded += actual_size;
-        let entry = SnapshotFile {
-            rel_path,
-            object_path: object_path.clone(),
-            size: actual_size,
-            checksum_sha256: checksum,
-            shared,
-        };
-        if shared {
-            inventory.present.insert(object_path.clone(), entry.size);
-            inventory.known.insert(object_path, entry.clone());
-        }
-        files.push(entry);
+impl SnapshotUpload {
+    fn is_published(&self) -> Result<bool> {
+        let key = self.layout.manifest_path(&self.name);
+        self.store.exists(&key)
     }
 
-    Ok(ManifestIndex {
-        name: info.name,
-        uuid: info.uuid,
-        document_count: info.doc_count,
-        mappings: Some(info.mappings),
-        files,
-        bytes_uploaded,
-        bytes_reused,
-    })
+    fn publish(&self, manifest: &SnapshotManifest, retention: usize) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(manifest).map_err(AppError::SerializeJson)?;
+        if bytes.len() > MAX_MANIFEST_BYTES {
+            return Err(AppError::Internal("manifest exceeds 8 MiB".into()));
+        }
+        let key = self.layout.manifest_path(&self.name);
+        self.store
+            .put_bytes_if_absent(&key, &bytes, "application/json")?;
+        if let Err(e) = enforce_retention(&self.store, &self.layout, retention, &self.name) {
+            tracing::warn!(error = %e, "retention cleanup failed");
+        }
+        Ok(())
+    }
+
+    fn rollback(&self) -> Result<()> {
+        let keys = std::mem::take(&mut *self.private_keys.lock());
+        // Never remove files if publication succeeded or cannot be ruled out.
+        if keys.is_empty() || self.is_published()? {
+            return Ok(());
+        }
+        let mut first_error = None;
+        for key in keys {
+            if let Err(err) = self.store.delete(&key) {
+                first_error.get_or_insert(err);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn upload_index(
+        &self,
+        info: IndexInfo,
+        copy_dir: &Path,
+        inventory: &mut BlobInventory,
+    ) -> Result<ManifestIndex> {
+        let index_name = &info.name;
+        let generation = &info.uuid;
+        let mut rel_files = Vec::new();
+        collect_files_rel(copy_dir, copy_dir, &mut rel_files)?;
+        rel_files.sort();
+
+        let mut files = Vec::with_capacity(rel_files.len());
+        let mut bytes_uploaded = 0u64;
+        let mut bytes_reused = 0u64;
+
+        for rel_path in rel_files {
+            let full_path = copy_dir.join(&rel_path);
+            let size = fs::metadata(&full_path)?.len();
+            let is_immutable_segment = is_immutable_tantivy_segment_file(&rel_path);
+
+            if is_immutable_segment && !generation.is_empty() {
+                let blob_key = self.layout.blob_path(index_name, generation, &rel_path);
+                if let (Some(prev), Some(&remote_size)) = (
+                    inventory.known.get(&blob_key),
+                    inventory.present.get(&blob_key),
+                ) {
+                    if prev.size == size && remote_size == size {
+                        files.push(SnapshotFile {
+                            rel_path,
+                            object_path: blob_key,
+                            size,
+                            checksum_sha256: prev.checksum_sha256.clone(),
+                            shared: true,
+                        });
+                        bytes_reused += size;
+                        continue;
+                    }
+                }
+            }
+
+            let (actual_size, checksum) = sha256_file(&full_path)?;
+            let (object_path, shared) = if is_immutable_segment && !generation.is_empty() {
+                let blob_key = self.layout.blob_path(index_name, generation, &rel_path);
+                if inventory.present.contains_key(&blob_key) {
+                    (
+                        self.layout
+                            .snapshot_file_path(&self.name, index_name, &rel_path),
+                        false,
+                    )
+                } else {
+                    (blob_key, true)
+                }
+            } else {
+                (
+                    self.layout
+                        .snapshot_file_path(&self.name, index_name, &rel_path),
+                    false,
+                )
+            };
+
+            self.store
+                .put_file_if_absent(&object_path, &full_path, "application/octet-stream")?;
+            bytes_uploaded += actual_size;
+            let entry = SnapshotFile {
+                rel_path,
+                object_path: object_path.clone(),
+                size: actual_size,
+                checksum_sha256: checksum,
+                shared,
+            };
+            if shared {
+                inventory.present.insert(object_path.clone(), entry.size);
+                inventory.known.insert(object_path, entry.clone());
+            } else {
+                self.private_keys.lock().push(object_path);
+            }
+            files.push(entry);
+        }
+
+        Ok(ManifestIndex {
+            name: info.name,
+            uuid: info.uuid,
+            document_count: info.doc_count,
+            mappings: Some(info.mappings),
+            files,
+            bytes_uploaded,
+            bytes_reused,
+        })
+    }
 }
 
 /// Tantivy segment data files (32-hex UUID prefix + immutable extension) are write-once
@@ -686,10 +716,7 @@ fn load_known_blobs(store: &BackupStore, layout: &StoreLayout) -> BlobInventory 
         return BlobInventory { known, present };
     }
     for r in refs {
-        let Ok(bytes) = store.read_bytes(&layout.manifest_path(&r.name), MAX_MANIFEST_BYTES) else {
-            continue;
-        };
-        let Ok(prev) = serde_json::from_slice::<SnapshotManifest>(&bytes) else {
+        let Ok(prev) = read_manifest(store, layout, &r.name) else {
             continue;
         };
         for item in prev.indexes {
@@ -703,47 +730,58 @@ fn load_known_blobs(store: &BackupStore, layout: &StoreLayout) -> BlobInventory 
     BlobInventory { known, present }
 }
 
-fn enforce_retention(store: &BackupStore, layout: &StoreLayout, keep: usize) -> Result<()> {
+fn enforce_retention(
+    store: &BackupStore,
+    layout: &StoreLayout,
+    keep: usize,
+    published: &str,
+) -> Result<()> {
     if keep == 0 {
         return Ok(());
     }
-    let (snapshots, all_objects) = list_completed_snapshots(store, layout)?;
-    let kept = if snapshots.len() > keep {
-        for snap in &snapshots[keep..] {
-            // Remove completion marker first so interrupted cleanup never advertises a partial snapshot.
-            store.delete(&layout.manifest_path(&snap.name))?;
-            store.delete_prefix(&layout.snapshot_prefix(&snap.name))?;
-        }
-        &snapshots[..keep]
-    } else {
-        &snapshots[..]
+    let (mut snapshots, all_objects) = list_completed_snapshots(store, layout)?;
+    // A partial listing could make newly uploaded blobs look unreferenced.
+    // Always keep the just-published snapshot, even on a timestamp tie.
+    let Some(pos) = snapshots.iter().position(|snap| snap.name == published) else {
+        return Err(AppError::Internal(format!(
+            "snapshot '{published}' missing from store listing after publication"
+        )));
     };
-
-    let blobs_prefix = layout.blobs_prefix();
-    let blobs: Vec<&ObjectInfo> = all_objects
+    snapshots[..=pos].rotate_right(1);
+    let (kept, expired) = snapshots.split_at(keep.min(snapshots.len()));
+    // Finish every fallible check before removing any completion markers.
+    // Compare sizes against this listing even when no shared blobs exist.
+    let sizes: HashMap<_, _> = all_objects
         .iter()
-        .filter(|o| o.key.starts_with(&blobs_prefix))
+        .map(|o| (o.key.as_str(), o.size))
         .collect();
-    if blobs.is_empty() {
-        return Ok(());
-    }
-
     let mut referenced = HashSet::new();
     for snap in kept {
-        let bytes = store.read_bytes(&layout.manifest_path(&snap.name), MAX_MANIFEST_BYTES)?;
-        let manifest: SnapshotManifest = serde_json::from_slice(&bytes)?;
+        let manifest = read_manifest(store, layout, &snap.name)?;
         for item in manifest.indexes {
-            for f in item.files {
-                if f.shared && !f.object_path.is_empty() {
-                    referenced.insert(f.object_path);
+            for file in item.files {
+                if sizes.get(file.object_path.as_str()) != Some(&file.size) {
+                    return Err(AppError::Internal(format!(
+                        "missing or wrong-sized object '{}' in retained snapshot '{}'",
+                        file.object_path, snap.name
+                    )));
+                }
+                if file.shared {
+                    referenced.insert(file.object_path);
                 }
             }
         }
     }
 
-    for blob in blobs {
-        if !referenced.contains(&blob.key) {
-            store.delete(&blob.key)?;
+    for snap in expired {
+        // An interrupted cleanup must never advertise a partially deleted snapshot.
+        store.delete(&layout.manifest_path(&snap.name))?;
+        store.delete_prefix(&layout.snapshot_prefix(&snap.name))?;
+    }
+    let blobs_prefix = layout.blobs_prefix();
+    for object in all_objects {
+        if object.key.starts_with(&blobs_prefix) && !referenced.contains(&object.key) {
+            store.delete(&object.key)?;
         }
     }
     Ok(())
@@ -764,6 +802,18 @@ pub fn validate_snapshot_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn read_manifest(
+    store: &BackupStore,
+    layout: &StoreLayout,
+    name: &str,
+) -> Result<SnapshotManifest> {
+    let bytes = store.read_bytes(&layout.manifest_path(name), MAX_MANIFEST_BYTES)?;
+    let manifest = serde_json::from_slice(&bytes)
+        .map_err(|e| AppError::Internal(format!("parse snapshot '{name}' manifest: {e}")))?;
+    validate_manifest(layout, name, &manifest)?;
+    Ok(manifest)
+}
+
 fn validate_rel_path(rel: &str) -> Result<()> {
     if rel.is_empty()
         || rel == "."
@@ -774,21 +824,21 @@ fn validate_rel_path(rel: &str) -> Result<()> {
             .split('/')
             .any(|p| p == ".." || p == "." || p.is_empty())
     {
-        return Err(AppError::Invalid(format!("invalid relative path '{rel}'")));
+        return Err(AppError::Internal(format!("invalid relative path '{rel}'")));
     }
     Ok(())
 }
 
 fn validate_manifest(layout: &StoreLayout, name: &str, manifest: &SnapshotManifest) -> Result<()> {
     if manifest.snapshot != name || manifest.indexes.is_empty() {
-        return Err(AppError::Invalid(
+        return Err(AppError::Internal(
             "invalid or empty snapshot manifest".into(),
         ));
     }
     let mut seen_idx = HashSet::new();
     for item in &manifest.indexes {
         if !seen_idx.insert(item.name.clone()) || item.name.is_empty() || item.files.is_empty() {
-            return Err(AppError::Invalid(format!(
+            return Err(AppError::Internal(format!(
                 "invalid manifest index entry '{}'",
                 item.name
             )));
@@ -796,7 +846,7 @@ fn validate_manifest(layout: &StoreLayout, name: &str, manifest: &SnapshotManife
         let mut seen_rel = HashSet::new();
         for f in &item.files {
             if !seen_rel.insert(f.rel_path.clone()) {
-                return Err(AppError::Invalid(format!(
+                return Err(AppError::Internal(format!(
                     "duplicate manifest file '{}'",
                     f.rel_path
                 )));
@@ -805,7 +855,7 @@ fn validate_manifest(layout: &StoreLayout, name: &str, manifest: &SnapshotManife
             if f.checksum_sha256.len() != 64
                 || !f.checksum_sha256.bytes().all(|b| b.is_ascii_hexdigit())
             {
-                return Err(AppError::Invalid(format!(
+                return Err(AppError::Internal(format!(
                     "invalid manifest checksum for '{}'",
                     f.rel_path
                 )));
@@ -815,11 +865,11 @@ fn validate_manifest(layout: &StoreLayout, name: &str, manifest: &SnapshotManife
                     .object_path
                     .strip_prefix(&layout.blobs_prefix())
                     .ok_or_else(|| {
-                        AppError::Invalid(format!("invalid shared blob path '{}'", f.object_path))
+                        AppError::Internal(format!("invalid shared blob path '{}'", f.object_path))
                     })?;
                 validate_rel_path(suffix)?;
             } else if f.object_path != layout.snapshot_file_path(name, &item.name, &f.rel_path) {
-                return Err(AppError::Invalid(format!(
+                return Err(AppError::Internal(format!(
                     "invalid snapshot file path '{}'",
                     f.object_path
                 )));
@@ -827,4 +877,59 @@ fn validate_manifest(layout: &StoreLayout, name: &str, manifest: &SnapshotManife
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_continues_after_delete_failures_and_preserves_published_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (store, layout) = BackupStore::open(&BackupConfig {
+            store: root.path().display().to_string(),
+            ..Default::default()
+        })?
+        .unwrap();
+        let key = layout.snapshot_file_path("daily", "docs", "meta.json");
+        let upload = SnapshotUpload {
+            store,
+            layout,
+            name: "daily".into(),
+            private_keys: Mutex::new(vec!["../first".into(), "../second".into(), key.clone()]),
+        };
+        upload
+            .store
+            .put_bytes_if_absent(&key, b"{}", "application/json")?;
+        assert!(matches!(upload.rollback(), Err(AppError::Invalid(msg)) if msg.contains("first")));
+        assert!(!upload.store.exists(&key)?);
+
+        upload
+            .store
+            .put_bytes_if_absent(&key, b"{}", "application/json")?;
+        upload.private_keys.lock().push(key.clone());
+        upload.store.put_bytes_if_absent(
+            &upload.layout.manifest_path(&upload.name),
+            b"{}",
+            "application/json",
+        )?;
+        upload.rollback()?;
+        assert!(upload.store.exists(&key)?);
+        Ok(())
+    }
+
+    #[test]
+    fn retention_skips_deletes_when_the_new_manifest_is_missing() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let cfg = BackupConfig {
+            store: root.path().display().to_string(),
+            ..Default::default()
+        };
+        let (store, layout) = BackupStore::open(&cfg)?.unwrap();
+        let blob = layout.blob_path("docs", "generation", "data.fast");
+        store.put_bytes_if_absent(&blob, b"data", "application/octet-stream")?;
+        assert!(enforce_retention(&store, &layout, 1, "unlisted").is_err());
+        assert_eq!(store.read_bytes(&blob, 4)?, b"data");
+        Ok(())
+    }
 }

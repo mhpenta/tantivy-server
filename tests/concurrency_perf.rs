@@ -103,7 +103,7 @@ async fn build_multi_segment_reports_engine(
     let engine = Arc::new(
         Engine::open(
             DataConfig {
-                dir: dir.path().to_string_lossy().to_string(),
+                dir: dir.path().to_path_buf(),
                 ..Default::default()
             },
             WriterConfig {

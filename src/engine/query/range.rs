@@ -250,20 +250,6 @@ fn typed_range<T: Copy>(
     )))
 }
 
-// Integer-valued JSON floats are accepted by existing clients. Avoid
-// silently truncating fractional milliseconds or saturating a cast to i64.
-fn fits_integer(v: &Value) -> bool {
-    match v {
-        Value::Number(n) if !n.is_i64() => {
-            n.is_f64()
-                && n.as_f64().is_some_and(|f| {
-                    f.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(&f)
-                })
-        }
-        _ => true,
-    }
-}
-
 // Explicit rounding in date math uses the open/closed side of the
 // interval even in query_string, whose plain-date defaults differ.
 fn date_endpoint(
@@ -280,15 +266,13 @@ fn date_endpoint(
             plain
         };
         crate::engine::date_math::query_date(v, edge, now_ms)
-            .filter(|_| fits_integer(v))
+            .filter(|_| !v.is_number() || value_as_i64(v).is_some())
             .ok_or_else(|| AppError::QueryShard(format!("invalid date range bound: {v}")))
     })
 }
 
 fn i64_bound(v: &Value) -> Result<i64> {
-    value_as_i64(v)
-        .filter(|_| fits_integer(v))
-        .ok_or_else(|| AppError::QueryShard(format!("invalid i64 range bound: {v}")))
+    value_as_i64(v).ok_or_else(|| AppError::QueryShard(format!("invalid i64 range bound: {v}")))
 }
 
 fn f64_bound(v: &Value) -> Result<f64> {

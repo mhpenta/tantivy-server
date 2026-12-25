@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -51,19 +51,27 @@ impl ServerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DataConfig {
-    pub dir: String,
-    pub required_file: String,
+    pub dir: PathBuf,
+    #[serde(deserialize_with = "deserialize_optional_path")]
+    pub required_file: Option<PathBuf>,
     pub expected_indexes: Vec<String>,
 }
 
 impl Default for DataConfig {
     fn default() -> Self {
         Self {
-            dir: "./data/indexes".to_string(),
-            required_file: String::new(),
+            dir: PathBuf::from("./data/indexes"),
+            required_file: None,
             expected_indexes: Vec::new(),
         }
     }
+}
+
+// Older configurations use an empty string to disable the readiness check.
+fn deserialize_optional_path<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<PathBuf>, D::Error> {
+    Ok(Option::<PathBuf>::deserialize(deserializer)?.filter(|path| !path.as_os_str().is_empty()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +147,7 @@ pub struct BackupConfig {
     pub endpoint: String,
     pub region: String,
     pub force_path_style: bool,
+    pub command_timeout_secs: u64,
     pub gcs_bucket: String,
     pub gcs_prefix: String,
     pub schedule: String,
@@ -153,6 +162,7 @@ impl Default for BackupConfig {
             endpoint: String::new(),
             region: String::new(),
             force_path_style: false,
+            command_timeout_secs: 300,
             gcs_bucket: String::new(),
             gcs_prefix: "snapshots".to_string(),
             schedule: String::new(),
@@ -162,6 +172,15 @@ impl Default for BackupConfig {
 }
 
 impl BackupConfig {
+    pub(crate) fn command_timeout(&self) -> Result<Duration> {
+        if self.command_timeout_secs == 0 {
+            return Err(AppError::Invalid(
+                "backup.command_timeout_secs must be positive".into(),
+            ));
+        }
+        Ok(Duration::from_secs(self.command_timeout_secs))
+    }
+
     pub fn enabled(&self) -> bool {
         !self.store.trim().is_empty() || !self.gcs_bucket.trim().is_empty()
     }
@@ -263,11 +282,11 @@ impl Config {
                 AppError::Invalid(format!("invalid TANTIVY_SERVER_REQUEST_TIMEOUT_SECS: {v}"))
             })?;
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_DATA_DIR") {
-            self.data.dir = v;
+        if let Some(v) = std::env::var_os("TANTIVY_SERVER_DATA_DIR") {
+            self.data.dir = v.into();
         }
-        if let Ok(v) = std::env::var("TANTIVY_SERVER_DATA_REQUIRED_FILE") {
-            self.data.required_file = v;
+        if let Some(v) = std::env::var_os("TANTIVY_SERVER_DATA_REQUIRED_FILE") {
+            self.data.required_file = (!v.is_empty()).then(|| v.into());
         }
         if let Ok(v) = std::env::var("TANTIVY_SERVER_AUTH_ENABLED") {
             self.auth.enabled = parse_bool_env("TANTIVY_SERVER_AUTH_ENABLED", &v)?;
@@ -318,6 +337,13 @@ impl Config {
             self.backup.force_path_style =
                 parse_bool_env("TANTIVY_SERVER_BACKUP_FORCE_PATH_STYLE", &v)?;
         }
+        if let Ok(v) = std::env::var("TANTIVY_SERVER_BACKUP_COMMAND_TIMEOUT_SECS") {
+            self.backup.command_timeout_secs = v.parse().map_err(|_| {
+                AppError::Invalid(format!(
+                    "invalid TANTIVY_SERVER_BACKUP_COMMAND_TIMEOUT_SECS: {v}"
+                ))
+            })?;
+        }
         if let Ok(v) = std::env::var("TANTIVY_SERVER_BACKUP_GCS_BUCKET") {
             self.backup.gcs_bucket = v;
         }
@@ -338,7 +364,13 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.data.dir.trim().is_empty() {
+        self.backup.command_timeout()?;
+        if self
+            .data
+            .dir
+            .to_str()
+            .is_some_and(|dir| dir.trim().is_empty())
+        {
             return Err(AppError::Invalid("data.dir must not be empty".to_string()));
         }
         if self.auth.enabled && self.auth.api_keys.is_empty() {
@@ -361,6 +393,19 @@ fn parse_bool_env(name: &str, v: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_command_timeout_is_positive_and_defaults_to_five_minutes() {
+        let default = BackupConfig::default();
+        assert_eq!(default.command_timeout().unwrap(), Duration::from_secs(300));
+        let custom = Config::parse_yaml("backup: {command_timeout_secs: 7}").unwrap();
+        assert_eq!(
+            custom.backup.command_timeout().unwrap(),
+            Duration::from_secs(7)
+        );
+        let invalid = Config::parse_yaml("backup: {command_timeout_secs: 0}").unwrap();
+        assert!(invalid.validate().is_err());
+    }
 
     #[test]
     fn log_formats_round_trip_and_reject_unknown_names() {
@@ -437,13 +482,38 @@ cors:
   allowed_origins:",
         )
         .unwrap();
-        assert!(config.data.required_file.is_empty());
+        assert!(config.data.required_file.is_none());
         assert!(config.data.expected_indexes.is_empty());
         assert!(!config.backup.enabled());
         assert!(config.backup.schedule.is_empty());
         assert!(config.backup.region.is_empty());
         assert!(config.auth.api_keys.is_empty());
         assert!(config.cors.allowed_origins.is_empty());
+    }
+
+    #[test]
+    fn data_paths_preserve_explicit_values_and_disable_blank_markers() {
+        for raw in [
+            "data: {}",
+            "data: {required_file: ''}",
+            "data: {required_file: null}",
+        ] {
+            let config = Config::parse_yaml(raw).unwrap();
+            assert_eq!(config.data.dir, Path::new("./data/indexes"));
+            assert_eq!(config.data.required_file, None);
+        }
+        let config =
+            Config::parse_yaml("data: {dir: 'local indexes', required_file: 'root/ready'}")
+                .unwrap();
+        assert_eq!(config.data.dir, Path::new("local indexes"));
+        assert_eq!(
+            config.data.required_file.as_deref(),
+            Some(Path::new("root/ready"))
+        );
+        for dir in ["", "   "] {
+            let config = Config::parse_yaml(&format!("data: {{dir: '{dir}'}}")).unwrap();
+            assert!(config.validate().is_err());
+        }
     }
 
     #[test]

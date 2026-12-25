@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use tantivy::index::IndexSettings;
 use tantivy::Index;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, RwLockMappedWriteGuard, RwLockWriteGuard};
 use uuid::Uuid;
 
 use super::{
@@ -23,6 +23,8 @@ use super::{
 };
 use crate::config::{DataConfig, WriterConfig};
 use crate::error::{AppError, Result};
+
+mod restore;
 
 const STAGING_PREFIX: &str = ".creating-";
 const DELETING_PREFIX: &str = ".deleting-";
@@ -73,13 +75,14 @@ pub(super) struct Catalog {
     // Acquire per-index state first, then publication, then the registry.
     // Readers can still resolve names while a publisher stages files.
     publication: Arc<Mutex<()>>,
-    pub(super) registry: RwLock<Registry>,
+    pub(super) registry: RwLock<Arc<Registry>>,
 }
 
 impl Catalog {
     pub(super) fn open(data_cfg: &DataConfig, writer_cfg: WriterConfig) -> Result<Self> {
-        let root_dir = PathBuf::from(&data_cfg.dir);
+        let root_dir = data_cfg.dir.clone();
         fs::create_dir_all(&root_dir)?;
+        restore::recover(&root_dir)?;
 
         let mut indexes = BTreeMap::new();
         let mut aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -162,8 +165,14 @@ impl Catalog {
             root_dir,
             writer_cfg,
             publication: Default::default(),
-            registry: RwLock::new(Registry { indexes, aliases }),
+            registry: RwLock::new(Arc::new(Registry { indexes, aliases })),
         })
+    }
+
+    // Bulk parsers keep a consistent snapshot without holding the lock. Only
+    // copy the maps when publication overlaps an outstanding snapshot.
+    fn write_registry(&self) -> RwLockMappedWriteGuard<'_, Registry> {
+        RwLockWriteGuard::map(self.registry.blocking_write(), Arc::make_mut)
     }
 
     pub(super) async fn shutdown_targets(&self) -> Vec<Arc<ManagedIndex>> {
@@ -287,7 +296,7 @@ impl Engine {
                 return Err(e);
             }
         };
-        let mut registry = self.catalog.registry.blocking_write();
+        let mut registry = self.catalog.write_registry();
         let Registry {
             indexes,
             aliases: aliases_map,
@@ -312,7 +321,7 @@ impl Engine {
         let engine = self.clone();
         crate::blocking(move || {
             let name = managed.name.as_str();
-            let mut registry = engine.catalog.registry.blocking_write();
+            let mut registry = engine.catalog.write_registry();
             let Registry {
                 indexes,
                 aliases: aliases_map,
@@ -373,151 +382,6 @@ impl Engine {
 
     pub async fn snapshot_copy(&self, name: &str, dest_dir: &Path) -> Result<IndexInfo> {
         self.lookup_index(name).await?.snapshot_copy(dest_dir).await
-    }
-
-    pub async fn restore_index(&self, name: &str, source_dir: &Path) -> Result<()> {
-        self.restore_from(name, source_dir.to_path_buf()).await
-    }
-
-    // An owned TempDir, when supplied by the backup manager, is removed by
-    // the staging worker before the old writer is paused.
-    pub(crate) async fn restore_from(
-        &self,
-        name: &str,
-        source: impl AsRef<Path> + Send + 'static,
-    ) -> Result<()> {
-        validate_index_name(name)?;
-        // Keep staging and the final rename on the same filesystem. The guard
-        // travels with the copy, so even an abandoned copy cleans up its files.
-        let root = self.catalog.root_dir.clone();
-        let restored_name = name.to_owned();
-        let (stage, meta) = crate::blocking(move || {
-            let source = source.as_ref();
-            if !source.join(META_FILE_NAME).try_exists()? {
-                return Err(AppError::Invalid(format!(
-                    "restored index '{restored_name}' is missing {META_FILE_NAME}"
-                )));
-            }
-            let stage = tempfile::Builder::new()
-                .prefix(&format!("{STAGING_PREFIX}restore-"))
-                .tempdir_in(root)?;
-            crate::engine::index::copy_index_dir(source, stage.path())?;
-            validate_snapshot_files(stage.path())?;
-            let mut meta = index::load_metadata(stage.path())?;
-            meta.name = restored_name;
-            save_metadata(stage.path(), &meta)?;
-            Ok((stage, meta))
-        })
-        .await?;
-
-        let existing = self
-            .catalog
-            .registry
-            .read()
-            .await
-            .indexes
-            .get(name)
-            .cloned();
-        let previous = match &existing {
-            Some(prev) => Some(prev.pause().await?),
-            None => None,
-        };
-        let permit = self.catalog.publication.clone().lock_owned().await;
-        let engine = self.clone();
-        // Move the pause and publication guards with the swap. If the caller
-        // disconnects, the blocking worker still completes or rolls back.
-        crate::blocking(move || engine.install_restore(stage, meta, existing, previous, permit))
-            .await
-    }
-
-    fn install_restore(
-        &self,
-        stage: tempfile::TempDir,
-        meta: IndexMetadata,
-        existing: Option<Arc<ManagedIndex>>,
-        previous: Option<index::PausedIndex>,
-        permit: tokio::sync::OwnedMutexGuard<()>,
-    ) -> Result<()> {
-        let name = meta.name.as_str();
-        match (
-            &existing,
-            self.catalog.registry.blocking_read().indexes.get(name),
-        ) {
-            (None, None) => {}
-            (Some(old), Some(current)) if Arc::ptr_eq(old, current) => {}
-            _ => {
-                return Err(AppError::Conflict(format!(
-                    "index '{name}' changed during restore"
-                )))
-            }
-        }
-        let target_dir = self.catalog.root_dir.join(name);
-        let rollback_dir = self
-            .catalog
-            .root_dir
-            .join(format!("{ROLLBACK_PREFIX}{name}-{}", Uuid::new_v4()));
-
-        // Leave the original registry entry intact until the new reader and
-        // writer are usable. There are no awaits during the directory swap.
-        self.scrolls.close_for_index(name);
-        let had_existing_dir = target_dir.try_exists()?;
-        if had_existing_dir {
-            fs::rename(&target_dir, &rollback_dir)?;
-        }
-        if let Err(error) = fs::rename(stage.path(), &target_dir) {
-            if had_existing_dir {
-                fs::rename(&rollback_dir, &target_dir)?;
-            }
-            return Err(error.into());
-        }
-
-        let writer_cfg = self.catalog.writer_cfg.clone();
-        let loaded = std::panic::catch_unwind(|| {
-            ManagedIndex::load_from_dir(target_dir.clone(), writer_cfg)
-        })
-        .unwrap_or_else(|_| Err(AppError::Internal("restored index failed to open".into())));
-        match loaded {
-            Ok(loaded) => {
-                let mut registry = self.catalog.registry.blocking_write();
-                let Registry {
-                    indexes,
-                    aliases: aliases_map,
-                } = &mut *registry;
-                if let Some(prev) = previous {
-                    prev.retire();
-                }
-                // Rebuild alias entries for this index.
-                for targets in aliases_map.values_mut() {
-                    targets.remove(name);
-                }
-                for a in &meta.aliases {
-                    if !indexes.contains_key(a) {
-                        aliases_map
-                            .entry(a.clone())
-                            .or_default()
-                            .insert(name.to_string());
-                    }
-                }
-                aliases_map.retain(|_, v| !v.is_empty());
-                indexes.insert(name.to_string(), Arc::new(loaded));
-                drop(registry);
-                drop(permit);
-                if had_existing_dir {
-                    if let Err(error) = fs::remove_dir_all(&rollback_dir) {
-                        tracing::warn!(%error, dir = %rollback_dir.display(), "rollback directory cleanup failed");
-                    }
-                }
-                tracing::info!(index = %name, "index restored from snapshot");
-                Ok(())
-            }
-            Err(e) => {
-                fs::rename(&target_dir, stage.path())?;
-                if had_existing_dir {
-                    fs::rename(&rollback_dir, &target_dir)?;
-                }
-                Err(e)
-            }
-        }
     }
 
     pub async fn update_aliases(&self, ops: Vec<AliasOp>) -> Result<()> {
@@ -596,7 +460,16 @@ impl Engine {
             for ((_, state), (meta, _)) in locked.iter_mut().zip(staged) {
                 state.meta = meta;
             }
-            registry.aliases = aliases_map;
+            // The replacement aliases are already staged. If a bulk request
+            // holds the old view, only the index map needs copying.
+            if let Some(current) = Arc::get_mut(&mut registry) {
+                current.aliases = aliases_map;
+            } else {
+                *registry = Arc::new(Registry {
+                    indexes: registry.indexes.clone(),
+                    aliases: aliases_map,
+                });
+            }
             Ok(())
         })
         .await

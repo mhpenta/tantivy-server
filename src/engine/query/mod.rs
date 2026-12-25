@@ -23,8 +23,8 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 use tantivy::query::{
-    BoostQuery, DisjunctionMaxQuery, EmptyQuery, ExistsQuery, FuzzyTermQuery, Occur, PhraseQuery,
-    Query, RegexQuery, TermQuery, TermSetQuery,
+    AllQuery, BoostQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery, ExistsQuery,
+    FuzzyTermQuery, Occur, PhraseQuery, Query, RegexQuery, TermQuery, TermSetQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DateTime, Index, Score, Searcher, Term};
@@ -32,8 +32,8 @@ use tantivy::{DateTime, Index, Score, Searcher, Term};
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::query::clause::single_entry;
 use crate::engine::query::options::{
-    MatchInput, MultiMatchOptions, MultiMatchType, Operator, PatternInput, PatternKind,
-    PatternOptions, PhraseOptions, TermOptions, TermsOptions,
+    DisMaxOptions, MatchInput, MultiMatchOptions, MultiMatchType, Operator, PatternInput,
+    PatternKind, PatternOptions, PhraseOptions, TermOptions, TermsOptions,
 };
 use crate::engine::query::phrase_prefix::ScoredPhrasePrefixQuery;
 use crate::engine::query::seek_union::SeekableTermUnionQuery;
@@ -717,6 +717,36 @@ fn phrase_query(
     }
 }
 
+fn compile_dis_max(
+    options: DisMaxOptions<'_>,
+    mode: ClauseMode,
+    hl: &mut HighlightSpec,
+    ctx: CompileContext<'_>,
+) -> Result<Box<dyn Query>> {
+    let mut children = Vec::with_capacity(options.queries.len());
+    for raw in options.queries {
+        // The general compiler treats {} as match_all, which would silently
+        // admit every document as a match for this group.
+        if raw.as_object().is_some_and(|obj| obj.is_empty()) {
+            return Err(AppError::Invalid(
+                "dis_max.queries cannot contain an empty query".into(),
+            ));
+        }
+        let mut child = compile_clause(raw, mode.standalone(), hl, ctx)?;
+        if options.queries.len() == 1 {
+            return Ok(apply_boost(child, options.boost));
+        }
+        // Tantivy folds bare AllScorers together. Preserve each contribution
+        // when a nonzero tie breaker credits multiple match_all clauses.
+        if options.tie_breaker > 0.0 && child.is::<AllQuery>() {
+            child = Box::new(ConstScoreQuery::new(child, 1.0));
+        }
+        children.push(child);
+    }
+    let query = DisjunctionMaxQuery::with_tie_breaker(children, options.tie_breaker);
+    Ok(apply_boost(Box::new(query), options.boost))
+}
+
 fn compile_multi_match(
     options: MultiMatchOptions<'_>,
     now_ms: i64,
@@ -733,7 +763,14 @@ fn compile_multi_match(
     } = options;
     let mut sub_queries = Vec::with_capacity(fields.len());
     for field in fields.iter().filter_map(Value::as_str) {
-        let (name, field_boost) = options::parse_field_boost(field);
+        let (name, field_boost) = options::parse_field_boost(field, "multi_match")?;
+        if let (Some(outer), Some(inner)) = (boost, field_boost) {
+            if !(outer * inner).is_finite() {
+                return Err(AppError::Invalid(format!(
+                    "combined multi_match boost for '{name}' is too large"
+                )));
+            }
+        }
         let sub = match mode {
             MultiMatchType::Phrase(phrase) => compile_phrase_field(
                 name,

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use super::{SearchResponse, TotalHits};
+use super::{index::ScrollReader, SearchRequest, SearchResponse, TotalHits};
 use parking_lot::Mutex;
 use tantivy::query::EnableScoring;
 use tantivy::{DocAddress, Score, Searcher, TERMINATED};
@@ -48,14 +48,14 @@ impl ScrollCursor {
     }
 }
 
-pub(super) struct ScrollOptions {
-    pub(super) page_size: usize,
-    pub(super) track_scores: bool,
-    pub(super) force_scoring: bool,
-    pub(super) has_explicit_sort: bool,
-    pub(super) source_filter: SourceFilter,
-    pub(super) hl_req: Option<HighlightRequest>,
-    pub(super) ttl: Duration,
+struct ScrollOptions {
+    page_size: usize,
+    track_scores: bool,
+    force_scoring: bool,
+    has_explicit_sort: bool,
+    source_filter: SourceFilter,
+    hl_req: Option<HighlightRequest>,
+    ttl: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +82,38 @@ struct ScrollContext {
 }
 
 impl ScrollContext {
+    fn plan(
+        id: String,
+        readers: Vec<ScrollReader>,
+        request: SearchRequest,
+        now_ms: i64,
+        ttl: Duration,
+    ) -> Result<Self> {
+        let mut shards: Vec<PinnedScrollShard> = Vec::with_capacity(readers.len());
+        for reader in readers {
+            let shard = reader.plan(&request, now_ms)?;
+            if let Some(first) = shards.first() {
+                SortSpec::check_compatible(&first.sort_specs, &shard.sort_specs)?;
+            }
+            shards.push(shard);
+        }
+        Ok(Self {
+            id,
+            shards,
+            expires_at: Instant::now() + ttl,
+            options: ScrollOptions {
+                page_size: request.size,
+                track_scores: request.track_scores,
+                force_scoring: request.requires_scoring_for_filter(),
+                has_explicit_sort: request.sort.is_some(),
+                source_filter: request.source_filter,
+                hl_req: request.highlight,
+                ttl,
+            },
+            progress: ScrollProgress::Initial,
+        })
+    }
+
     fn next_page(&mut self, ttl_override: Option<Duration>) -> Result<SearchResponse> {
         if self.shards.iter().any(|s| s.lifetime.strong_count() == 0) {
             return Err(AppError::ScrollNotFound);
@@ -248,7 +280,8 @@ impl ScrollContext {
 struct ScrollEntry {
     // Independent of the page lock so invalidation never skips a busy scroll.
     indexes: Vec<(String, Weak<()>)>,
-    context: Arc<Mutex<ScrollContext>>,
+    // Reserve capacity while planning. Publish the cursor only after page one succeeds.
+    context: Option<Arc<Mutex<ScrollContext>>>,
 }
 
 impl ScrollEntry {
@@ -316,38 +349,32 @@ impl ScrollManager {
             entry.is_live()
                 && entry
                     .context
-                    .try_lock()
+                    .as_ref()
+                    .and_then(|ctx| ctx.try_lock())
                     .is_none_or(|guard| guard.expires_at > now)
         });
     }
 
-    pub async fn start(
+    pub(super) async fn start(
         &self,
-        shards: Vec<PinnedScrollShard>,
-        options: ScrollOptions,
+        readers: Vec<ScrollReader>,
+        request: SearchRequest,
+        now_ms: i64,
+        ttl: Duration,
     ) -> Result<SearchResponse> {
-        Self::validate_ttl(options.ttl)?;
+        Self::validate_ttl(ttl)?;
         self.sweep_expired();
 
         let id = Uuid::new_v4().simple().to_string();
-        let indexes = shards
-            .iter()
-            .map(|s| (s.index_name.clone(), s.lifetime.clone()))
-            .collect();
-        let ctx = Arc::new(Mutex::new(ScrollContext {
-            id: id.clone(),
-            shards,
-            expires_at: Instant::now() + options.ttl,
-            options,
-            progress: ScrollProgress::Initial,
-        }));
-
+        let entry = ScrollEntry {
+            indexes: readers
+                .iter()
+                .map(|s| (s.index_name.clone(), s.lifetime.clone()))
+                .collect(),
+            context: None,
+        };
         {
             let mut map = self.scrolls.lock();
-            let entry = ScrollEntry {
-                indexes,
-                context: Arc::clone(&ctx),
-            };
             // A shard can be closed while we are pinning other shards.
             if !entry.is_live() {
                 return Err(AppError::ScrollNotFound);
@@ -360,9 +387,22 @@ impl ScrollManager {
 
         let mut registration = Registration {
             manager: self,
-            id: Some(id),
+            id: Some(id.clone()),
         };
-        let page = crate::blocking(move || ctx.lock().next_page(None)).await?;
+        let (context, page) = crate::blocking(move || {
+            let mut context = ScrollContext::plan(id, readers, request, now_ms, ttl)?;
+            let page = context.next_page(None)?;
+            Ok((context, page))
+        })
+        .await?;
+
+        // A clear, close or restore can invalidate the reservation during planning.
+        let mut map = self.scrolls.lock();
+        let entry = map
+            .get_mut(&context.id)
+            .filter(|entry| entry.is_live())
+            .ok_or(AppError::ScrollNotFound)?;
+        entry.context = Some(Arc::new(Mutex::new(context)));
         registration.id = None;
         Ok(page)
     }
@@ -381,7 +421,7 @@ impl ScrollManager {
 
         let ctx = {
             let map = self.scrolls.lock();
-            map.get(scroll_id).map(|entry| Arc::clone(&entry.context))
+            map.get(scroll_id).and_then(|entry| entry.context.clone())
         }
         .ok_or(AppError::ScrollNotFound)?;
 
@@ -446,7 +486,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let engine = Engine::open(
             DataConfig {
-                dir: dir.path().display().to_string(),
+                dir: dir.path().to_path_buf(),
                 ..Default::default()
             },
             Default::default(),
@@ -520,7 +560,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let engine = Engine::open(
             DataConfig {
-                dir: dir.path().display().to_string(),
+                dir: dir.path().to_path_buf(),
                 ..Default::default()
             },
             Default::default(),
@@ -569,7 +609,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::open(
             DataConfig {
-                dir: dir.path().display().to_string(),
+                dir: dir.path().to_path_buf(),
                 ..Default::default()
             },
             crate::config::WriterConfig {
@@ -644,7 +684,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::open(
             DataConfig {
-                dir: dir.path().join("data").display().to_string(),
+                dir: dir.path().join("data"),
                 ..Default::default()
             },
             Default::default(),
@@ -662,7 +702,7 @@ mod tests {
                 .await
                 .unwrap();
             let id = first["_scroll_id"].as_str().unwrap();
-            let context = engine.scrolls.scrolls.lock()[id].context.clone();
+            let context = engine.scrolls.scrolls.lock()[id].context.clone().unwrap();
             let (locked, ready) = tokio::sync::oneshot::channel();
             let (release, wait) = std::sync::mpsc::channel();
             let page = tokio::task::spawn_blocking(move || {

@@ -27,7 +27,7 @@ impl SourceFilter {
                 excludes: Vec::new(),
             }),
             Value::Array(_) => Ok(SourceFilter::Filter {
-                includes: Vec::deserialize(v)?,
+                includes: Vec::deserialize(v).map_err(AppError::invalid_json)?,
                 excludes: Vec::new(),
             }),
             Value::Object(_) => {
@@ -54,7 +54,8 @@ impl SourceFilter {
                     #[serde(alias = "exclude")]
                     excludes: Option<PatternList>,
                 }
-                let Patterns { includes, excludes } = Patterns::deserialize(v)?;
+                let Patterns { includes, excludes } =
+                    Patterns::deserialize(v).map_err(AppError::invalid_json)?;
                 Ok(SourceFilter::Filter {
                     includes: includes.map(PatternList::into_vec).unwrap_or_default(),
                     excludes: excludes.map(PatternList::into_vec).unwrap_or_default(),

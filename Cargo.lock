@@ -1684,6 +1684,7 @@ dependencies = [
  "http-body-util",
  "parking_lot",
  "percent-encoding",
+ "rustix",
  "serde",
  "serde-saphyr",
  "serde_json",
