@@ -23,7 +23,7 @@ pub struct RefreshQuery {
 
 impl RefreshQuery {
     fn policy(&self) -> Result<RefreshPolicy> {
-        RefreshPolicy::parse_or(self.refresh.as_deref(), RefreshPolicy::WaitFor)
+        RefreshPolicy::from_param(self.refresh.as_deref(), RefreshPolicy::WaitFor)
     }
 }
 
@@ -247,11 +247,11 @@ impl DeleteByQuery {
                 ));
             }
         }
-        let refresh = RefreshPolicy::parse_or(params.refresh.as_deref(), RefreshPolicy::WaitFor)?;
+        let refresh = RefreshPolicy::from_param(params.refresh.as_deref(), RefreshPolicy::WaitFor)?;
         engine
             .delete_by_query_with_limit(
                 index,
-                &self.query.0,
+                self.query.0,
                 params.max_docs.or(self.max_docs),
                 refresh,
             )

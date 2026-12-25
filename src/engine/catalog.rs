@@ -19,7 +19,7 @@ use super::{
     },
     schema::{extract_index_sort, register_analyzers, CompiledSchema},
     writer::ForceMergeOptions,
-    Engine,
+    Engine, FlushPolicy, IndexSelection,
 };
 use crate::config::{DataConfig, WriterConfig};
 use crate::error::{AppError, Result};
@@ -380,6 +380,33 @@ impl Engine {
         self.list_index_infos().await
     }
 
+    // Pin physical handles from one catalog view. A concurrent replacement
+    // must not silently redirect a backup to another generation of the index.
+    pub(crate) async fn snapshot_targets(
+        &self,
+        selection: IndexSelection<'_>,
+    ) -> Result<Vec<Arc<ManagedIndex>>> {
+        let invalid = || {
+            AppError::Invalid(
+                "no indexes or requested index missing (use unique index names)".into(),
+            )
+        };
+        let registry = self.catalog.registry.read().await;
+        let lookup = |name: &str| registry.indexes.get(name).cloned().ok_or_else(invalid);
+        match selection {
+            IndexSelection::All if registry.indexes.is_empty() => Err(invalid()),
+            IndexSelection::All => Ok(registry.indexes.values().cloned().collect()),
+            IndexSelection::One(name) => Ok(vec![lookup(name)?]),
+            IndexSelection::Names(names) => {
+                let unique: BTreeSet<_> = names.iter().collect();
+                if unique.is_empty() || unique.len() != names.len() {
+                    return Err(invalid());
+                }
+                unique.into_iter().map(|name| lookup(name)).collect()
+            }
+        }
+    }
+
     pub async fn snapshot_copy(&self, name: &str, dest_dir: &Path) -> Result<IndexInfo> {
         self.lookup_index(name).await?.snapshot_copy(dest_dir).await
     }
@@ -479,21 +506,20 @@ impl Engine {
 
     pub async fn get_aliases(
         &self,
-        index_filter: Option<&[String]>,
+        selection: IndexSelection<'_>,
         alias_filter: Option<&[String]>,
     ) -> Result<Map<String, Value>> {
-        let handles = self
-            .search_targets(index_filter.unwrap_or_default())
-            .await?;
+        if matches!(alias_filter, Some([])) {
+            return Err(AppError::Invalid(
+                "alias filter requires at least one name".into(),
+            ));
+        }
+        let handles = self.search_targets(selection).await?;
         let mut out = Map::new();
         for h in handles {
             let mut alias_obj = Map::new();
             for a in h.aliases().await {
-                let include = match alias_filter {
-                    Some(af) if !af.is_empty() => af.iter().any(|x| x == "*" || x == &a),
-                    _ => true,
-                };
-                if include {
+                if alias_filter.is_none_or(|names| names.iter().any(|x| x == "*" || x == &a)) {
                     alias_obj.insert(a, json!({}));
                 }
             }
@@ -508,20 +534,23 @@ impl Engine {
         Ok(out)
     }
 
-    pub async fn refresh(&self, names: &[String]) -> Result<usize> {
-        let targets = self.search_targets(names).await?;
+    pub async fn refresh(&self, selection: IndexSelection<'_>) -> Result<usize> {
+        let targets = self.search_targets(selection).await?;
         for index in &targets {
             index.flush().await?;
         }
         Ok(targets.len())
     }
 
-    pub async fn force_merge(&self, names: &[String], opts: ForceMergeOptions) -> Result<usize> {
-        let targets = self.search_targets(names).await?;
-        let wildcard = names.is_empty() || matches!(names, [name] if name == "_all" || name == "*");
+    pub async fn force_merge(
+        &self,
+        selection: IndexSelection<'_>,
+        opts: ForceMergeOptions,
+    ) -> Result<usize> {
+        let targets = self.search_targets(selection).await?;
         let mut merged = 0usize;
         for index in &targets {
-            if wildcard && !index.is_open().await {
+            if selection == IndexSelection::All && !index.is_open().await {
                 continue;
             }
             index.force_merge(opts).await?;
@@ -530,16 +559,16 @@ impl Engine {
         Ok(merged)
     }
 
+    /// Measure storage for each target index, optionally flushing pending writes first.
     pub async fn disk_usage(
         &self,
-        names: &[String],
-        flush: bool,
+        selection: IndexSelection<'_>,
+        flush: FlushPolicy,
     ) -> Result<BTreeMap<String, IndexDiskUsage>> {
-        let targets = self.search_targets(names).await?;
-        let wildcard = names.is_empty() || matches!(names, [name] if name == "_all" || name == "*");
+        let targets = self.search_targets(selection).await?;
         let mut out = BTreeMap::new();
         for index in &targets {
-            if wildcard && !index.is_open().await {
+            if selection == IndexSelection::All && !index.is_open().await {
                 continue;
             }
             out.insert(index.name.clone(), index.disk_usage(flush).await?);
@@ -573,8 +602,11 @@ impl Engine {
         Ok(self.get_index(name).await?.info().await)
     }
 
-    pub(crate) async fn index_definitions(&self, names: &[String]) -> Result<Vec<IndexDefinition>> {
-        let handles = self.search_targets(names).await?;
+    pub(crate) async fn index_definitions(
+        &self,
+        selection: IndexSelection<'_>,
+    ) -> Result<Vec<IndexDefinition>> {
+        let handles = self.search_targets(selection).await?;
         let mut definitions = Vec::with_capacity(handles.len());
         for index in handles {
             definitions.push(index.definition().await);
@@ -582,8 +614,8 @@ impl Engine {
         Ok(definitions)
     }
 
-    pub async fn index_infos(&self, names: &[String]) -> Result<Vec<IndexInfo>> {
-        let handles = self.search_targets(names).await?;
+    pub async fn index_infos(&self, selection: IndexSelection<'_>) -> Result<Vec<IndexInfo>> {
+        let handles = self.search_targets(selection).await?;
         let mut infos = Vec::with_capacity(handles.len());
         for index in handles {
             infos.push(index.info().await);

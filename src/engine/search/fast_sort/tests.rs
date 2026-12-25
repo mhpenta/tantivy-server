@@ -135,7 +135,7 @@ fn fast_numeric_sort_matches_general_collector_across_segments_deletes_and_missi
                     compute_score: false,
                     fast_field_cache: Some(Arc::clone(&cache)),
                 };
-                let (exp_cands, exp_total, _) =
+                let expected =
                     run_search_with_executor(&searcher, &AllQuery, &general, None).unwrap();
 
                 let fast = FastNumericSortCollector::try_new(
@@ -146,14 +146,16 @@ fn fast_numeric_sort_matches_general_collector_across_segments_deletes_and_missi
                     searcher.index().settings().sort_by_field.as_ref(),
                 )
                 .unwrap();
-                let (got_cands, got_total) =
-                    run_search_with_executor(&searcher, &AllQuery, &fast, None).unwrap();
+                let actual = run_search_with_executor(&searcher, &AllQuery, &fast, None).unwrap();
 
                 if tth {
-                    assert_eq!(got_total, exp_total, "desc={desc} missing={missing:?}");
+                    assert_eq!(
+                        actual.total_matches, expected.total_matches,
+                        "desc={desc} missing={missing:?}"
+                    );
                 }
-                assert_eq!(got_cands.len(), exp_cands.len());
-                for (g, e) in got_cands.iter().zip(exp_cands.iter()) {
+                assert_eq!(actual.candidates.len(), expected.candidates.len());
+                for (g, e) in actual.candidates.iter().zip(expected.candidates.iter()) {
                     assert_eq!(
                         g.addr, e.addr,
                         "addr mismatch desc={desc} missing={missing:?}"
@@ -259,7 +261,7 @@ fn presorted_index_early_termination_matches_general_sort() {
                         compute_score: false,
                         fast_field_cache: Some(Arc::clone(&cache)),
                     };
-                    let (exp_cands, exp_total, _) =
+                    let expected =
                         run_search_with_executor(&searcher, &AllQuery, &general, None).unwrap();
 
                     let fast = FastNumericSortCollector::try_new(
@@ -272,17 +274,17 @@ fn presorted_index_early_termination_matches_general_sort() {
                     .unwrap();
                     assert_eq!(fast.index_sorted, index_order.is_desc() == desc);
 
-                    let (got_cands, got_total) =
+                    let actual =
                         run_search_with_executor(&searcher, &AllQuery, &fast, None).unwrap();
 
                     if tth {
                         assert_eq!(
-                            got_total, exp_total,
+                            actual.total_matches, expected.total_matches,
                             "order={index_order:?} desc={desc} missing={missing:?}"
                         );
                     }
-                    assert_eq!(got_cands.len(), exp_cands.len());
-                    for (g, e) in got_cands.iter().zip(exp_cands.iter()) {
+                    assert_eq!(actual.candidates.len(), expected.candidates.len());
+                    for (g, e) in actual.candidates.iter().zip(expected.candidates.iter()) {
                         assert_eq!(
                             g.addr, e.addr,
                             "addr mismatch order={index_order:?} desc={desc} missing={missing:?}"

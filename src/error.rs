@@ -32,6 +32,13 @@ pub enum AppError {
     #[error("index [{0}] is closed")]
     IndexClosed(String),
 
+    #[error("failed to shut down index [{index}]: {source}")]
+    IndexShutdown {
+        index: String,
+        #[source]
+        source: Box<AppError>,
+    },
+
     #[error("document [{1}] missing in index [{0}]")]
     DocumentNotFound(String, String),
 
@@ -105,11 +112,13 @@ pub(crate) struct EsErrorResponse<'a> {
     status: u16,
 }
 
-pub(crate) struct ErrorInfo<'a> {
-    pub(crate) status: StatusCode,
-    pub(crate) kind: &'static str,
-    index: Option<&'a str>,
-    pub(crate) internal: bool,
+/// HTTP and Elasticsearch classification of an application error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorInfo<'a> {
+    pub status: StatusCode,
+    pub kind: &'static str,
+    pub index: Option<&'a str>,
+    pub internal: bool,
 }
 
 impl<'a> ErrorInfo<'a> {
@@ -137,17 +146,7 @@ impl AppError {
         Self::Invalid(format!("json parse error: {err}"))
     }
 
-    pub fn status_and_type(&self) -> (StatusCode, &'static str, Option<String>, bool) {
-        let info = self.info();
-        (
-            info.status,
-            info.kind,
-            info.index.map(str::to_owned),
-            info.internal,
-        )
-    }
-
-    pub(crate) fn info(&self) -> ErrorInfo<'_> {
+    pub fn status_and_type(&self) -> ErrorInfo<'_> {
         match self {
             AppError::Invalid(_) | AppError::QueryShard(_) => {
                 ErrorInfo::new(StatusCode::BAD_REQUEST, "parsing_exception")
@@ -198,7 +197,8 @@ impl AppError {
             AppError::PayloadTooLarge(_) => {
                 ErrorInfo::new(StatusCode::PAYLOAD_TOO_LARGE, "content_too_long_exception")
             }
-            AppError::StoredJson(_)
+            AppError::IndexShutdown { .. }
+            | AppError::StoredJson(_)
             | AppError::SerializeJson(_)
             | AppError::Io(_)
             | AppError::Tantivy(_)
@@ -218,7 +218,7 @@ impl AppError {
             kind,
             index,
             internal,
-        } = self.info();
+        } = self.status_and_type();
         let reason = if internal && !cfg!(debug_assertions) {
             "internal server error".to_string()
         } else {
@@ -237,7 +237,7 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let info = self.info();
+        let info = self.status_and_type();
         let status = info.status;
         let internal_detail = info.internal.then(|| self.to_string());
         let body = self.es_body();

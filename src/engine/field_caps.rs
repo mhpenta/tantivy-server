@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use super::highlight::wildcard_matches;
 use super::schema::{FIELD_ID, FIELD_SOURCE};
-use super::Engine;
+use super::{Engine, IndexSelection};
 use crate::error::Result;
 
 #[derive(Default)]
@@ -71,12 +71,12 @@ fn mapped_types<'a>(props: &'a Value, prefix: &str, types: &mut BTreeMap<String,
 impl Engine {
     pub(crate) async fn field_caps(
         &self,
-        names: &[String],
+        selection: IndexSelection<'_>,
         patterns: &[String],
         include_unmapped: bool,
         metadata: bool,
     ) -> Result<Value> {
-        let mut targets = self.search_targets(names).await?;
+        let mut targets = self.search_targets(selection).await?;
         targets.sort_by(|a, b| a.name.cmp(&b.name));
         let mut indices = Vec::new();
         let mut fields = BTreeMap::<String, BTreeMap<String, Capabilities>>::new();

@@ -63,20 +63,22 @@ impl<'a> JsonLeaf<'a> {
     }
 }
 
-/// Matches a JSON object `key` against the remaining dotted `target` path using
-/// the same flattening rule as `CompiledSchema::index_object`:
-/// - `key == target` -> `Some(None)` (reached the target leaf)
-/// - `target` starts with `"{key}."` -> `Some(Some(rest))` (descend into nested object)
-/// - otherwise -> `None` (unrelated key; skip with `IgnoredAny`)
+#[derive(Clone, Copy)]
+enum PathStep<'a> {
+    Unrelated,
+    Leaf,
+    Descend(&'a str),
+}
+
+/// Match literal dotted keys as well as nested and hybrid paths.
 #[inline]
-fn step_dotted_key<'a>(target: &'a str, key: &str) -> Option<Option<&'a str>> {
-    if key == target {
-        Some(None)
-    } else {
-        target
-            .strip_prefix(key)
-            .and_then(|suffix| suffix.strip_prefix('.'))
-            .map(Some)
+fn step_dotted_key<'a>(target: &'a str, key: &str) -> PathStep<'a> {
+    match target.strip_prefix(key) {
+        Some("") => PathStep::Leaf,
+        Some(suffix) => suffix
+            .strip_prefix('.')
+            .map_or(PathStep::Unrelated, PathStep::Descend),
+        None => PathStep::Unrelated,
     }
 }
 
@@ -93,7 +95,7 @@ where
 {
     let mut de = serde_json::Deserializer::from_str(raw_json);
     SinglePathSeed {
-        remaining: Some(path),
+        remaining: PathStep::Descend(path),
         visit,
     }
     .deserialize(&mut de)?;
@@ -111,10 +113,10 @@ where
     F: FnMut(usize, JsonLeaf<'_>),
 {
     let mut de = serde_json::Deserializer::from_str(raw_json);
-    let active: Vec<(usize, Option<&str>)> = paths
+    let active: Vec<(usize, PathStep<'_>)> = paths
         .iter()
         .enumerate()
-        .map(|(i, &p)| (i, Some(p)))
+        .map(|(i, &p)| (i, PathStep::Descend(p)))
         .collect();
     MultiPathSeed {
         active: &active,
@@ -158,8 +160,7 @@ impl<'de> de::Deserialize<'de> for KeyStr<'de> {
 }
 
 struct SinglePathSeed<'a, F> {
-    /// `None` means the target path has been matched and we are at leaf position.
-    remaining: Option<&'a str>,
+    remaining: PathStep<'a>,
     visit: &'a mut F,
 }
 
@@ -191,7 +192,7 @@ impl<'de, 'a, F: FnMut(JsonLeaf<'_>)> Visitor<'de> for SinglePathSeed<'a, F> {
 
     #[inline]
     fn visit_bool<E: de::Error>(self, v: bool) -> Result<(), E> {
-        if self.remaining.is_none() {
+        if matches!(self.remaining, PathStep::Leaf) {
             (self.visit)(JsonLeaf::Bool(v));
         }
         Ok(())
@@ -199,7 +200,7 @@ impl<'de, 'a, F: FnMut(JsonLeaf<'_>)> Visitor<'de> for SinglePathSeed<'a, F> {
 
     #[inline]
     fn visit_i64<E: de::Error>(self, v: i64) -> Result<(), E> {
-        if self.remaining.is_none() {
+        if matches!(self.remaining, PathStep::Leaf) {
             (self.visit)(JsonLeaf::I64(v));
         }
         Ok(())
@@ -207,7 +208,7 @@ impl<'de, 'a, F: FnMut(JsonLeaf<'_>)> Visitor<'de> for SinglePathSeed<'a, F> {
 
     #[inline]
     fn visit_u64<E: de::Error>(self, v: u64) -> Result<(), E> {
-        if self.remaining.is_none() {
+        if matches!(self.remaining, PathStep::Leaf) {
             (self.visit)(JsonLeaf::U64(v));
         }
         Ok(())
@@ -215,7 +216,7 @@ impl<'de, 'a, F: FnMut(JsonLeaf<'_>)> Visitor<'de> for SinglePathSeed<'a, F> {
 
     #[inline]
     fn visit_f64<E: de::Error>(self, v: f64) -> Result<(), E> {
-        if self.remaining.is_none() {
+        if matches!(self.remaining, PathStep::Leaf) {
             (self.visit)(JsonLeaf::F64(v));
         }
         Ok(())
@@ -223,7 +224,7 @@ impl<'de, 'a, F: FnMut(JsonLeaf<'_>)> Visitor<'de> for SinglePathSeed<'a, F> {
 
     #[inline]
     fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
-        if self.remaining.is_none() {
+        if matches!(self.remaining, PathStep::Leaf) {
             (self.visit)(JsonLeaf::Str(v));
         }
         Ok(())
@@ -231,7 +232,7 @@ impl<'de, 'a, F: FnMut(JsonLeaf<'_>)> Visitor<'de> for SinglePathSeed<'a, F> {
 
     #[inline]
     fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<(), E> {
-        if self.remaining.is_none() {
+        if matches!(self.remaining, PathStep::Leaf) {
             (self.visit)(JsonLeaf::Str(v));
         }
         Ok(())
@@ -251,18 +252,19 @@ impl<'de, 'a, F: FnMut(JsonLeaf<'_>)> Visitor<'de> for SinglePathSeed<'a, F> {
 
     #[inline]
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let Some(target) = self.remaining else {
+        let PathStep::Descend(target) = self.remaining else {
             while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
             return Ok(());
         };
         while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
-            if let Some(next_rem) = step_dotted_key(target, key.as_ref()) {
-                map.next_value_seed(SinglePathSeed {
-                    remaining: next_rem,
+            match step_dotted_key(target, key.as_ref()) {
+                PathStep::Unrelated => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+                remaining => map.next_value_seed(SinglePathSeed {
+                    remaining,
                     visit: self.visit,
-                })?;
-            } else {
-                let _ = map.next_value::<IgnoredAny>()?;
+                })?,
             }
         }
         Ok(())
@@ -270,7 +272,7 @@ impl<'de, 'a, F: FnMut(JsonLeaf<'_>)> Visitor<'de> for SinglePathSeed<'a, F> {
 }
 
 struct MultiPathSeed<'a, F> {
-    active: &'a [(usize, Option<&'a str>)],
+    active: &'a [(usize, PathStep<'a>)],
     visit: &'a mut F,
 }
 
@@ -353,10 +355,13 @@ impl<'de, 'a, F: FnMut(usize, JsonLeaf<'_>)> Visitor<'de> for MultiPathSeed<'a, 
         let mut child_active = Vec::new();
         while let Some(KeyStr(key)) = map.next_key::<KeyStr<'de>>()? {
             child_active.clear();
-            for &(idx, rem_opt) in self.active {
-                let Some(rem) = rem_opt else { continue };
-                if let Some(next_rem) = step_dotted_key(rem, key.as_ref()) {
-                    child_active.push((idx, next_rem));
+            for &(idx, step) in self.active {
+                let PathStep::Descend(rem) = step else {
+                    continue;
+                };
+                match step_dotted_key(rem, key.as_ref()) {
+                    PathStep::Unrelated => {}
+                    next => child_active.push((idx, next)),
                 }
             }
             if child_active.is_empty() {
@@ -376,7 +381,7 @@ impl<F: FnMut(usize, JsonLeaf<'_>)> MultiPathSeed<'_, F> {
     #[inline]
     fn emit_leaf(self, leaf: JsonLeaf<'_>) {
         for &(idx, rem) in self.active {
-            if rem.is_none() {
+            if matches!(rem, PathStep::Leaf) {
                 (self.visit)(idx, leaf);
             }
         }

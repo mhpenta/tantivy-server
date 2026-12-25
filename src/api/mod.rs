@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use crate::backup::BackupManager;
 use crate::config::Config;
-use crate::engine::Engine;
+use crate::engine::{Engine, IndexSelection};
 use crate::error::AppError;
 use crate::logging::{extract_index_name, is_quiet_path, LoggedError, RequestId};
 use crate::metrics::Metrics;
@@ -42,6 +42,17 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
     pub snapshots: Option<Arc<BackupManager>>,
     pub version: String,
+}
+
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Configuration can contain API keys.
+        f.debug_struct("AppState")
+            .field("version", &self.version)
+            .field("engine", &self.engine)
+            .field("snapshots", &self.snapshots)
+            .finish_non_exhaustive()
+    }
 }
 
 pub type SharedState = Arc<AppState>;
@@ -438,15 +449,30 @@ async fn auth_middleware(State(keys): State<AuthKeys>, req: Request, next: Next)
     next.run(req).await
 }
 
-pub fn split_index_names(raw: &str) -> Vec<String> {
+/// Parse a path that explicitly supplies index or alias names.
+pub fn split_index_names(raw: &str) -> crate::error::Result<Vec<String>> {
     let mut out = Vec::new();
     for part in raw.split(',') {
         let trimmed = part.trim();
-        if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+        if trimmed.is_empty() {
+            return Err(AppError::Invalid(
+                "index or alias name cannot be empty".into(),
+            ));
+        }
+        if !out.iter().any(|x| x == trimmed) {
             out.push(trimmed.to_string());
         }
     }
-    out
+    Ok(out)
+}
+
+// Wildcards are part of the HTTP syntax. A Rust caller selects all explicitly.
+fn index_selection(names: &[String]) -> IndexSelection<'_> {
+    match names {
+        [name] if name == "_all" || name == "*" => IndexSelection::All,
+        [name] => IndexSelection::One(name),
+        names => IndexSelection::Names(names),
+    }
 }
 
 /// Decode a raw URL segment. Axum's `Path` extractor already does this for handlers.

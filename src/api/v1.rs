@@ -15,8 +15,8 @@ use crate::api::SharedState;
 use crate::engine::index::{BulkAction, BulkItemResult, IndexInfo, IndexStatus};
 use crate::engine::writer::RefreshPolicy;
 use crate::engine::{
-    BulkRequest, CreateIndexRequest, SearchHit, SearchRequest, SearchResponse, TotalHits,
-    WriteOutcome, WriteResult,
+    BulkRequest, CreateIndexRequest, IndexSelection, SearchHit, SearchRequest, SearchResponse,
+    TotalHits, WriteOutcome, WriteResult,
 };
 use crate::error::{AppError, Result};
 
@@ -318,10 +318,17 @@ fn parse_bulk(body: Bytes) -> Result<BulkRequest> {
     Ok(grouped)
 }
 
+// Only an omitted field defaults to all indexes. Null is not a list.
+fn explicit_indexes<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(d).map(Some)
+}
+
 #[derive(Default, Deserialize)]
 pub(super) struct V1Search {
-    #[serde(default)]
-    indexes: Vec<String>,
+    #[serde(default, deserialize_with = "explicit_indexes")]
+    indexes: Option<Vec<String>>,
     #[serde(flatten)]
     body: SearchBody,
 }
@@ -400,7 +407,11 @@ pub async fn search(
     DefaultJson(req): DefaultJson<V1Search>,
 ) -> Result<Json<V1SearchResponse>> {
     let request = SearchRequest::from_body(Value::Object(req.body.0))?;
-    let response = state.engine.search(&req.indexes, request).await?;
-    state.metrics.record_search(&req.indexes);
+    let selection = req
+        .indexes
+        .as_deref()
+        .map_or(IndexSelection::All, super::index_selection);
+    let response = state.engine.search(selection, request).await?;
+    state.metrics.record_search(selection);
     Ok(Json(response.into()))
 }

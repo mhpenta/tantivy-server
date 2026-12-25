@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use tantivy_server::engine::IndexSelection;
 use tantivy_server::{
     config::{DataConfig, WriterConfig},
     engine::{index::BulkAction, writer::RefreshPolicy, CreateIndexRequest, Engine},
@@ -73,7 +74,10 @@ async fn fixture() -> (TempDir, Engine) {
 
 async fn aggregate(engine: &Engine, aggs: Value) -> Value {
     let body = json!({"size":0,"query":{"term":{"visible":"yes"}},"aggs":aggs});
-    let mut response = engine.search_es(&["items".into()], &body).await.unwrap();
+    let mut response = engine
+        .search_es(IndexSelection::One("items"), body)
+        .await
+        .unwrap();
     assert_eq!(response["hits"]["total"]["value"], 5);
     response["aggregations"].take()
 }
@@ -112,7 +116,7 @@ async fn terms_collectors_share_ordering_truncation_and_parent_filters() {
         assert_eq!(response["none"]["buckets"], json!([]));
         assert_eq!(response["none"]["sum_other_doc_count"], 5);
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -158,7 +162,7 @@ async fn filter_counts_are_scoped_to_each_bucket_even_with_mixed_collectors() {
         response["visibility"]["buckets"],
         json!([{"key":"yes","doc_count":5}])
     );
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -192,7 +196,7 @@ async fn nested_date_buckets_respect_open_ends_and_skip_empty_intervals() {
         assert_eq!(bucket["doc_count"], count);
         assert_eq!(bucket["amount"]["value"], sum);
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -239,7 +243,7 @@ async fn calendar_order_bounds_and_open_ranges_preserve_bucket_keys() {
         buckets("periods", "key"),
         [("*-2024-03", 2), ("spring", 3), ("2024-03-*", 3)]
     );
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -269,7 +273,7 @@ async fn stored_metrics_and_sorted_top_hits_share_parent_scope() {
     assert_eq!(hits[0]["_id"], "3");
     assert_eq!(hits[0]["_source"], json!({"amount":40}));
     assert_eq!(hits[1]["_id"], "2");
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -297,7 +301,7 @@ async fn optional_scalars_retain_permissive_defaults() {
         response["page"]["hits"]["hits"].as_array().unwrap().len(),
         3
     );
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -322,7 +326,7 @@ async fn native_terms_preserve_includes_and_metric_ordering() {
             {"key":"b","doc_count":2,"sum_amount":{"value":40.0}}
         ])
     );
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -377,12 +381,12 @@ async fn aggregation_options_preserve_validation_order_and_indexed_errors() {
     ] {
         let body = json!({"size":0,"aggs":{"test":definition}});
         let error = engine
-            .search_es(&["items".into()], &body)
+            .search_es(IndexSelection::One("items"), body)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), expected, "{definition}");
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -397,7 +401,10 @@ async fn anchored_date_math_respects_the_open_and_closed_edges() {
         ("lte", "2024-01-31||+1M/M", 2),
     ] {
         let body = json!({"size":0,"query":{"range":{"day":{(op):bound}}}});
-        let r = engine.search_es(&["items".into()], &body).await.unwrap();
+        let r = engine
+            .search_es(IndexSelection::One("items"), body.clone())
+            .await
+            .unwrap();
         assert_eq!(r["hits"]["total"]["value"], expected, "{body}");
     }
     let a = aggregate(
@@ -411,7 +418,10 @@ async fn anchored_date_math_respects_the_open_and_closed_edges() {
     for bad in ["now/2M", "now+", "now-5q", "2024-13-01||-1d"] {
         let body = json!({"query":{"range":{"day":{"lt":bad}}}});
         assert!(
-            engine.search_es(&["items".into()], &body).await.is_err(),
+            engine
+                .search_es(IndexSelection::One("items"), body.clone())
+                .await
+                .is_err(),
             "{body}"
         );
     }
@@ -423,7 +433,10 @@ async fn screens_count_overlaps_within_parent_and_keep_child_scope() {
     let filters = json!({"a":{"term":{"label":"a"}},"march":{"range":{"day":{"gte":"2024-03-15||/M"}}},"empty":{"term":{"number":7}}});
     let body = json!({"size":0,"query":{"term":{"visible":"yes"}},"post_filter":{"term":{"label":"b"}},
         "aggs":{"screen":{"filters":{"filters":filters,"other_bucket_key":"rest"},"aggs":{"sum":{"sum":{"field":"amount"}}}}}});
-    let result = engine.search_es(&["items".into()], &body).await.unwrap();
+    let result = engine
+        .search_es(IndexSelection::One("items"), body)
+        .await
+        .unwrap();
     assert_eq!(result["hits"]["total"]["value"], 2);
     let buckets = &result["aggregations"]["screen"]["buckets"];
     for (key, n, total) in [
@@ -522,7 +535,10 @@ async fn invalid_screen_options_and_unsafe_cursors_fail_closed() {
     ] {
         let body = json!({"size":0,"aggs":{"screen":bad}});
         assert!(
-            engine.search_es(&["items".into()], &body).await.is_err(),
+            engine
+                .search_es(IndexSelection::One("items"), body)
+                .await
+                .is_err(),
             "{bad}"
         );
     }
@@ -574,7 +590,10 @@ async fn composite_merges_keyword_dictionaries_missing_values_and_filing_quarter
     let mut seen = vec![];
     for n in [3, 3, 1, 0] {
         let result = engine
-            .search_es(&["later".into(), "items".into()], &body)
+            .search_es(
+                IndexSelection::Names(&["later".into(), "items".into()]),
+                body.clone(),
+            )
             .await
             .unwrap();
         assert_eq!(result["hits"]["total"]["value"], 8);
@@ -741,12 +760,15 @@ async fn single_pass_hits_and_aggs_matches_separate_execution() {
     ];
 
     for case in cases {
-        let combined = engine.search_es(&["filings".into()], &case).await.unwrap();
+        let combined = engine
+            .search_es(IndexSelection::One("filings"), case.clone())
+            .await
+            .unwrap();
 
         let mut hits_only_req = case.clone();
         hits_only_req.as_object_mut().unwrap().remove("aggs");
         let hits_only = engine
-            .search_es(&["filings".into()], &hits_only_req)
+            .search_es(IndexSelection::One("filings"), hits_only_req)
             .await
             .unwrap();
 
@@ -755,7 +777,7 @@ async fn single_pass_hits_and_aggs_matches_separate_execution() {
         aggs_only_req.as_object_mut().unwrap().remove("from");
         aggs_only_req.as_object_mut().unwrap().remove("sort");
         let aggs_only = engine
-            .search_es(&["filings".into()], &aggs_only_req)
+            .search_es(IndexSelection::One("filings"), aggs_only_req)
             .await
             .unwrap();
 
@@ -772,8 +794,8 @@ async fn single_pass_hits_and_aggs_matches_separate_execution() {
     // 6. post_filter must still filter hits while leaving aggregations unfiltered.
     let pf_resp = engine
         .search_es(
-            &["filings".into()],
-            &json!({
+            IndexSelection::One("filings"),
+            json!({
                 "size": 10,
                 "query": { "match": { "body": "liquid" } },
                 "post_filter": { "term": { "form": "10-K" } },
@@ -788,7 +810,7 @@ async fn single_pass_hits_and_aggs_matches_separate_execution() {
         .unwrap();
     assert_eq!(form_buckets.len(), 3);
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -816,7 +838,10 @@ async fn composite_and_date_math_distinguish_repeated_local_hours() {
             "from":"2024-11-03T01:20:00-05:00||/h","to":"2024-11-03T01:20:00-05:00||/h+1h"
         }]}}
     }});
-    let result = engine.search_es(&["items".into()], &body).await.unwrap();
+    let result = engine
+        .search_es(IndexSelection::One("items"), body)
+        .await
+        .unwrap();
     let aggs = &result["aggregations"];
     let range = &aggs["second_hour"]["buckets"][0];
     assert_eq!(range["from"].as_f64(), Some(1_730_613_600_000.0));
@@ -832,5 +857,5 @@ async fn composite_and_date_math_distinguish_repeated_local_hours() {
         assert_eq!(aggs["local"]["buckets"][i]["key"], start);
         assert_eq!(aggs["local"]["buckets"][i]["doc_count"], 1);
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }

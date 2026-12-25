@@ -5,9 +5,8 @@ use super::{
     agg::execute_aggregations,
     index,
     result::SearchResult,
-    scroll::ScrollSelection,
     search::{self, cmp_sort_keys, SortSpec},
-    Engine, SearchRequest, SearchResponse,
+    Engine, IndexSelection, ScrollSelection, SearchRequest, SearchResponse,
 };
 use crate::error::{AppError, Result};
 
@@ -28,22 +27,22 @@ impl Engine {
         self.scrolls.continue_scroll(scroll_id, ttl).await
     }
 
-    pub fn clear_scroll(&self, ids: &[String], all: bool) -> Result<usize> {
-        self.clear_scroll_selection(if all {
-            ScrollSelection::All
-        } else {
-            ScrollSelection::Ids(ids)
-        })
-    }
-
-    pub(crate) fn clear_scroll_selection(&self, selection: ScrollSelection<'_>) -> Result<usize> {
+    /// Release the selected scrolls and return the number removed.
+    ///
+    /// [`ScrollSelection::Ids`] returns [`AppError::ScrollNotFound`] if no IDs
+    /// match. [`ScrollSelection::All`] succeeds even when there are no scrolls.
+    pub fn clear_scroll(&self, selection: ScrollSelection<'_>) -> Result<usize> {
         self.scrolls.clear(selection)
     }
 
-    pub async fn search(&self, names: &[String], request: SearchRequest) -> Result<SearchResponse> {
+    pub async fn search(
+        &self,
+        selection: IndexSelection<'_>,
+        request: SearchRequest,
+    ) -> Result<SearchResponse> {
         request.validate()?;
         let timeout = request.timeout;
-        let search = self.execute_search(names, request);
+        let search = self.execute_search(selection, request);
         match timeout {
             Some(duration) => tokio::time::timeout(duration, search)
                 .await
@@ -54,12 +53,12 @@ impl Engine {
 
     async fn execute_search(
         &self,
-        index_names: &[String],
+        selection: IndexSelection<'_>,
         request: SearchRequest,
     ) -> Result<SearchResponse> {
         let started = Instant::now();
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let mut handles = self.search_targets(index_names).await?;
+        let mut handles = self.search_targets(selection).await?;
         handles.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         let tracking = request.track_total_hits;
         if handles.is_empty() {

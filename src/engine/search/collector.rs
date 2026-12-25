@@ -34,7 +34,7 @@ pub(super) struct SortedTopDocsCollector {
 }
 
 #[derive(Default)]
-pub(super) struct SortedSegmentFruit {
+pub(super) struct SortedCandidates {
     pub(super) candidates: Vec<SortCandidate>,
     pub(super) total_matches: u64,
     pub(super) max_score: Option<f64>,
@@ -43,10 +43,10 @@ pub(super) struct SortedSegmentFruit {
 // Both collectors return at most `limit` candidates per segment. Reuse a lone
 // segment's allocation and only build a global heap when segments compete.
 pub(super) fn merge_sorted_segments(
-    segments: Vec<tantivy::Result<SortedSegmentFruit>>,
+    segments: Vec<tantivy::Result<SortedCandidates>>,
     specs: &[SortSpec],
     limit: usize,
-) -> tantivy::Result<(Vec<SortCandidate>, u64, Option<f64>)> {
+) -> tantivy::Result<SortedCandidates> {
     let mut total_matches = 0;
     let mut max_score: Option<f64> = None;
     let mut non_empty = Vec::new();
@@ -73,7 +73,11 @@ pub(super) fn merge_sorted_segments(
         }
         heap.into_sorted_vec(cmp)
     };
-    Ok((sorted, total_matches, max_score))
+    Ok(SortedCandidates {
+        candidates: sorted,
+        total_matches,
+        max_score,
+    })
 }
 
 // A trailing ascending _id breaks ties. Within one segment the dictionary
@@ -199,7 +203,7 @@ pub(super) struct SortedTopDocsSegmentCollector {
 }
 
 impl Collector for SortedTopDocsCollector {
-    type Fruit = (Vec<SortCandidate>, u64, Option<f64>);
+    type Fruit = SortedCandidates;
     type Child = SortedTopDocsSegmentCollector;
 
     fn for_segment(
@@ -238,7 +242,7 @@ impl Collector for SortedTopDocsCollector {
 }
 
 impl SegmentCollector for SortedTopDocsSegmentCollector {
-    type Fruit = tantivy::Result<SortedSegmentFruit>;
+    type Fruit = tantivy::Result<SortedCandidates>;
 
     #[inline]
     fn collect(&mut self, doc: DocId, score: Score) {
@@ -294,7 +298,7 @@ impl SegmentCollector for SortedTopDocsSegmentCollector {
                     .push(SegmentOrder::id_key(&ids, candidate.addr.doc_id)?);
             }
         }
-        Ok(SortedSegmentFruit {
+        Ok(SortedCandidates {
             candidates,
             total_matches: self.total_matches,
             max_score: self.max_score,
@@ -432,35 +436,39 @@ mod tests {
             keys: SortKeys::Single(SortValue::F64(score.into())),
         };
         let segments = vec![
-            Ok(SortedSegmentFruit {
+            Ok(SortedCandidates {
                 candidates: vec![hit(1, 0, 7.0), hit(1, 1, 9.0)],
                 total_matches: 3,
                 max_score: Some(9.0),
             }),
             // A segment can contribute to the total and maximum even when all
             // of its hits precede the search_after cursor.
-            Ok(SortedSegmentFruit {
+            Ok(SortedCandidates {
                 candidates: Vec::new(),
                 total_matches: 4,
                 max_score: Some(10.0),
             }),
-            Ok(SortedSegmentFruit {
+            Ok(SortedCandidates {
                 candidates: vec![hit(0, 2, 7.0)],
                 total_matches: 1,
                 max_score: Some(7.0),
             }),
         ];
-        let (hits, total, max_score) = merge_sorted_segments(segments, &specs, 2).unwrap();
-        assert_eq!(total, 8);
-        assert_eq!(max_score, Some(10.0));
+        let sorted = merge_sorted_segments(segments, &specs, 2).unwrap();
+        assert_eq!(sorted.total_matches, 8);
+        assert_eq!(sorted.max_score, Some(10.0));
         assert_eq!(
-            hits.iter().map(|hit| hit.addr).collect::<Vec<_>>(),
+            sorted
+                .candidates
+                .iter()
+                .map(|hit| hit.addr)
+                .collect::<Vec<_>>(),
             [DocAddress::new(1, 1), DocAddress::new(0, 2)]
         );
 
         let error = TantivyError::InvalidArgument("failed segment".into());
         assert!(matches!(
-            merge_sorted_segments(vec![Ok(SortedSegmentFruit::default()), Err(error)], &specs, 2),
+            merge_sorted_segments(vec![Ok(SortedCandidates::default()), Err(error)], &specs, 2),
             Err(TantivyError::InvalidArgument(message)) if message == "failed segment"
         ));
     }

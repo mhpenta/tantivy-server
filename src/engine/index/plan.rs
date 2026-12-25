@@ -1,5 +1,6 @@
 //! Pin a consistent reader for a search and plan execution for one shard.
 
+use std::borrow::Borrow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
@@ -93,13 +94,14 @@ pub(in crate::engine) struct ScrollReader {
 }
 
 impl ManagedIndex {
-    pub async fn count(&self, query_val: Option<&Value>) -> Result<u64> {
-        self.count_at(query_val, Utc::now().timestamp_millis())
-            .await
+    /// Count matches for an owned query, or all documents for `None`.
+    pub async fn count(&self, query: Option<Value>) -> Result<u64> {
+        self.count_at(query, Utc::now().timestamp_millis()).await
     }
+
     pub(in crate::engine) async fn count_at(
         &self,
-        query_val: Option<&Value>,
+        query: Option<impl Borrow<Value> + Send + 'static>,
         now_ms: i64,
     ) -> Result<u64> {
         let PinnedReader {
@@ -108,9 +110,8 @@ impl ManagedIndex {
             cache,
         } = self.read_handle().await?.pin();
         let schema = Arc::clone(&self.schema);
-        let query_owned = query_val.cloned();
         let in_flight = Arc::clone(&self.in_flight_searches);
-        tokio::task::spawn_blocking(move || -> Result<u64> {
+        crate::blocking(move || {
             let (_guard, active) = InFlightGuard::enter(&in_flight);
             let exec_opt =
                 if active <= adaptive_multithread_limit() && searcher.segment_readers().len() > 1 {
@@ -118,7 +119,7 @@ impl ManagedIndex {
                 } else {
                     None
                 };
-            let count = match &query_owned {
+            let count = match query.as_ref().map(Borrow::borrow) {
                 Some(q) => {
                     let compiled = compile_query(q, &schema, &index, Some(&cache), false, now_ms)?;
                     compiled.execute(|query| {
@@ -140,7 +141,7 @@ impl ManagedIndex {
             };
             Ok(count)
         })
-        .await?
+        .await
     }
 
     pub(in crate::engine) async fn pin_for_scroll(&self) -> Result<ScrollReader> {

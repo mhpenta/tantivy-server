@@ -8,8 +8,8 @@ mod response;
 use response::EsSearchResponse;
 
 use super::json::{DefaultJson, QueryValue, SearchBody};
-use crate::api::{split_index_names, SharedState};
-use crate::engine::{schema::parse_es_duration, scroll::ScrollSelection, SearchRequest};
+use crate::api::{index_selection, split_index_names, SharedState};
+use crate::engine::{schema::parse_es_duration, IndexSelection, ScrollSelection, SearchRequest};
 use crate::error::{AppError, Result};
 
 #[derive(Debug, Deserialize, Default)]
@@ -38,8 +38,8 @@ pub async fn search_all(
     DefaultJson(SearchBody(body)): DefaultJson<SearchBody>,
 ) -> Result<Json<EsSearchResponse>> {
     let req = merge_search_body(params, body)?;
-    let resp = state.engine.search(&[], req).await?;
-    state.metrics.record_search(&[]);
+    let resp = state.engine.search(IndexSelection::All, req).await?;
+    state.metrics.record_search(IndexSelection::All);
     Ok(Json(resp.into()))
 }
 
@@ -49,10 +49,11 @@ pub async fn search_index(
     Query(params): Query<SearchQueryParams>,
     DefaultJson(SearchBody(body)): DefaultJson<SearchBody>,
 ) -> Result<Json<EsSearchResponse>> {
-    let names = split_index_names(&index);
+    let names = split_index_names(&index)?;
     let req = merge_search_body(params, body)?;
-    let resp = state.engine.search(&names, req).await?;
-    state.metrics.record_search(&names);
+    let selection = index_selection(&names);
+    let resp = state.engine.search(selection, req).await?;
+    state.metrics.record_search(selection);
     Ok(Json(resp.into()))
 }
 
@@ -81,7 +82,7 @@ pub async fn continue_scroll(
         .transpose()?
         .or(ttl);
     let resp = state.engine.scroll_page(id, ttl).await?;
-    state.metrics.record_search(&[]);
+    state.metrics.record_search(IndexSelection::All);
     Ok(Json(resp.into()))
 }
 
@@ -148,7 +149,7 @@ fn clear_scroll_inner(
     } else {
         ScrollSelection::Ids(&ids)
     };
-    let freed = state.engine.clear_scroll_selection(selection)?;
+    let freed = state.engine.clear_scroll(selection)?;
     Ok(Json(json!({"succeeded": true, "num_freed": freed})))
 }
 
@@ -171,7 +172,7 @@ pub async fn count_all(
     Query(params): Query<CountQueryParams>,
     DefaultJson(body): DefaultJson<CountRequest>,
 ) -> Result<Json<Value>> {
-    execute_count(state, &[], params, body).await
+    execute_count(state, IndexSelection::All, params, body).await
 }
 
 pub async fn count_index(
@@ -180,13 +181,13 @@ pub async fn count_index(
     Query(params): Query<CountQueryParams>,
     DefaultJson(body): DefaultJson<CountRequest>,
 ) -> Result<Json<Value>> {
-    let names = split_index_names(&index);
-    execute_count(state, &names, params, body).await
+    let names = split_index_names(&index)?;
+    execute_count(state, index_selection(&names), params, body).await
 }
 
 async fn execute_count(
     state: SharedState,
-    names: &[String],
+    selection: IndexSelection<'_>,
     params: CountQueryParams,
     body: CountRequest,
 ) -> Result<Json<Value>> {
@@ -194,7 +195,7 @@ async fn execute_count(
         .q
         .map(query_string)
         .or_else(|| body.query.map(|q| q.0));
-    let result = state.engine.count(names, query.as_ref()).await?;
+    let result = state.engine.count(selection, query).await?;
     let total = result.count;
     Ok(Json(json!({
         "count": total,

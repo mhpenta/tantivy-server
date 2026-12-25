@@ -88,7 +88,7 @@ async fn calendar_date_histogram_and_doc_values_false_keyword_terms_agg() {
     assert_eq!(types[1]["key"], "10-Y");
     assert_eq!(types[1]["doc_count"], 1);
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -176,7 +176,7 @@ async fn es_compat_iana_dst_timezones_and_java_date_formats() {
     assert_eq!(dr[1]["key"], "from_jul");
     assert_eq!(dr[1]["doc_count"], 1);
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -238,5 +238,5 @@ async fn source_dates_are_returned_verbatim_as_stored() {
         assert_eq!(hits[i]["_source"]["report_date"], *expected_dt);
     }
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }

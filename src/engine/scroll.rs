@@ -292,7 +292,9 @@ impl ScrollEntry {
     }
 }
 
-pub(crate) enum ScrollSelection<'a> {
+/// Which scroll contexts to release with [`Engine::clear_scroll`](super::Engine::clear_scroll).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollSelection<'a> {
     All,
     Ids(&'a [String]),
 }
@@ -442,12 +444,11 @@ impl ScrollManager {
     }
 
     pub fn clear(&self, selection: ScrollSelection<'_>) -> Result<usize> {
-        let mut map = self.scrolls.lock();
-        let ScrollSelection::Ids(ids) = selection else {
-            let freed = map.len();
-            map.clear();
-            return Ok(freed);
+        let ids = match selection {
+            ScrollSelection::All => return Ok(self.clear_all()),
+            ScrollSelection::Ids(ids) => ids,
         };
+        let mut map = self.scrolls.lock();
         let freed = ids.iter().filter(|id| map.remove(*id).is_some()).count();
         if freed == 0 {
             return Err(AppError::ScrollNotFound);
@@ -460,9 +461,11 @@ impl ScrollManager {
         map.retain(|_, entry| !entry.indexes.iter().any(|(name, _)| name == index_name));
     }
 
-    pub fn clear_all(&self) {
+    pub fn clear_all(&self) -> usize {
         let mut map = self.scrolls.lock();
+        let freed = map.len();
         map.clear();
+        freed
     }
 
     pub fn active_count(&self) -> usize {
@@ -475,7 +478,7 @@ impl ScrollManager {
 mod tests {
     use super::*;
     use crate::config::DataConfig;
-    use crate::engine::Engine;
+    use crate::engine::{Engine, IndexSelection};
     use serde_json::json;
     use tantivy::doc;
 
@@ -491,7 +494,7 @@ mod tests {
             },
             Default::default(),
         )?;
-        let names = ["docs".to_owned()];
+        let selection = IndexSelection::One("docs");
         engine
             .create_index(
                 "docs",
@@ -535,9 +538,9 @@ mod tests {
                 2,
             ),
         ] {
-            let search = engine.search_es(&names, &body).await?;
+            let search = engine.search_es(selection, body.clone()).await?;
             let page = engine
-                .search_es_with_scroll(&names, &body, Some("1m"))
+                .search_es_with_scroll(selection, body.clone(), Some("1m"))
                 .await?;
             assert_eq!(page["hits"]["total"]["value"], total, "{body}");
             assert_eq!(page["hits"], search["hits"], "{body}");
@@ -551,8 +554,7 @@ mod tests {
                     .contains("<em>risk</em>"));
             }
         }
-        engine.shutdown().await;
-        Ok(())
+        engine.shutdown().await
     }
 
     #[tokio::test]
@@ -586,8 +588,8 @@ mod tests {
 
         let first = engine
             .search_es_with_scroll(
-                &["docs".into()],
-                &json!({"sort": ["_id"], "size": 2}),
+                IndexSelection::One("docs"),
+                json!({"sort": ["_id"], "size": 2}),
                 Some("1m"),
             )
             .await?;
@@ -599,8 +601,7 @@ mod tests {
                 Err(AppError::Internal(msg)) if msg.contains("invalid stored source for docs/c")
             ));
         }
-        engine.shutdown().await;
-        Ok(())
+        engine.shutdown().await
     }
 
     #[tokio::test]
@@ -650,7 +651,7 @@ mod tests {
         for size in [0, 1, 3, 8] {
             let body = json!({ "size":size, "sort":[{"rank":"desc"}]});
             let mut page = engine
-                .search_es_with_scroll(&names, &body, Some("1m"))
+                .search_es_with_scroll(IndexSelection::Names(&names), body, Some("1m"))
                 .await
                 .unwrap();
             let mut ids = Vec::new();
@@ -674,9 +675,9 @@ mod tests {
                     ["one-1", "one-2", "two-1", "two-2", "one-3", "two-3", "one-0", "two-0"]
                 );
             }
-            engine.clear_scroll(&[], true).unwrap();
+            engine.clear_scroll(ScrollSelection::All).unwrap();
         }
-        engine.shutdown().await;
+        engine.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -698,7 +699,7 @@ mod tests {
         engine.snapshot_copy("idx", &source).await.unwrap();
         for delete in [false, true] {
             let first = engine
-                .search_es_with_scroll(&["idx".into()], &json!({}), Some("1m"))
+                .search_es_with_scroll(IndexSelection::One("idx"), json!({}), Some("1m"))
                 .await
                 .unwrap();
             let id = first["_scroll_id"].as_str().unwrap();
@@ -724,6 +725,6 @@ mod tests {
                 Err(AppError::ScrollNotFound)
             ));
         }
-        engine.shutdown().await;
+        engine.shutdown().await.unwrap();
     }
 }

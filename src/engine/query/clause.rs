@@ -113,7 +113,7 @@ pub(super) fn compile(
         }
         "ids" => {
             priority = Priority::Exact;
-            compile_ids(options::ids(value)?, schema)?
+            compile_ids(options::ids(value)?, schema)
         }
         "range" => {
             priority = Priority::Range;
@@ -121,7 +121,7 @@ pub(super) fn compile(
         }
         "exists" => {
             priority = Priority::Exact;
-            compile_exists(options::exists_field(value)?, schema)?
+            compile_exists(options::exists_field(value)?, schema)
         }
         "prefix" | "wildcard" => {
             let kind = if name == "prefix" {

@@ -48,6 +48,23 @@ pub enum IndexStatus {
     Closed,
 }
 
+/// Which writes to include when measuring disk usage or merging segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushPolicy {
+    /// Use committed segments without requesting a commit.
+    CommittedOnly,
+    /// Commit pending writes and reload the reader first.
+    FlushPending,
+}
+
+/// Fast field cache counters for one open index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub entries: usize,
+}
+
 /// Metadata for index lookups that don't need document or storage statistics.
 #[derive(Debug)]
 pub(crate) struct IndexDefinition {
@@ -252,10 +269,18 @@ pub struct ManagedIndex {
     in_flight_searches: Arc<AtomicUsize>,
 }
 
-struct PinnedReader {
-    searcher: Searcher,
-    index: Index,
-    cache: Arc<FastFieldCache>,
+impl std::fmt::Debug for ManagedIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagedIndex")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(super) struct PinnedReader {
+    pub(super) searcher: Searcher,
+    pub(super) index: Index,
+    pub(super) cache: Arc<FastFieldCache>,
 }
 
 impl ManagedIndex {
@@ -266,7 +291,7 @@ impl ManagedIndex {
 
     pub(super) fn load_from_dir(dir: PathBuf, writer_cfg: WriterConfig) -> Result<Self> {
         let meta = load_metadata(&dir)?;
-        let schema = Arc::new(CompiledSchema::from_spec(meta.schema_spec.clone())?);
+        let schema = Arc::new(CompiledSchema::from_spec(meta.schema_spec.clone()));
         let name = meta.name.clone();
         let lifecycle = if meta.closed {
             Lifecycle::Closed
@@ -456,8 +481,8 @@ impl ManagedIndex {
         writer.force_merge(opts).await
     }
 
-    pub(super) async fn disk_usage(&self, flush: bool) -> Result<IndexDiskUsage> {
-        if flush {
+    pub(super) async fn disk_usage(&self, flush: FlushPolicy) -> Result<IndexDiskUsage> {
+        if flush == FlushPolicy::FlushPending {
             self.flush().await?;
         }
         let searcher = self.read_handle().await?.reader.searcher();
@@ -466,7 +491,7 @@ impl ManagedIndex {
 
     /// Flush pending commits, pin a live `Searcher` snapshot, and copy all
     /// consistent Tantivy segment and metadata files into `dest_dir`.
-    pub(super) async fn snapshot_copy(&self, dest_dir: &Path) -> Result<IndexInfo> {
+    pub(crate) async fn snapshot_copy(&self, dest_dir: &Path) -> Result<IndexInfo> {
         let state = Arc::clone(&self.state).read_owned().await;
         if matches!(state.lifecycle, Lifecycle::Retired) {
             return Err(AppError::IndexNotFound(self.name.clone()));
@@ -524,22 +549,17 @@ impl ManagedIndex {
     }
 
     #[cfg(test)]
-    pub(super) async fn searcher_index_and_cache(
-        &self,
-    ) -> Result<(Searcher, Index, Arc<FastFieldCache>)> {
-        let reader = self.read_handle().await?.pin();
-        Ok((reader.searcher, reader.index, reader.cache))
+    pub(super) async fn pinned_reader(&self) -> Result<PinnedReader> {
+        Ok(self.read_handle().await?.pin())
     }
 
-    /// Returns `(hits, misses, cached_entries)` for this index's `FastFieldCache`, if open.
-    pub async fn fast_field_cache_stats(&self) -> Option<(u64, u64, usize)> {
+    /// Return cache counters while this index is open.
+    pub async fn fast_field_cache_stats(&self) -> Option<CacheStats> {
         let guard = self.state.read().await;
-        guard.lifecycle.handle().map(|h| {
-            (
-                h.fast_field_cache.hit_count(),
-                h.fast_field_cache.miss_count(),
-                h.fast_field_cache.len(),
-            )
+        guard.lifecycle.handle().map(|h| CacheStats {
+            hits: h.fast_field_cache.hit_count(),
+            misses: h.fast_field_cache.miss_count(),
+            entries: h.fast_field_cache.len(),
         })
     }
 
@@ -591,22 +611,40 @@ impl ManagedIndex {
             .await
     }
 
-    /// Returns [`WriteOutcome::Created`] for a new ID and [`WriteOutcome::Updated`]
-    /// for a replacement. With `create_only`, an existing ID is a conflict.
+    /// Create a document or replace the entire source of an existing document.
     pub async fn put_document(
         &self,
         id: &str,
         source: Value,
-        create_only: bool,
         refresh: RefreshPolicy,
     ) -> Result<WriteOutcome> {
-        let id = id.to_owned();
-        let action = if create_only {
-            BulkAction::Create { id, source }
-        } else {
-            BulkAction::Index { id, source }
-        };
-        self.mutate(action, refresh).await?.outcome
+        self.mutate(
+            BulkAction::Index {
+                id: id.to_owned(),
+                source,
+            },
+            refresh,
+        )
+        .await?
+        .outcome
+    }
+
+    /// Create a document, returning [`AppError::DocumentExists`] if the ID exists.
+    pub async fn create_document(
+        &self,
+        id: &str,
+        source: Value,
+        refresh: RefreshPolicy,
+    ) -> Result<WriteOutcome> {
+        self.mutate(
+            BulkAction::Create {
+                id: id.to_owned(),
+                source,
+            },
+            refresh,
+        )
+        .await?
+        .outcome
     }
 
     /// Returns [`WriteOutcome::Deleted`] or [`WriteOutcome::Missing`].
@@ -616,20 +654,37 @@ impl ManagedIndex {
             .outcome
     }
 
-    /// Returns [`WriteOutcome::Updated`] for a patch or [`WriteOutcome::Created`]
-    /// when `upsert` creates a missing document. Otherwise a missing ID is an error.
+    /// Merge a patch into an existing document or return [`AppError::DocumentNotFound`].
     pub async fn update_document(
         &self,
         id: &str,
         patch: Value,
-        upsert: bool,
         refresh: RefreshPolicy,
     ) -> Result<WriteOutcome> {
         self.mutate(
             BulkAction::Update {
                 id: id.to_owned(),
                 doc: patch,
-                upsert,
+                upsert: false,
+            },
+            refresh,
+        )
+        .await?
+        .outcome
+    }
+
+    /// Merge a patch into an existing document or create a new one from the patch.
+    pub async fn upsert_document(
+        &self,
+        id: &str,
+        patch: Value,
+        refresh: RefreshPolicy,
+    ) -> Result<WriteOutcome> {
+        self.mutate(
+            BulkAction::Update {
+                id: id.to_owned(),
+                doc: patch,
+                upsert: true,
             },
             refresh,
         )
@@ -683,18 +738,17 @@ impl ManagedIndex {
             .map_err(|err| (err, Vec::new()))
     }
 
-    pub async fn delete_by_query(&self, query_val: &Value, refresh: RefreshPolicy) -> Result<u64> {
-        self.delete_by_query_with_limit(query_val, None, refresh)
-            .await
+    pub async fn delete_by_query(&self, query: Value, refresh: RefreshPolicy) -> Result<u64> {
+        self.delete_by_query_with_limit(query, None, refresh).await
     }
 
     pub(super) async fn delete_by_query_with_limit(
         &self,
-        query_val: &Value,
+        query: Value,
         max_docs: Option<NonZeroU64>,
         refresh: RefreshPolicy,
     ) -> Result<u64> {
-        if query_val.as_object().is_none_or(|q| q.is_empty()) {
+        if query.as_object().is_none_or(|q| q.is_empty()) {
             return Err(AppError::Invalid(
                 "delete_by_query requires an explicit query such as match_all".into(),
             ));
@@ -708,7 +762,6 @@ impl ManagedIndex {
             )
         };
         let schema = Arc::clone(&self.schema);
-        let query = query_val.clone();
         let (compiled, scoring) = crate::blocking(move || {
             Ok((
                 compile_es_query_with_cache(&query, &schema, &index, Some(cache))?,

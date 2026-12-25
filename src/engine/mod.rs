@@ -18,7 +18,7 @@ mod request;
 mod result;
 pub(crate) mod routing;
 pub(crate) mod schema;
-pub(crate) mod scroll;
+mod scroll;
 mod search;
 mod source_extract;
 mod tokenizer;
@@ -33,12 +33,13 @@ pub use documents::{
 };
 pub use highlight::{BoundaryScanner, HighlightFieldConfig, HighlightRequest};
 pub use index::{
-    BulkAction, BulkItemResult, ComponentUsage, FieldDiskUsage, IndexDiskUsage, IndexInfo,
-    IndexStatus, ManagedIndex,
+    BulkAction, BulkItemResult, CacheStats, ComponentUsage, FieldDiskUsage, FlushPolicy,
+    IndexDiskUsage, IndexInfo, IndexStatus, ManagedIndex,
 };
 pub use request::{SearchRequest, TrackTotalHits};
 pub use result::{SearchResponse, TotalHits};
-pub use routing::BulkRequest;
+pub use routing::{BulkRequest, IndexSelection};
+pub use scroll::ScrollSelection;
 pub use search::{CollapseKey, CollapsedField, InnerHits, SearchHit, SortValue, SourceFilter};
 pub use writer::{ForceMergeOptions, RefreshPolicy};
 
@@ -47,19 +48,20 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::config::{DataConfig, WriterConfig};
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use scroll::ScrollManager;
 use serde::Serialize;
-use serde_json::{json, Value};
 
-#[derive(Serialize)]
-pub(crate) struct HealthReport {
-    pub(crate) status: &'static str,
-    pub(crate) ready: bool,
-    index_count: usize,
-    issues: Vec<String>,
+/// Readiness and index counts from a single health check.
+#[derive(Debug, Serialize)]
+pub struct HealthReport {
+    pub status: &'static str,
+    pub ready: bool,
+    pub index_count: usize,
+    pub issues: Vec<String>,
+    /// Used for cluster health and omitted from the readiness JSON.
     #[serde(skip)]
-    pub(crate) open_count: usize,
+    pub open_count: usize,
 }
 
 #[derive(Clone)]
@@ -67,6 +69,14 @@ pub struct Engine {
     catalog: Arc<Catalog>,
     data_cfg: DataConfig,
     scrolls: Arc<ScrollManager>,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("dir", &self.data_cfg.dir)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Engine {
@@ -78,21 +88,26 @@ impl Engine {
         })
     }
 
-    pub async fn shutdown(&self) {
+    /// Stop every index, committing any buffered writes. Log each failure and
+    /// return the first one after all writers have been given a chance to stop.
+    pub async fn shutdown(&self) -> Result<()> {
         self.scrolls.clear_all();
+        let mut result = Ok(());
         for idx in self.catalog.shutdown_targets().await {
-            if let Err(e) = idx.shutdown().await {
-                tracing::error!(index = %idx.name, error = %e, "error shutting down index");
+            if let Err(error) = idx.shutdown().await {
+                tracing::error!(index = %idx.name, %error, "error shutting down index");
+                if result.is_ok() {
+                    result = Err(AppError::IndexShutdown {
+                        index: idx.name.clone(),
+                        source: Box::new(error),
+                    });
+                }
             }
         }
+        result
     }
 
-    pub async fn health(&self) -> (bool, Value) {
-        let report = self.health_report().await;
-        (report.ready, json!(report))
-    }
-
-    pub(crate) async fn health_report(&self) -> HealthReport {
+    pub async fn health(&self) -> HealthReport {
         let mut issues = Vec::new();
         if let Some(required) = &self.data_cfg.required_file {
             if !tokio::fs::try_exists(required).await.unwrap_or(false) {

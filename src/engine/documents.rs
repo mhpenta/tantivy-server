@@ -2,7 +2,7 @@ use serde_json::Value;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use super::{index::BulkAction, writer::RefreshPolicy, Engine};
+use super::{index::BulkAction, writer::RefreshPolicy, Engine, IndexSelection};
 use crate::error::{AppError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,23 +21,27 @@ pub enum Operation {
     Delete,
 }
 
+#[derive(Debug)]
 pub struct DocumentRead {
     pub index: String,
     pub id: String,
     pub source: Option<Value>,
 }
 
+#[derive(Debug)]
 pub struct WriteResult {
     pub index: String,
     pub id: String,
     pub outcome: WriteOutcome,
 }
 
+#[derive(Debug)]
 pub struct CountResult {
     pub count: u64,
     pub targets: usize,
 }
 
+#[derive(Debug)]
 pub struct DeleteByQueryResult {
     pub index: String,
     pub deleted: u64,
@@ -77,10 +81,11 @@ impl Engine {
         })
     }
 
+    /// Consume an explicit query and delete matching documents.
     pub async fn delete_by_query(
         &self,
         name: &str,
-        query: &Value,
+        query: Value,
         refresh: RefreshPolicy,
     ) -> Result<DeleteByQueryResult> {
         self.delete_by_query_with_limit(name, query, None, refresh)
@@ -90,7 +95,7 @@ impl Engine {
     pub(crate) async fn delete_by_query_with_limit(
         &self,
         name: &str,
-        query: &Value,
+        query: Value,
         max_docs: Option<NonZeroU64>,
         refresh: RefreshPolicy,
     ) -> Result<DeleteByQueryResult> {
@@ -104,13 +109,28 @@ impl Engine {
         })
     }
 
-    pub async fn count(&self, names: &[String], query: Option<&Value>) -> Result<CountResult> {
-        let targets = self.search_targets(names).await?;
-        let mut count = 0;
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        for index in &targets {
-            count += index.count_at(query, now_ms).await?;
-        }
+    /// Count matches across the selection. Omit the query to count all documents.
+    pub async fn count(
+        &self,
+        selection: IndexSelection<'_>,
+        query: Option<Value>,
+    ) -> Result<CountResult> {
+        let targets = self.search_targets(selection).await?;
+        let count = match targets.as_slice() {
+            [] => 0,
+            [index] => index.count(query).await?,
+            _ => {
+                // Each blocking task needs ownership. Share the same JSON and
+                // date-math timestamp while compiling against each mapping.
+                let query = query.map(Arc::new);
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let mut count = 0;
+                for index in &targets {
+                    count += index.count_at(query.clone(), now_ms).await?;
+                }
+                count
+            }
+        };
         Ok(CountResult {
             count,
             targets: targets.len(),

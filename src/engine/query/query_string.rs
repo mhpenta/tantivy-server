@@ -472,8 +472,8 @@ impl<'a> QsParser<'a> {
             }
             QsToken::Exists { boost } => {
                 let q = across_fields(&target_fields.targets, |field| {
-                    compile_exists(&field.spec.index_path, self.schema)
-                        .map(|q| Some(Operand::Query(q)))
+                    let query = compile_exists(&field.spec.index_path, self.schema);
+                    Ok(Some(Operand::Query(query)))
                 })?;
                 Ok(q.map(|q| q.boosted(*boost)))
             }

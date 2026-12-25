@@ -311,9 +311,74 @@ The Rust constant `RARITY_EXPONENT` in `src/engine/highlight.rs` defaults to `1.
 
 Import the engine and its request and result types from `tantivy_server::engine`. Use `Engine::search` for typed results or `Engine::search_es` for Elasticsearch JSON. The query compiler, schema, raw Tantivy handles, metadata and writer thread are internal.
 
+`SearchRequest::default()` matches an empty search body. It starts at offset zero, returns up to ten hits, tracks exact totals, and includes the full source. Use struct update syntax to override individual settings. Leave `timeout` as `None` for no search deadline. Both Rust and JSON requests reject a zero timeout.
+
+```rust
+use tantivy_server::engine::{IndexSelection, SearchRequest};
+
+let request = SearchRequest { size: 5, ..Default::default() };
+let response = engine.search(IndexSelection::One("books"), request).await?;
+for hit in response.hits {
+    let json = hit.into_es_json();
+    println!("{json}");
+}
+```
+
+Use `IndexSelection::One("books")` for one name or alias, `IndexSelection::Names(&names)` for a nonempty list, or `IndexSelection::All` for the whole catalog. An alias can expand to several indexes. A concrete index is searched once even if multiple names resolve to it. A lookup with no matches returns false from `index_exists`.
+
+HTTP routes still accept `_all` and `*` as the sole target. An empty component in a comma-separated path returns HTTP 400. For `/v1/search`, snapshot creation and restore, omit `indexes` to select all. An explicit empty array returns HTTP 400.
+
+`Engine::search_es` and `Engine::search_es_with_scroll` consume a `serde_json::Value`. Pass the body directly, or clone it if you plan to reuse it. `SearchHit::into_es_json` consumes the hit and moves its stored source into the JSON value.
+
+`Engine` and `ManagedIndex` both accept an owned `Option<Value>` for `count` and an owned `Value` for `delete_by_query`. Pass just the query clause. A count with `None` matches all documents. Deletion always requires an explicit query. A multi-index count shares the query and the timestamp used for date math across indexes.
+
+```rust
+let query = serde_json::json!({"term": {"genre": "history"}});
+let result = engine.count(IndexSelection::All, Some(query)).await?;
+println!("{} matches across {} indexes", result.count, result.targets);
+```
+
+`HighlightFieldConfig::default()` matches the settings for an empty field object in a JSON highlight request. For example, `HighlightFieldConfig { fragment_size: 80, ..Default::default() }` changes just the fragment length.
+
+Use `"json".parse::<tantivy_server::config::LogFormat>()?` or `"text".parse()?` to parse a log format. The names are case sensitive.
+
+Use `engine.clear_scroll(ScrollSelection::Ids(&ids))?` to release specific scrolls or `engine.clear_scroll(ScrollSelection::All)?` to release every scroll. Both return the number removed. If no IDs match, `Ids` returns `AppError::ScrollNotFound`. Clearing all scrolls on an empty engine returns zero.
+
 `Engine::get_index` resolves a name once. Its `ManagedIndex` handle stays with that concrete index even if an alias moves. Use `handle.name()` to inspect the resolved name. Use `Engine::update_aliases` to publish alias changes and `Engine::open_index` and `Engine::close_index` for lifecycle changes.
 
-The handle's `put_document`, `update_document` and `delete_document` methods return `Result<WriteOutcome>`. Match on `Created`, `Updated`, `Deleted` or `Missing`. A delete of an absent document returns `Missing`. An update of an absent document returns an error unless upsert is enabled.
+Each document helper on `ManagedIndex` returns `Result<WriteOutcome>`. Choose the method based on how it should handle the ID.
+
+| Method | Missing ID | Existing ID |
+|---|---|---|
+| `create_document` | Create | Return `DocumentExists` |
+| `put_document` | Create | Replace the entire source |
+| `update_document` | Return `DocumentNotFound` | Merge the patch |
+| `upsert_document` | Create from the patch | Merge the patch |
+| `delete_document` | Return `WriteOutcome::Missing` | Delete |
+
+Pass `RefreshPolicy::WaitFor` to wait for a commit and reader reload, or `RefreshPolicy::None` to allow buffered writes. `RefreshPolicy::from_param(raw, default)` takes a `RefreshPolicy` as the fallback for a missing or blank HTTP parameter.
+
+`Engine::disk_usage` accepts `FlushPolicy::CommittedOnly` to inspect the current reader or `FlushPolicy::FlushPending` to commit pending writes first. These correspond to `flush=false` (the HTTP default) and `flush=true`.
+
+`ForceMergeOptions::default()` uses `FlushPolicy::FlushPending`, matching the default for HTTP force merges. Use `ForceMergeOptions { flush: FlushPolicy::CommittedOnly, ..Default::default() }` to merge only committed segments.
+
+| Method | Return type | Fields |
+|---|---|---|
+| `Engine::health` | `HealthReport` | `status`, `ready`, `index_count`, `issues`, `open_count` |
+| `ManagedIndex::fast_field_cache_stats` | `Option<CacheStats>` | `hits`, `misses`, `entries` |
+| `AppError::status_and_type` | `ErrorInfo<'_>` | `status`, `kind`, `index`, `internal` |
+
+The cache statistics are available while the index is open. `ErrorInfo` borrows the optional index name from the error. `HealthReport` omits `open_count` from readiness JSON.
+
+Call `engine.shutdown().await?` to flush buffered writes and stop the writers. Shutdown attempts every index, logs each failure, and returns the first as `AppError::IndexShutdown` with the index name and underlying error. The server exits with a failure status if shutdown fails.
+
+### Backup API
+
+`SnapshotRequest` and `RestoreRequest` own their index names. Use `SnapshotIndexes::All` (the default) or `SnapshotIndexes::Names(vec!["books".into()])`. Snapshots select physical indexes from a single catalog view. If a selected index is deleted and recreated before copying, the old handle fails instead of copying the replacement.
+
+Match `SnapshotStatus::progress` on `SnapshotProgress::Running`, `Completed { manifest }` or `Failed { completed_at, error }`. Use `status.status()` for just the `SnapshotState`. The HTTP response keeps its top-level `status` and state-specific fields.
+
+`scheduler.stop().await` consumes the scheduler and returns a result. Drain the backup manager before propagating a scheduler error so in-flight snapshots can finish.
 
 ## Module layout
 

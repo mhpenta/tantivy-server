@@ -1,6 +1,28 @@
 use super::*;
 
 #[tokio::test]
+async fn snapshot_and_restore_reject_empty_selections_before_starting_a_job() {
+    let data = TempDir::new().unwrap();
+    let backup = TempDir::new().unwrap();
+    let cfg = BackupConfig {
+        store: backup.path().display().to_string(),
+        ..Default::default()
+    };
+    let (app, engine) = test_app_with_backup(&data, Some(cfg));
+    request_ok(&app, Method::PUT, "/docs", None).await;
+    for path in ["/_snapshot/empty", "/_snapshot/empty/_restore"] {
+        for indexes in [json!([]), json!([" "]), json!(null)] {
+            let (status, _, _) =
+                send_json(&app, Method::POST, path, Some(json!({"indexes":indexes}))).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        }
+    }
+    let list = request_ok(&app, Method::GET, "/_snapshot", None).await;
+    assert_eq!(list["snapshots"], json!([]));
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn snapshot_errors_distinguish_stored_manifests_from_request_bodies() {
     let data = TempDir::new().unwrap();
     let backup = TempDir::new().unwrap();
@@ -31,7 +53,7 @@ async fn snapshot_errors_distinguish_stored_manifests_from_request_bodies() {
     assert_eq!(body["error"]["type"], "parsing_exception");
     let (status, _, _) = send_json(&app, Method::GET, "/_snapshot/absent/_status", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 async fn wait_snapshot(app: &axum::Router, name: &str, expected: &str) -> Value {
@@ -90,7 +112,7 @@ async fn retention_validates_all_survivors_before_deleting_any_snapshot() {
         .map(|s| s["name"].as_str().unwrap())
         .collect();
     assert_eq!(kept, ["f", "e"]);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -138,7 +160,7 @@ async fn multi_index_restore_validates_the_last_index_before_replacing_the_first
         }
         std::fs::write(&path, &original).unwrap();
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -173,7 +195,7 @@ async fn snapshot_retention_preserves_names_containing_the_temp_prefix() {
     request_ok(&app, Method::POST, "/_snapshot/daily.tmp-1/_restore", None).await;
     let doc = request_ok(&app, Method::GET, "/docs/_doc/1", None).await;
     assert_eq!(doc["_source"]["value"], 1);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -200,18 +222,23 @@ async fn snapshot_names_can_be_retried_until_publication() {
     request_ok(&app, Method::POST, uri, req.clone()).await;
     let failed = wait_snapshot(&app, "retry", "failed").await;
     assert!(failed["error"].as_str().unwrap().contains("already exists"));
+    assert!(failed["completed_at"].is_string());
+    assert!(failed.get("manifest").is_none());
     assert_eq!(std::fs::read_to_string(&conflict).unwrap(), "pre-existing");
     assert!(!dir.join("meta.json").exists());
     std::fs::remove_file(conflict).unwrap();
 
     request_ok(&app, Method::POST, uri, req.clone()).await;
     let completed = wait_snapshot(&app, "retry", "completed").await;
+    assert!(completed["manifest"].is_object());
+    assert!(completed.get("error").is_none());
+    assert!(completed.get("completed_at").is_none());
     let (status, _, _) = send_json(&app, Method::POST, uri, req).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(wait_snapshot(&app, "retry", "completed").await, completed);
     let list = request_ok(&app, Method::GET, "/_snapshot", None).await;
     assert_eq!(list["snapshots"][0]["status"], "completed");
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -355,5 +382,5 @@ async fn es_compat_snapshots_incremental_dedup_restore_retention_and_metrics() {
         "prom={prom}"
     );
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }

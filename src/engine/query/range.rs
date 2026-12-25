@@ -140,7 +140,7 @@ pub(super) fn compile_resolved(
 ) -> Result<Box<dyn Query>> {
     let name = &spec.index_path;
     if matches!((lower, upper), (Bound::Unbounded, Bound::Unbounded)) {
-        return super::compile_exists(name, ctx.schema);
+        return Ok(super::compile_exists(name, ctx.schema));
     }
 
     // Parse typed values before rejecting an unindexed field. A malformed

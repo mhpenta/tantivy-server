@@ -23,7 +23,14 @@ use crate::error::{AppError, Result};
 // 1 gives Quickwit's 1 / (1 + df). Lower toward 0 to soften the preference
 // for rare words without changing document scores or the set of matches.
 const RARITY_EXPONENT: f64 = 1.0;
+const DEFAULT_PRE_TAG: &str = "<em>";
+const DEFAULT_POST_TAG: &str = "</em>";
+const DEFAULT_FRAGMENT_SIZE: usize = 150;
 const DEFAULT_NUMBER_OF_FRAGMENTS: usize = 5;
+const DEFAULT_SCANNER: BoundaryScanner = BoundaryScanner::Word;
+const DEFAULT_MAX_SCAN: usize = 20;
+const DEFAULT_BOUNDARY_CHARS: &str = ".,!? \t\n";
+const DEFAULT_MAX_ANALYZED_OFFSET: usize = 1_000_000;
 
 type TermWeights = BTreeMap<String, f64>;
 pub(super) type HighlightWeights = BTreeMap<String, OnceLock<TermWeights>>;
@@ -98,7 +105,8 @@ impl HighlightSpec {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Options for one highlighted field. Defaults match an empty field object.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HighlightFieldConfig {
     pub pre_tag: String,
     pub post_tag: String,
@@ -109,6 +117,22 @@ pub struct HighlightFieldConfig {
     pub boundary_chars: String,
     pub html_escape: bool,
     pub max_analyzed_offset: usize,
+}
+
+impl Default for HighlightFieldConfig {
+    fn default() -> Self {
+        Self {
+            pre_tag: DEFAULT_PRE_TAG.into(),
+            post_tag: DEFAULT_POST_TAG.into(),
+            fragment_size: DEFAULT_FRAGMENT_SIZE,
+            number_of_fragments: DEFAULT_NUMBER_OF_FRAGMENTS,
+            boundary_scanner: DEFAULT_SCANNER,
+            boundary_max_scan: DEFAULT_MAX_SCAN,
+            boundary_chars: DEFAULT_BOUNDARY_CHARS.into(),
+            html_escape: false,
+            max_analyzed_offset: DEFAULT_MAX_ANALYZED_OFFSET,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -178,12 +202,12 @@ impl HighlightRequest {
             .pre_tags
             .as_ref()
             .and_then(Tags::first)
-            .unwrap_or(if plain { "" } else { "<em>" });
+            .unwrap_or(if plain { "" } else { DEFAULT_PRE_TAG });
         let post = defaults
             .post_tags
             .as_ref()
             .and_then(Tags::first)
-            .unwrap_or(if plain { "" } else { "</em>" });
+            .unwrap_or(if plain { "" } else { DEFAULT_POST_TAG });
         let html_escape = defaults
             .encoder
             .is_some_and(|s| s.eq_ignore_ascii_case("html"));
@@ -191,16 +215,16 @@ impl HighlightRequest {
         let scanner = match defaults.boundary_scanner {
             Some(raw) => raw.parse()?,
             None if hl_type.eq_ignore_ascii_case("unified") => BoundaryScanner::Sentence,
-            None => BoundaryScanner::Word,
+            None => DEFAULT_SCANNER,
         };
-        let size = defaults.fragment_size().unwrap_or(150);
+        let size = defaults.fragment_size().unwrap_or(DEFAULT_FRAGMENT_SIZE);
         let max_scan =
             defaults
                 .boundary_max_scan
                 .unwrap_or(if scanner == BoundaryScanner::Sentence {
                     size
                 } else {
-                    20
+                    DEFAULT_MAX_SCAN
                 });
 
         let mut fields = BTreeMap::new();
@@ -239,13 +263,13 @@ impl HighlightRequest {
                     boundary_chars: opts
                         .boundary_chars
                         .or(defaults.boundary_chars)
-                        .unwrap_or(".,!? \t\n")
+                        .unwrap_or(DEFAULT_BOUNDARY_CHARS)
                         .to_owned(),
                     html_escape,
                     max_analyzed_offset: opts
                         .offset()
                         .or_else(|| defaults.offset())
-                        .unwrap_or(1_000_000),
+                        .unwrap_or(DEFAULT_MAX_ANALYZED_OFFSET),
                 },
             );
         }
@@ -769,6 +793,34 @@ fn push_escaped(out: &mut String, s: &str, html_escape: bool) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn typed_field_defaults_match_the_json_highlighter() -> Result<()> {
+        let req = HighlightRequest::from_es_value(&json!({
+            "fields": {"title": {}, "body": {"fragment_size": 80}}
+        }))?;
+        assert_eq!(req.fields["title"], HighlightFieldConfig::default());
+        assert_eq!(
+            req.fields["body"],
+            HighlightFieldConfig {
+                fragment_size: 80,
+                ..Default::default()
+            }
+        );
+
+        let custom = HighlightRequest::from_es_value(&json!({
+            "type": "unified", "fragment_size": 120, "style": "plain", "encoder": "html",
+            "fields": {"body": {"fragment_size": 80, "pre_tags": ["["]}}
+        }))?;
+        let field = &custom.fields["body"];
+        assert_eq!(field.pre_tag, "[");
+        assert_eq!(field.post_tag, "");
+        assert!(field.html_escape);
+        assert_eq!(field.boundary_scanner, BoundaryScanner::Sentence);
+        assert_eq!(field.boundary_max_scan, 120);
+        assert_eq!(field.fragment_size, 80);
+        Ok(())
+    }
 
     #[test]
     fn boundary_scanners_ignore_case_and_default_to_words() -> Result<()> {

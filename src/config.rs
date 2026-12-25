@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -112,12 +113,21 @@ impl WriterConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AuthConfig {
     pub enabled: bool,
     #[serde(deserialize_with = "deserialize_access_list")]
     pub api_keys: Vec<String>,
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("enabled", &self.enabled)
+            .field("api_key_count", &self.api_keys.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -193,17 +203,25 @@ pub enum LogFormat {
     Text,
 }
 
-impl TryFrom<String> for LogFormat {
-    type Error = AppError;
+impl FromStr for LogFormat {
+    type Err = AppError;
 
-    fn try_from(value: String) -> Result<Self> {
-        match value.as_str() {
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
             "json" => Ok(Self::Json),
             "text" => Ok(Self::Text),
             _ => Err(AppError::Invalid(
                 "logging.format must be json or text".into(),
             )),
         }
+    }
+}
+
+impl TryFrom<String> for LogFormat {
+    type Error = AppError;
+
+    fn try_from(value: String) -> Result<Self> {
+        value.parse()
     }
 }
 
@@ -319,7 +337,7 @@ impl Config {
             self.logging.level = v;
         }
         if let Ok(v) = std::env::var("TANTIVY_SERVER_LOGGING_FORMAT") {
-            self.logging.format = v.try_into()?;
+            self.logging.format = v.parse()?;
         }
         if let Ok(v) = std::env::var("TANTIVY_SERVER_BACKUP_TEMP_DIR") {
             self.backup.temp_dir = v;
@@ -395,6 +413,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn config_debug_omits_credentials() {
+        let cfg = Config {
+            auth: AuthConfig {
+                enabled: true,
+                api_keys: vec!["test-key-marker".into()],
+            },
+            ..Default::default()
+        };
+        for debug in [format!("{:?}", cfg.auth), format!("{cfg:#?}")] {
+            assert!(debug.contains("api_key_count: 1"));
+            assert!(!debug.contains("test-key-marker"));
+        }
+    }
+
+    #[test]
     fn cloud_command_timeout_is_positive_and_defaults_to_five_minutes() {
         let default = BackupConfig::default();
         assert_eq!(default.command_timeout().unwrap(), Duration::from_secs(300));
@@ -415,7 +448,11 @@ mod tests {
             let config = Config::parse_yaml(&raw).unwrap();
             assert_eq!(config.logging.format, format);
             assert_eq!(serde_json::to_value(format).unwrap(), name);
+            assert_eq!(name.parse::<LogFormat>().unwrap(), format);
             assert_eq!(LogFormat::try_from(name.to_string()).unwrap(), format);
+        }
+        for invalid in ["", "unknown", "JSON", " text "] {
+            assert!(invalid.parse::<LogFormat>().is_err());
         }
         assert!(Config::parse_yaml("logging:\n  format: unknown").is_err());
     }

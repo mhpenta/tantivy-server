@@ -15,6 +15,7 @@ pub enum TotalHits {
     AtLeast(u64),
 }
 
+#[derive(Debug)]
 pub struct SearchResponse {
     pub took_ms: u64,
     pub targets: usize,

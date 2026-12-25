@@ -11,6 +11,7 @@ use tantivy::{Index, IndexReader, IndexWriter, SegmentMeta, TantivyError};
 use tokio::sync::{mpsc, oneshot};
 
 mod mutations;
+use super::FlushPolicy;
 use crate::config::WriterConfig;
 use crate::error::{AppError, Result};
 pub(super) use mutations::MutationResult;
@@ -44,16 +45,8 @@ impl FromStr for RefreshPolicy {
 }
 
 impl RefreshPolicy {
-    pub fn from_param(param: Option<&str>, default_wait: bool) -> Result<Self> {
-        let default = if default_wait {
-            Self::WaitFor
-        } else {
-            Self::None
-        };
-        Self::parse_or(param, default)
-    }
-
-    pub(crate) fn parse_or(param: Option<&str>, default: Self) -> Result<Self> {
+    /// Parse the HTTP refresh parameter, using `default` when it is missing or blank.
+    pub fn from_param(param: Option<&str>, default: Self) -> Result<Self> {
         match param {
             Some(value) if !value.trim().is_empty() => value.parse(),
             _ => Ok(default),
@@ -61,11 +54,22 @@ impl RefreshPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+/// Force merges include buffered writes by default, matching the HTTP API.
+#[derive(Debug, Clone, Copy)]
 pub struct ForceMergeOptions {
     pub max_num_segments: Option<NonZeroUsize>,
     pub only_expunge_deletes: bool,
-    pub flush: bool,
+    pub flush: FlushPolicy,
+}
+
+impl Default for ForceMergeOptions {
+    fn default() -> Self {
+        Self {
+            max_num_segments: None,
+            only_expunge_deletes: false,
+            flush: FlushPolicy::FlushPending,
+        }
+    }
 }
 
 impl ForceMergeOptions {
@@ -213,7 +217,7 @@ impl WriterHandle {
 
     pub(super) async fn force_merge(&self, opts: ForceMergeOptions) -> Result<()> {
         self.submit(RefreshPolicy::None, move |worker| {
-            if opts.flush && worker.dirty {
+            if opts.flush == FlushPolicy::FlushPending && worker.dirty {
                 worker.commit()?;
             }
             let mut metas = worker.writer.index().searchable_segment_metas()?;
@@ -446,14 +450,9 @@ mod tests {
     fn refresh_param_defaults_only_when_missing_or_blank() {
         assert!("  ".parse::<RefreshPolicy>().is_err());
         for param in [None, Some(""), Some(" \t ")] {
-            assert_eq!(
-                RefreshPolicy::from_param(param, true).unwrap(),
-                RefreshPolicy::WaitFor
-            );
-            assert_eq!(
-                RefreshPolicy::from_param(param, false).unwrap(),
-                RefreshPolicy::None
-            );
+            for default in [RefreshPolicy::WaitFor, RefreshPolicy::None] {
+                assert_eq!(RefreshPolicy::from_param(param, default).unwrap(), default);
+            }
         }
     }
 
@@ -465,14 +464,14 @@ mod tests {
             (" false\t", RefreshPolicy::None),
         ] {
             assert_eq!(raw.parse::<RefreshPolicy>().unwrap(), expected);
-            for default_wait in [true, false] {
+            for default in [RefreshPolicy::WaitFor, RefreshPolicy::None] {
                 assert_eq!(
-                    RefreshPolicy::from_param(Some(raw), default_wait).unwrap(),
+                    RefreshPolicy::from_param(Some(raw), default).unwrap(),
                     expected
                 );
             }
         }
-        let err = RefreshPolicy::from_param(Some(" YeS "), true).unwrap_err();
+        let err = RefreshPolicy::from_param(Some(" YeS "), RefreshPolicy::WaitFor).unwrap_err();
         assert!(matches!(err, AppError::Invalid(message)
             if message == "invalid refresh parameter 'yes'; expected true, false, or wait_for"));
     }

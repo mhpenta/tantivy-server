@@ -6,14 +6,14 @@ use serde_json::{json, Map, Value};
 
 use super::{
     schema::parse_es_duration, BulkAction, BulkItem, BulkItemResult, BulkRequest, Engine,
-    InnerHits, ManagedIndex, Operation, RefreshPolicy, SearchHit, SearchRequest, SearchResponse,
-    TotalHits, WriteOutcome,
+    IndexSelection, InnerHits, ManagedIndex, Operation, RefreshPolicy, SearchHit, SearchRequest,
+    SearchResponse, TotalHits, WriteOutcome,
 };
 use crate::error::{AppError, Result};
 
 impl SearchHit {
     /// Consume this hit and move its stored source into an Elasticsearch hit.
-    pub fn to_es_json(self) -> Value {
+    pub fn into_es_json(self) -> Value {
         let mut obj = Map::new();
         obj.insert("_index".into(), Value::String(self.index));
         obj.insert("_id".into(), Value::String(self.id));
@@ -64,7 +64,7 @@ pub(crate) fn render_inner_hits(
 }
 
 fn hits_json(hits: Vec<SearchHit>) -> Value {
-    Value::Array(hits.into_iter().map(SearchHit::to_es_json).collect())
+    Value::Array(hits.into_iter().map(SearchHit::into_es_json).collect())
 }
 
 pub(crate) fn render_es(response: SearchResponse) -> Value {
@@ -110,23 +110,23 @@ pub(crate) fn render_es(response: SearchResponse) -> Value {
     Value::Object(resp)
 }
 
-// Existing library clients can still request the Elasticsearch wire format.
+// Library callers can also request the Elasticsearch wire format.
 impl Engine {
-    /// Search with an Elasticsearch request body and return its JSON response.
-    pub async fn search_es(&self, names: &[String], body: &Value) -> Result<Value> {
-        self.search_es_with_scroll(names, body, None).await
+    /// Consume an Elasticsearch request body and return its JSON response.
+    pub async fn search_es(&self, selection: IndexSelection<'_>, body: Value) -> Result<Value> {
+        self.search_es_with_scroll(selection, body, None).await
     }
 
     /// Start a scroll when a keep-alive duration such as `"1m"` is supplied.
     pub async fn search_es_with_scroll(
         &self,
-        names: &[String],
-        body: &Value,
+        selection: IndexSelection<'_>,
+        body: Value,
         scroll: Option<&str>,
     ) -> Result<Value> {
-        let mut request = SearchRequest::from_body(body.clone())?;
+        let mut request = SearchRequest::from_body(body)?;
         request.scroll_ttl = scroll.map(parse_es_duration).transpose()?;
-        self.search(names, request).await.map(render_es)
+        self.search(selection, request).await.map(render_es)
     }
 
     /// Retrieve the next scroll page as Elasticsearch JSON.
@@ -174,56 +174,55 @@ pub(crate) struct BulkDetailRef<'a> {
     error: Option<Value>,
 }
 
-fn format_item_outcome(item: &BulkItem) -> (u16, Option<&'static str>, Option<Value>) {
-    match &item.outcome {
-        Ok(outcome) => {
-            let status = match outcome {
-                WriteOutcome::Created => 201,
-                WriteOutcome::Updated | WriteOutcome::Deleted => 200,
-                WriteOutcome::Missing => 404,
-            };
-            (status, Some(outcome.label()), None)
-        }
-        Err(err) => {
-            let info = err.info();
-            let (kind, reason) = match err.as_ref() {
-                AppError::DocumentExists(..) => (
-                    "version_conflict_engine_exception",
-                    "document already exists".to_owned(),
-                ),
-                AppError::DocumentNotFound(..) => (info.kind, "document missing".to_owned()),
-                AppError::Invalid(_)
-                    if matches!(
-                        item.action,
-                        Operation::Index | Operation::Create | Operation::Update
-                    ) =>
-                {
-                    ("mapper_parsing_exception", err.to_string())
-                }
-                _ if info.internal => {
-                    tracing::error!(index=%item.index,error=%err,"bulk operation failed");
-                    (info.kind, "internal server error".to_owned())
-                }
-                _ => (info.kind, err.to_string()),
-            };
-            (
-                info.status.as_u16(),
-                None,
-                Some(json!({"type":kind,"reason":reason})),
-            )
-        }
-    }
-}
-
 impl<'a> From<&'a BulkItem> for BulkDetailRef<'a> {
     fn from(item: &'a BulkItem) -> Self {
-        let (status, result, error) = format_item_outcome(item);
-        Self {
-            index: &item.index,
-            id: &item.id,
-            status,
-            result,
-            error,
+        let index = &item.index;
+        let id = &item.id;
+        match &item.outcome {
+            Ok(outcome) => {
+                let status = match outcome {
+                    WriteOutcome::Created => 201,
+                    WriteOutcome::Updated | WriteOutcome::Deleted => 200,
+                    WriteOutcome::Missing => 404,
+                };
+                Self {
+                    index,
+                    id,
+                    status,
+                    result: Some(outcome.label()),
+                    error: None,
+                }
+            }
+            Err(err) => {
+                let info = err.status_and_type();
+                let (kind, reason) = match err.as_ref() {
+                    AppError::DocumentExists(..) => (
+                        "version_conflict_engine_exception",
+                        "document already exists".to_owned(),
+                    ),
+                    AppError::DocumentNotFound(..) => (info.kind, "document missing".to_owned()),
+                    AppError::Invalid(_)
+                        if matches!(
+                            item.action,
+                            Operation::Index | Operation::Create | Operation::Update
+                        ) =>
+                    {
+                        ("mapper_parsing_exception", err.to_string())
+                    }
+                    _ if info.internal => {
+                        tracing::error!(index=%item.index,error=%err,"bulk operation failed");
+                        (info.kind, "internal server error".to_owned())
+                    }
+                    _ => (info.kind, err.to_string()),
+                };
+                Self {
+                    index,
+                    id,
+                    status: info.status.as_u16(),
+                    result: None,
+                    error: Some(json!({"type":kind,"reason":reason})),
+                }
+            }
         }
     }
 }
@@ -231,7 +230,12 @@ impl<'a> From<&'a BulkItem> for BulkDetailRef<'a> {
 // V1 and library callers use a flat item with owned strings.
 impl From<BulkItem> for BulkItemResult {
     fn from(item: BulkItem) -> Self {
-        let (status, result, error) = format_item_outcome(&item);
+        let BulkDetailRef {
+            status,
+            result,
+            error,
+            ..
+        } = BulkDetailRef::from(&item);
         Self {
             action: item.action.label().into(),
             index: item.index.to_string(),

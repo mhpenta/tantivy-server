@@ -89,7 +89,7 @@ async fn company_index_nested_lowercase_normalizer_and_phrase_prefix() {
     assert_eq!(res["hits"]["total"]["value"], 1);
     assert_eq!(res["hits"]["hits"][0]["_id"], "320193");
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -334,7 +334,7 @@ async fn es_compat_function_score_min_score_and_multi_match_dismax() {
     let (status, _, _) = send_json(&app, Method::POST, "/articles/_search", Some(iv_bad)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -554,7 +554,7 @@ async fn match_phrase_prefix_ranks_typed_company_first_over_sub_industry_boost()
         "Digi Power X Inc. should clearly outrank power-utility matches"
     );
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -727,5 +727,5 @@ async fn query_string_supports_wildcards_and_not_strict_errors_and_slop_highligh
         "missing AcmeAI mark in: {hl}"
     );
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }

@@ -1,6 +1,44 @@
 use super::*;
 
 #[tokio::test]
+async fn malformed_index_paths_cannot_select_all_indexes() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    for index in ["a", "b"] {
+        request_ok(&app, Method::PUT, &format!("/{index}"), None).await;
+    }
+    for (method, path) in [
+        (Method::GET, "/,/_search"),
+        (Method::GET, "/a,,b/_count"),
+        (Method::POST, "/%20/_refresh"),
+        (Method::POST, "/,/_forcemerge"),
+        (Method::POST, "/a,/_disk_usage"),
+        (Method::HEAD, "/,"),
+        (Method::GET, "/,/_alias"),
+        (Method::GET, "/,/_field_caps?fields=*"),
+    ] {
+        let (status, _, _) = send_json(&app, method, path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+    }
+    for path in ["/_search", "/_all/_search", "/*/_search", "/a,b,a/_search"] {
+        let response = request_ok(&app, Method::GET, path, None).await;
+        assert_eq!(response["_shards"]["total"], 2, "{path}");
+    }
+    for indexes in [json!([]), json!(null)] {
+        let (status, _, _) = send_json(
+            &app,
+            Method::POST,
+            "/v1/search",
+            Some(json!({"indexes":indexes})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    request_ok(&app, Method::POST, "/v1/search", Some(json!({}))).await;
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn index_acknowledgements_preserve_alias_and_scroll_behavior() {
     let dir = TempDir::new().unwrap();
     let (app, engine) = test_app(&dir);
@@ -35,7 +73,7 @@ async fn index_acknowledgements_preserve_alias_and_scroll_behavior() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(error["error"]["type"], "search_context_missing_exception");
     assert!(engine.get_index("live").await.unwrap().is_open().await);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -68,7 +106,7 @@ async fn resolved_analyzers_and_index_states_keep_their_wire_names() {
         metadata["schema_spec"]["fields"]["title"]["analyzer"],
         "keyword_lowercase"
     );
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -114,7 +152,11 @@ async fn health_checks_concrete_names_and_counts_only_open_shards() {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body, expected);
     }
-    assert_eq!(engine.health().await, (false, expected));
+    let report = engine.health().await;
+    assert!(!report.ready);
+    assert_eq!(report.index_count, 2);
+    assert_eq!(report.open_count, 1);
+    assert_eq!(serde_json::to_value(report).unwrap(), expected);
     let (status, cluster, _) = send_json(&app, Method::GET, "/_cluster/health", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cluster["status"], "red");
@@ -131,7 +173,7 @@ async fn health_checks_concrete_names_and_counts_only_open_shards() {
             "expected index 'missing' missing or closed"
         ])
     );
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -172,5 +214,5 @@ async fn get_index_preserves_closed_definitions_and_resolves_aliases() {
             .unwrap()
             > 0
     );
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }

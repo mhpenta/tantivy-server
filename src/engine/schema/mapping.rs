@@ -13,7 +13,7 @@ use crate::error::{AppError, Result};
 
 impl CompiledSchema {
     pub fn from_es_definition(settings: Option<&Value>, mappings: Option<&Value>) -> Result<Self> {
-        let lowercase_normalizers = extract_lowercase_normalizers(settings)?;
+        let lowercase_normalizers = extract_lowercase_normalizers(settings);
         let custom_analyzers = extract_custom_analyzers(settings);
         let mut fields = BTreeMap::new();
 
@@ -52,7 +52,7 @@ impl CompiledSchema {
             fields,
             dynamic_json,
         };
-        Self::from_spec(spec)
+        Ok(Self::from_spec(spec))
     }
 }
 

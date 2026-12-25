@@ -8,10 +8,10 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::json::{DefaultJson, EsJson, EsQuery};
-use crate::api::{split_index_names, SharedState};
+use crate::api::{index_selection, split_index_names, SharedState};
 use crate::engine::index::IndexDiskUsage;
 use crate::engine::writer::ForceMergeOptions;
-use crate::engine::{AliasOp, AliasOptions, CreateIndexRequest};
+use crate::engine::{AliasOp, AliasOptions, CreateIndexRequest, FlushPolicy, IndexSelection};
 use crate::error::Result;
 
 pub async fn create_index(
@@ -35,12 +35,15 @@ pub async fn delete_index(
     Ok(Json(json!({ "acknowledged": true })))
 }
 
-pub async fn head_index(State(state): State<SharedState>, Path(index): Path<String>) -> StatusCode {
-    let names = split_index_names(&index);
-    if state.engine.index_exists(&names).await {
-        StatusCode::OK
+pub async fn head_index(
+    State(state): State<SharedState>,
+    Path(index): Path<String>,
+) -> Result<StatusCode> {
+    let names = split_index_names(&index)?;
+    if state.engine.index_exists(index_selection(&names)).await {
+        Ok(StatusCode::OK)
     } else {
-        StatusCode::NOT_FOUND
+        Ok(StatusCode::NOT_FOUND)
     }
 }
 
@@ -48,8 +51,11 @@ pub async fn get_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
-    let names = split_index_names(&index);
-    let definitions = state.engine.index_definitions(&names).await?;
+    let names = split_index_names(&index)?;
+    let definitions = state
+        .engine
+        .index_definitions(index_selection(&names))
+        .await?;
     let mut out = Map::with_capacity(definitions.len());
     for definition in definitions {
         let mut aliases = Map::with_capacity(definition.aliases.len());
@@ -93,8 +99,8 @@ pub async fn refresh_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
-    let names = split_index_names(&index);
-    let refreshed = state.engine.refresh(&names).await?;
+    let names = split_index_names(&index)?;
+    let refreshed = state.engine.refresh(index_selection(&names)).await?;
     Ok(Json(json!({
         "_shards": { "total": refreshed, "successful": refreshed, "failed": 0 }
     })))
@@ -114,7 +120,10 @@ impl ForceMergeParams {
         ForceMergeOptions {
             max_num_segments: self.max_num_segments,
             only_expunge_deletes: self.only_expunge_deletes,
-            flush: self.flush.unwrap_or(true),
+            flush: self
+                .flush
+                .map(flush_policy)
+                .unwrap_or_else(|| ForceMergeOptions::default().flush),
         }
     }
 }
@@ -123,7 +132,10 @@ pub async fn forcemerge_all(
     State(state): State<SharedState>,
     EsQuery(params): EsQuery<ForceMergeParams>,
 ) -> Result<Json<Value>> {
-    let merged = state.engine.force_merge(&[], params.into_options()).await?;
+    let merged = state
+        .engine
+        .force_merge(IndexSelection::All, params.into_options())
+        .await?;
     Ok(Json(json!({
         "_shards": { "total": merged, "successful": merged, "failed": 0 }
     })))
@@ -134,10 +146,10 @@ pub async fn forcemerge_index(
     Path(index): Path<String>,
     EsQuery(params): EsQuery<ForceMergeParams>,
 ) -> Result<Json<Value>> {
-    let names = split_index_names(&index);
+    let names = split_index_names(&index)?;
     let merged = state
         .engine
-        .force_merge(&names, params.into_options())
+        .force_merge(index_selection(&names), params.into_options())
         .await?;
     Ok(Json(json!({
         "_shards": { "total": merged, "successful": merged, "failed": 0 }
@@ -147,18 +159,30 @@ pub async fn forcemerge_index(
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiskUsageParams {
+    // Accepted for Elasticsearch compatibility. Measurement is always available.
+    #[serde(rename = "run_expensive_tasks")]
+    _run_expensive_tasks: Option<bool>,
     #[serde(default)]
-    pub run_expensive_tasks: Option<bool>,
-    #[serde(default)]
-    pub flush: bool,
+    flush: bool,
+}
+
+fn flush_policy(flush: bool) -> FlushPolicy {
+    if flush {
+        FlushPolicy::FlushPending
+    } else {
+        FlushPolicy::CommittedOnly
+    }
 }
 
 pub async fn disk_usage_all(
     State(state): State<SharedState>,
     EsQuery(params): EsQuery<DiskUsageParams>,
 ) -> Result<Json<BTreeMap<String, IndexDiskUsage>>> {
-    let _ = params.run_expensive_tasks;
-    state.engine.disk_usage(&[], params.flush).await.map(Json)
+    state
+        .engine
+        .disk_usage(IndexSelection::All, flush_policy(params.flush))
+        .await
+        .map(Json)
 }
 
 pub async fn disk_usage_index(
@@ -166,17 +190,16 @@ pub async fn disk_usage_index(
     Path(index): Path<String>,
     EsQuery(params): EsQuery<DiskUsageParams>,
 ) -> Result<Json<BTreeMap<String, IndexDiskUsage>>> {
-    let _ = params.run_expensive_tasks;
-    let names = split_index_names(&index);
+    let names = split_index_names(&index)?;
     state
         .engine
-        .disk_usage(&names, params.flush)
+        .disk_usage(index_selection(&names), flush_policy(params.flush))
         .await
         .map(Json)
 }
 
 pub async fn get_aliases_all(State(state): State<SharedState>) -> Result<Json<Value>> {
-    let map = state.engine.get_aliases(None, None).await?;
+    let map = state.engine.get_aliases(IndexSelection::All, None).await?;
     Ok(Json(Value::Object(map)))
 }
 
@@ -184,20 +207,28 @@ pub async fn get_alias_by_name(
     State(state): State<SharedState>,
     Path(alias): Path<String>,
 ) -> Result<Json<Value>> {
-    let aliases = split_index_names(&alias);
-    let map = state.engine.get_aliases(None, Some(&aliases)).await?;
+    let aliases = split_index_names(&alias)?;
+    let map = state
+        .engine
+        .get_aliases(IndexSelection::All, Some(&aliases))
+        .await?;
     Ok(Json(Value::Object(map)))
 }
 
 pub async fn head_alias_by_name(
     State(state): State<SharedState>,
     Path(alias): Path<String>,
-) -> StatusCode {
-    let aliases = split_index_names(&alias);
-    if state.engine.get_aliases(None, Some(&aliases)).await.is_ok() {
-        StatusCode::OK
+) -> Result<StatusCode> {
+    let aliases = split_index_names(&alias)?;
+    if state
+        .engine
+        .get_aliases(IndexSelection::All, Some(&aliases))
+        .await
+        .is_ok()
+    {
+        Ok(StatusCode::OK)
     } else {
-        StatusCode::NOT_FOUND
+        Ok(StatusCode::NOT_FOUND)
     }
 }
 
@@ -205,8 +236,11 @@ pub async fn get_index_aliases(
     State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
-    let indexes = split_index_names(&index);
-    let map = state.engine.get_aliases(Some(&indexes), None).await?;
+    let indexes = split_index_names(&index)?;
+    let map = state
+        .engine
+        .get_aliases(index_selection(&indexes), None)
+        .await?;
     Ok(Json(Value::Object(map)))
 }
 
@@ -214,11 +248,11 @@ pub async fn get_index_alias(
     State(state): State<SharedState>,
     Path((index, alias)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
-    let indexes = split_index_names(&index);
-    let aliases = split_index_names(&alias);
+    let indexes = split_index_names(&index)?;
+    let aliases = split_index_names(&alias)?;
     let map = state
         .engine
-        .get_aliases(Some(&indexes), Some(&aliases))
+        .get_aliases(index_selection(&indexes), Some(&aliases))
         .await?;
     Ok(Json(Value::Object(map)))
 }
@@ -226,18 +260,18 @@ pub async fn get_index_alias(
 pub async fn head_index_alias(
     State(state): State<SharedState>,
     Path((index, alias)): Path<(String, String)>,
-) -> StatusCode {
-    let indexes = split_index_names(&index);
-    let aliases = split_index_names(&alias);
+) -> Result<StatusCode> {
+    let indexes = split_index_names(&index)?;
+    let aliases = split_index_names(&alias)?;
     if state
         .engine
-        .get_aliases(Some(&indexes), Some(&aliases))
+        .get_aliases(index_selection(&indexes), Some(&aliases))
         .await
         .is_ok()
     {
-        StatusCode::OK
+        Ok(StatusCode::OK)
     } else {
-        StatusCode::NOT_FOUND
+        Ok(StatusCode::NOT_FOUND)
     }
 }
 

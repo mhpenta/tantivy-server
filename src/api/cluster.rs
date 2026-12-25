@@ -4,7 +4,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use serde_json::{json, Map, Value};
 
-use crate::api::{split_index_names, SharedState};
+use crate::api::{index_selection, split_index_names, SharedState};
 use crate::engine::index::IndexStatus;
 use crate::error::Result;
 
@@ -48,7 +48,7 @@ pub async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
 }
 
 pub async fn health(State(state): State<SharedState>) -> impl IntoResponse {
-    let report = state.engine.health_report().await;
+    let report = state.engine.health().await;
     let status = if report.ready {
         StatusCode::OK
     } else {
@@ -58,7 +58,7 @@ pub async fn health(State(state): State<SharedState>) -> impl IntoResponse {
 }
 
 pub async fn cluster_health(State(state): State<SharedState>) -> Json<Value> {
-    let report = state.engine.health_report().await;
+    let report = state.engine.health().await;
     Json(json!({
         "cluster_name": "tantivy-server",
         "status": report.status,
@@ -77,8 +77,11 @@ pub async fn cluster_health_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
-    let names = split_index_names(&index);
-    let resolved = state.engine.resolve_index_names(&names).await?;
+    let names = split_index_names(&index)?;
+    let resolved = state
+        .engine
+        .resolve_index_names(index_selection(&names))
+        .await?;
     Ok(Json(json!({
         "cluster_name": "tantivy-server",
         "status": "green",
@@ -133,8 +136,8 @@ pub async fn stats_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
 ) -> Result<Json<Value>> {
-    let names = split_index_names(&index);
-    let infos = state.engine.index_infos(&names).await?;
+    let names = split_index_names(&index)?;
+    let infos = state.engine.index_infos(index_selection(&names)).await?;
     Ok(Json(format_stats(infos)))
 }
 

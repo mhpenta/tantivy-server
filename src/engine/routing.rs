@@ -10,6 +10,17 @@ use super::{
 };
 use crate::error::{AppError, Result};
 
+/// The indexes or aliases to resolve for an operation.
+///
+/// Only `All` selects every index. `Names` requires a nonempty list, and
+/// overlapping aliases and concrete names are resolved only once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexSelection<'a> {
+    All,
+    One(&'a str),
+    Names(&'a [String]),
+}
+
 impl Registry {
     fn single(&self, name: &str) -> Result<Arc<ManagedIndex>> {
         if let Some(index) = self.indexes.get(name) {
@@ -29,15 +40,37 @@ impl Registry {
             .ok_or_else(|| AppError::IndexNotFound(name.into()))
     }
 
-    fn targets(&self, names: &[String]) -> Result<Vec<Arc<ManagedIndex>>> {
-        if names.is_empty() || matches!(names, [name] if name == "_all" || name == "*") {
-            return Ok(self.indexes.values().cloned().collect());
+    fn named_targets(&self, name: &str) -> Result<Vec<Arc<ManagedIndex>>> {
+        if let Some(index) = self.indexes.get(name) {
+            return Ok(vec![Arc::clone(index)]);
         }
-        if let [name] = names {
-            if let Some(index) = self.indexes.get(name) {
-                return Ok(vec![index.clone()]);
+        let targets = self
+            .aliases
+            .get(name)
+            .ok_or_else(|| AppError::IndexNotFound(name.into()))?;
+        targets
+            .iter()
+            .map(|target| {
+                self.indexes
+                    .get(target)
+                    .cloned()
+                    .ok_or_else(|| AppError::IndexNotFound(target.clone()))
+            })
+            .collect()
+    }
+
+    fn targets(&self, selection: IndexSelection<'_>) -> Result<Vec<Arc<ManagedIndex>>> {
+        let names = match selection {
+            IndexSelection::All => return Ok(self.indexes.values().cloned().collect()),
+            IndexSelection::One(name) => return self.named_targets(name),
+            IndexSelection::Names([]) => {
+                return Err(AppError::Invalid(
+                    "index selection requires at least one name".into(),
+                ))
             }
-        }
+            IndexSelection::Names([name]) => return self.named_targets(name),
+            IndexSelection::Names(names) => names,
+        };
 
         let mut resolved = Vec::new();
         let mut seen = BTreeSet::new();
@@ -69,17 +102,27 @@ impl Engine {
         self.catalog.registry.read().await.single(name)
     }
 
-    pub(super) async fn search_targets(&self, names: &[String]) -> Result<Vec<Arc<ManagedIndex>>> {
-        self.catalog.registry.read().await.targets(names)
+    pub(super) async fn search_targets(
+        &self,
+        selection: IndexSelection<'_>,
+    ) -> Result<Vec<Arc<ManagedIndex>>> {
+        self.catalog.registry.read().await.targets(selection)
     }
 
-    pub async fn index_exists(&self, names: &[String]) -> bool {
-        self.search_targets(names).await.is_ok()
+    /// True if all names resolve and at least one index matches.
+    pub async fn index_exists(&self, selection: IndexSelection<'_>) -> bool {
+        let registry = self.catalog.registry.read().await;
+        match selection {
+            IndexSelection::All => !registry.indexes.is_empty(),
+            _ => registry
+                .targets(selection)
+                .is_ok_and(|targets| !targets.is_empty()),
+        }
     }
 
-    pub async fn resolve_index_names(&self, names: &[String]) -> Result<Vec<String>> {
+    pub async fn resolve_index_names(&self, selection: IndexSelection<'_>) -> Result<Vec<String>> {
         Ok(self
-            .search_targets(names)
+            .search_targets(selection)
             .await?
             .into_iter()
             .map(|idx| idx.name.clone())
@@ -100,7 +143,7 @@ impl BulkAction {
 
 /// Intern requested names, preserving the input order until aliases have been
 /// resolved against one registry view.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct BulkRequest {
     names: BTreeMap<String, usize>,
     actions: Vec<(usize, BulkAction)>,
@@ -346,9 +389,15 @@ pub(crate) enum PreparedBulkPlan {
     },
 }
 
+struct SingleTarget {
+    requested_name: String,
+    index: Arc<ManagedIndex>,
+    actions: Vec<PreparedAction>,
+}
+
 pub(crate) struct PreparedBulkBuilder {
     resolver: BulkResolver,
-    single_target: Option<(String, Arc<ManagedIndex>, Vec<PreparedAction>)>,
+    single_target: Option<SingleTarget>,
     multi_by_target: BTreeMap<Arc<str>, usize>,
     multi_batches: Vec<PreparedBatch>,
     count: usize,
@@ -367,9 +416,9 @@ impl PreparedBulkBuilder {
 
     /// Resolve the index for a bulk line, returning its `ManagedIndex` if it exists.
     pub(crate) fn resolve_target(&self, requested_name: &str) -> Result<Arc<ManagedIndex>> {
-        if let Some((ref cached_req, ref idx, _)) = self.single_target {
-            if cached_req == requested_name {
-                return Ok(Arc::clone(idx));
+        if let Some(target) = &self.single_target {
+            if target.requested_name == requested_name {
+                return Ok(Arc::clone(&target.index));
             }
         }
         self.resolver.resolve(requested_name)
@@ -386,12 +435,16 @@ impl PreparedBulkBuilder {
                 None => {
                     let mut actions = Vec::with_capacity(64);
                     actions.push(action);
-                    self.single_target = Some((requested_name.to_owned(), target, actions));
+                    self.single_target = Some(SingleTarget {
+                        requested_name: requested_name.to_owned(),
+                        index: target,
+                        actions,
+                    });
                     self.count += 1;
                     return;
                 }
-                Some((_, existing, actions)) if existing.name == target.name => {
-                    actions.push(action);
+                Some(batch) if batch.index.name == target.name => {
+                    batch.actions.push(action);
                     self.count += 1;
                     return;
                 }
@@ -452,7 +505,7 @@ impl PreparedBulkBuilder {
     }
 
     fn promote_to_multi(&mut self) {
-        if let Some((_, index, actions)) = self.single_target.take() {
+        if let Some(SingleTarget { index, actions, .. }) = self.single_target.take() {
             let key: Arc<str> = index.name.as_str().into();
             let receipts = actions
                 .iter()
@@ -477,7 +530,7 @@ impl PreparedBulkBuilder {
     }
 
     pub(crate) fn finish(self) -> PreparedBulkPlan {
-        if let Some((_, index, actions)) = self.single_target {
+        if let Some(SingleTarget { index, actions, .. }) = self.single_target {
             PreparedBulkPlan::SingleOpen { index, actions }
         } else {
             PreparedBulkPlan::Multi {

@@ -21,7 +21,7 @@ use crate::backup::sha256::sha256_file;
 use crate::backup::store::{BackupStore, ObjectInfo, StoreLayout};
 use crate::config::BackupConfig;
 use crate::engine::index::IndexInfo;
-use crate::engine::Engine;
+use crate::engine::{Engine, IndexSelection};
 use crate::error::{AppError, Result};
 use crate::metrics::Metrics;
 
@@ -36,18 +36,46 @@ pub enum SnapshotState {
     Failed,
 }
 
+/// Physical indexes to snapshot or restore. Omitting the field selects all.
+/// The background task owns the names after the request returns.
+#[derive(Debug, Clone, Default)]
+pub enum SnapshotIndexes {
+    #[default]
+    All,
+    Names(Vec<String>),
+}
+
+impl<'de> Deserialize<'de> for SnapshotIndexes {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Vec::<String>::deserialize(d).map(Self::Names)
+    }
+}
+
+impl SnapshotIndexes {
+    fn validate(&self) -> Result<()> {
+        if let Self::Names(names) = self {
+            if names.is_empty() || names.iter().any(|name| name.trim().is_empty()) {
+                return Err(AppError::Invalid(
+                    "indexes must contain nonempty index names".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotRequest {
     #[serde(default)]
-    pub indexes: Vec<String>,
+    pub indexes: SnapshotIndexes,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct RestoreRequest {
     #[serde(default)]
-    pub indexes: Vec<String>,
+    pub indexes: SnapshotIndexes,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,17 +112,36 @@ pub struct SnapshotFile {
     pub shared: bool,
 }
 
+/// Only a completed snapshot has a published manifest.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum SnapshotProgress {
+    Running,
+    Completed {
+        manifest: SnapshotManifest,
+    },
+    Failed {
+        completed_at: DateTime<Utc>,
+        error: String,
+    },
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SnapshotStatus {
     pub name: String,
-    pub status: SnapshotState,
     pub started_at: DateTime<Utc>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub completed_at: Option<DateTime<Utc>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub manifest: Option<SnapshotManifest>,
+    #[serde(flatten)]
+    pub progress: SnapshotProgress,
+}
+
+impl SnapshotStatus {
+    pub fn status(&self) -> SnapshotState {
+        match self.progress {
+            SnapshotProgress::Running => SnapshotState::Running,
+            SnapshotProgress::Completed { .. } => SnapshotState::Completed,
+            SnapshotProgress::Failed { .. } => SnapshotState::Failed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -123,6 +170,14 @@ pub struct BackupManager {
     // busy count, including when a request goes away or a worker unwinds.
     jobs: RwLock<HashMap<String, SnapshotStatus>>,
     operations: TaskTracker,
+}
+
+impl std::fmt::Debug for BackupManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackupManager")
+            .field("active_operations", &self.operations.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl BackupManager {
@@ -165,6 +220,7 @@ impl BackupManager {
         req: SnapshotRequest,
     ) -> Result<()> {
         validate_snapshot_name(snapshot_name)?;
+        req.indexes.validate()?;
 
         // Reserve the operation through the manifest check and handoff to the
         // worker. Status readers need the jobs lock while the store is busy.
@@ -194,11 +250,8 @@ impl BackupManager {
             snapshot_name.to_string(),
             SnapshotStatus {
                 name: snapshot_name.to_string(),
-                status: SnapshotState::Running,
                 started_at: Utc::now(),
-                completed_at: None,
-                error: None,
-                manifest: None,
+                progress: SnapshotProgress::Running,
             },
         );
 
@@ -219,10 +272,10 @@ impl BackupManager {
         {
             let jobs = self.jobs.read().await;
             for (name, job) in jobs.iter() {
-                if job.status == SnapshotState::Running {
+                if matches!(job.progress, SnapshotProgress::Running) {
                     out.push(SnapshotSummary {
                         name: name.clone(),
-                        status: job.status,
+                        status: SnapshotState::Running,
                         updated_at: job.started_at,
                     });
                     seen.insert(name.clone());
@@ -247,7 +300,7 @@ impl BackupManager {
         validate_snapshot_name(snapshot_name)?;
 
         let failed = match self.jobs.read().await.get(snapshot_name).cloned() {
-            Some(job) if job.status == SnapshotState::Running => return Ok(job),
+            Some(job) if matches!(job.progress, SnapshotProgress::Running) => return Ok(job),
             other => other,
         };
 
@@ -262,17 +315,15 @@ impl BackupManager {
 
         Ok(SnapshotStatus {
             name: snapshot_name.to_string(),
-            status: SnapshotState::Completed,
             started_at: manifest.timestamp,
-            completed_at: None,
-            error: None,
-            manifest: Some(manifest),
+            progress: SnapshotProgress::Completed { manifest },
         })
     }
 
     pub async fn restore_snapshot(&self, snapshot_name: &str, req: RestoreRequest) -> Result<()> {
         let (store, layout) = self.store.clone();
         validate_snapshot_name(snapshot_name)?;
+        req.indexes.validate()?;
 
         // The HTTP request only waits for the result. Once admitted, the manager
         // drives installation and rollback to completion even on disconnect.
@@ -307,28 +358,29 @@ impl BackupManager {
         let manifest =
             crate::blocking(move || read_manifest(&manifest_store, &layout, &name_owned)).await?;
 
-        let selected: Vec<ManifestIndex> = if req.indexes.is_empty() {
-            manifest.indexes
-        } else {
-            let mut by_name: HashMap<String, ManifestIndex> = manifest
-                .indexes
-                .into_iter()
-                .map(|m| (m.name.clone(), m))
-                .collect();
-            let mut seen = HashSet::new();
-            let mut out = Vec::with_capacity(req.indexes.len());
-            for idx_name in &req.indexes {
-                if !seen.insert(idx_name.clone()) {
-                    return Err(AppError::Invalid(format!(
-                        "duplicate index '{idx_name}' in restore request"
-                    )));
+        let selected = match req.indexes {
+            SnapshotIndexes::All => manifest.indexes,
+            SnapshotIndexes::Names(names) => {
+                let mut by_name: HashMap<String, ManifestIndex> = manifest
+                    .indexes
+                    .into_iter()
+                    .map(|m| (m.name.clone(), m))
+                    .collect();
+                let mut seen = HashSet::new();
+                let mut out = Vec::with_capacity(names.len());
+                for idx_name in &names {
+                    if !seen.insert(idx_name) {
+                        return Err(AppError::Invalid(format!(
+                            "duplicate index '{idx_name}' in restore request"
+                        )));
+                    }
+                    let item = by_name.remove(idx_name).ok_or_else(|| {
+                        AppError::Invalid(format!("index '{idx_name}' is absent from snapshot"))
+                    })?;
+                    out.push(item);
                 }
-                let item = by_name.remove(idx_name).ok_or_else(|| {
-                    AppError::Invalid(format!("index '{idx_name}' is absent from snapshot"))
-                })?;
-                out.push(item);
+                out
             }
-            out
         };
 
         let started = Instant::now();
@@ -421,9 +473,10 @@ impl BackupManager {
                 self.metrics.record_backup("failed", duration);
                 let mut jobs = self.jobs.write().await;
                 if let Some(job) = jobs.get_mut(snapshot_name) {
-                    job.status = SnapshotState::Failed;
-                    job.completed_at = Some(Utc::now());
-                    job.error = Some(e.to_string());
+                    job.progress = SnapshotProgress::Failed {
+                        completed_at: Utc::now(),
+                        error: e.to_string(),
+                    };
                 }
                 tracing::error!(snapshot = %snapshot_name, error = %e, "snapshot failed");
             }
@@ -435,24 +488,11 @@ impl BackupManager {
         upload: Arc<SnapshotUpload>,
         req: SnapshotRequest,
     ) -> Result<SnapshotManifest> {
-        let all_stats = self.engine.snapshot_indexes().await;
-
-        let mut selected: Vec<IndexInfo> = if req.indexes.is_empty() {
-            all_stats
-        } else {
-            let wanted: HashSet<&str> = req.indexes.iter().map(|s| s.as_str()).collect();
-            all_stats
-                .into_iter()
-                .filter(|s| wanted.contains(s.name.as_str()))
-                .collect()
+        let selection = match &req.indexes {
+            SnapshotIndexes::All => IndexSelection::All,
+            SnapshotIndexes::Names(names) => IndexSelection::Names(names),
         };
-        selected.sort_by(|a, b| a.name.cmp(&b.name));
-
-        if selected.is_empty() || (!req.indexes.is_empty() && selected.len() != req.indexes.len()) {
-            return Err(AppError::Invalid(
-                "no indexes or requested index missing (use unique index names)".into(),
-            ));
-        }
+        let selected = self.engine.snapshot_targets(selection).await?;
 
         // Load known blobs from prior completed snapshots for incremental segment deduplication.
         let source = Arc::clone(&upload);
@@ -466,21 +506,16 @@ impl BackupManager {
             indexes: Vec::with_capacity(selected.len()),
         };
 
-        for stat in &selected {
+        for index in selected {
             let base = self.cfg.temp_dir.clone();
             let copy =
                 crate::blocking(move || Self::make_temp_dir(&base, "tantivy-snapshot-")).await?;
-            let copied = self.engine.snapshot_copy(&stat.name, copy.path()).await;
+            let copied = index.snapshot_copy(copy.path()).await;
             let upload = Arc::clone(&upload);
-            let fallback_uuid = stat.uuid.clone();
             // Drop this index's temporary files on the blocking pool on both
             // success and failure. Move the dedup maps instead of cloning them.
             let (item, updated) = crate::blocking(move || {
-                let mut info = copied?;
-                if info.uuid.is_empty() {
-                    info.uuid = fallback_uuid;
-                }
-                let item = upload.upload_index(info, copy.path(), &mut inventory)?;
+                let item = upload.upload_index(copied?, copy.path(), &mut inventory)?;
                 Ok((item, inventory))
             })
             .await?;

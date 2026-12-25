@@ -17,7 +17,7 @@ where
     Ok(T::deserialize(deserializer).unwrap_or_default())
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum TrackTotalHits {
     Enabled(bool),
@@ -49,11 +49,16 @@ impl SearchTimeout<'_> {
             Self::Duration(raw) => parse_es_duration(raw)?,
             Self::Millis(ms) => Duration::from_millis(ms),
         };
-        if duration.is_zero() {
-            return Err(AppError::Invalid("timeout must be positive".into()));
-        }
+        validate_timeout(duration)?;
         Ok(duration)
     }
+}
+
+fn validate_timeout(timeout: Duration) -> Result<()> {
+    if timeout.is_zero() {
+        return Err(AppError::Invalid("timeout must be positive".into()));
+    }
+    Ok(())
 }
 
 // Decode scalar options separately so the DSL clauses can move out of the body.
@@ -69,6 +74,10 @@ struct SearchOptions<'a> {
     timeout: Option<SearchTimeout<'a>>,
 }
 
+const DEFAULT_SEARCH_SIZE: usize = 10;
+
+/// A search with the same defaults as an empty Elasticsearch request body.
+#[derive(Debug)]
 pub struct SearchRequest {
     pub query: Option<Value>,
     /// Restricts hits and their total without narrowing the aggregation input.
@@ -76,6 +85,7 @@ pub struct SearchRequest {
     pub from: usize,
     pub size: usize,
     pub track_total_hits: TrackTotalHits,
+    /// If provided, the timeout must be positive.
     pub timeout: Option<Duration>,
     pub scroll_ttl: Option<Duration>,
     pub track_scores: bool,
@@ -86,6 +96,28 @@ pub struct SearchRequest {
     pub highlight: Option<HighlightRequest>,
     pub collapse: Option<Value>,
     pub aggregations: Option<Map<String, Value>>,
+}
+
+impl Default for SearchRequest {
+    fn default() -> Self {
+        Self {
+            query: None,
+            post_filter: None,
+            from: 0,
+            size: DEFAULT_SEARCH_SIZE,
+            track_total_hits: TrackTotalHits::default(),
+            timeout: None,
+            scroll_ttl: None,
+            track_scores: false,
+            min_score: None,
+            sort: None,
+            search_after: None,
+            source_filter: SourceFilter::All,
+            highlight: None,
+            collapse: None,
+            aggregations: None,
+        }
+    }
 }
 
 impl SearchRequest {
@@ -116,7 +148,7 @@ impl SearchRequest {
         };
         Ok(Self {
             from: from.unwrap_or(0),
-            size: size.unwrap_or(10),
+            size: size.unwrap_or(DEFAULT_SEARCH_SIZE),
             track_total_hits,
             track_scores: track_scores.unwrap_or_default(),
             min_score,
@@ -142,6 +174,9 @@ impl SearchRequest {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
+        if let Some(timeout) = self.timeout {
+            validate_timeout(timeout)?;
+        }
         if let Some(aggs) = &self.aggregations {
             super::agg::validate_screens(aggs)?;
         }

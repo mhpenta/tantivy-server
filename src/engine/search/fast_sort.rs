@@ -19,7 +19,7 @@ use tantivy::{
     TERMINATED,
 };
 
-use super::collector::{merge_sorted_segments, SortCandidate, SortedSegmentFruit};
+use super::collector::{merge_sorted_segments, SortCandidate, SortedCandidates};
 use super::sort::{SortKeys, SortMissing, SortSpec, SortValue};
 use crate::engine::fast_field_cache::FastFieldCache;
 use crate::engine::schema::FieldKind;
@@ -162,7 +162,7 @@ impl FastNumericSortCollector {
         reader: &SegmentReader,
         open: ColumnOpener<T>,
         to_sort_value: impl Fn(u64) -> SortValue,
-    ) -> tantivy::Result<SortedSegmentFruit>
+    ) -> tantivy::Result<SortedCandidates>
     where
         T: MonotonicallyMappableToU64 + Default,
     {
@@ -179,7 +179,7 @@ impl FastNumericSortCollector {
                 self.desc,
             );
             if cutoff.is_some_and(|c| column.can_skip(&self.global, c)) {
-                return Ok(SortedSegmentFruit::default());
+                return Ok(SortedCandidates::default());
             }
             if let SortColumn::Ready {
                 values,
@@ -242,7 +242,7 @@ impl FastNumericSortCollector {
         reader: &SegmentReader,
         col: &Column<T>,
         to_sort_value: &impl Fn(u64) -> SortValue,
-    ) -> tantivy::Result<SortedSegmentFruit>
+    ) -> tantivy::Result<SortedCandidates>
     where
         T: MonotonicallyMappableToU64 + Default,
     {
@@ -292,7 +292,7 @@ impl FastNumericSortCollector {
         }
 
         if top_docs.is_empty() {
-            return Ok(SortedSegmentFruit {
+            return Ok(SortedCandidates {
                 total_matches,
                 ..Default::default()
             });
@@ -352,7 +352,7 @@ impl FastNumericSortCollector {
             }
         }
 
-        Ok(SortedSegmentFruit {
+        Ok(SortedCandidates {
             candidates,
             total_matches,
             max_score: None,
@@ -613,7 +613,7 @@ where
     fn finish(
         self,
         to_sort_value: &impl Fn(u64) -> SortValue,
-    ) -> tantivy::Result<SortedSegmentFruit> {
+    ) -> tantivy::Result<SortedCandidates> {
         if let SortColumn::Failed(err) = self.column {
             return Err(err);
         }
@@ -634,7 +634,7 @@ where
                 }
             })
             .collect();
-        Ok(SortedSegmentFruit {
+        Ok(SortedCandidates {
             candidates,
             total_matches: self.total_matches,
             max_score: None,
@@ -672,7 +672,7 @@ enum FastNumericSortSegmentInner {
 pub(super) struct FastNumericSortSegmentCollector(FastNumericSortSegmentInner);
 
 impl SegmentCollector for FastNumericSortSegmentCollector {
-    type Fruit = tantivy::Result<SortedSegmentFruit>;
+    type Fruit = tantivy::Result<SortedCandidates>;
 
     #[inline]
     fn collect(&mut self, doc: DocId, _score: Score) {
@@ -715,7 +715,7 @@ impl SegmentCollector for FastNumericSortSegmentCollector {
 }
 
 impl Collector for FastNumericSortCollector {
-    type Fruit = (Vec<SortCandidate>, u64);
+    type Fruit = SortedCandidates;
     type Child = FastNumericSortSegmentCollector;
 
     fn for_segment(
@@ -769,9 +769,12 @@ impl Collector for FastNumericSortCollector {
         &self,
         segment_fruits: Vec<<Self::Child as SegmentCollector>::Fruit>,
     ) -> tantivy::Result<Self::Fruit> {
-        let (candidates, total_matches, _) =
-            merge_sorted_segments(segment_fruits, &self.sort_specs, self.limit)?;
-        Ok((candidates, total_matches))
+        let mut sorted = merge_sorted_segments(segment_fruits, &self.sort_specs, self.limit)?;
+        if !self.track_total_hits {
+            // Pruning may skip entire segments, so only count the retained hits.
+            sorted.total_matches = sorted.candidates.len() as u64;
+        }
+        Ok(sorted)
     }
 }
 

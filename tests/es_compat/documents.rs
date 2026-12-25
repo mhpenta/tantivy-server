@@ -37,7 +37,7 @@ async fn document_paths_decode_exactly_once_across_apis() {
     request_ok(&app, Method::DELETE, literal, None).await;
     let doc = request_ok(&app, Method::GET, "/docs/_doc/a%2Fb", None).await;
     assert_eq!(doc["_source"], json!({"tag":"a/b"}));
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -71,7 +71,7 @@ async fn updates_merge_nested_objects_and_replace_arrays_and_nulls() {
             "tags":[3],"other":null
         })
     );
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -111,7 +111,7 @@ async fn bulk_integer_ids_address_the_same_document_as_strings() {
     assert_eq!(doc["_source"], json!({"v":2,"updated":true}));
     let count = request_ok(&app, Method::GET, "/docs/_count", None).await;
     assert_eq!(count["count"], 3);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -141,7 +141,7 @@ async fn invalid_bulk_ids_fail_before_any_write() {
     }
     let count = request_ok(&app, Method::GET, "/docs/_count", None).await;
     assert_eq!(count["count"], 0);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -192,7 +192,7 @@ async fn bulk_validates_all_source_fields_before_writing_any_document() {
         let count = request_ok(&app, Method::GET, &format!("/{index}/_count"), None).await;
         assert_eq!(count["count"], 0);
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -224,7 +224,7 @@ async fn numeric_keywords_use_the_same_json_spelling_in_bulk_and_put() {
             "{buckets:?}"
         );
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -275,5 +275,5 @@ async fn document_write_responses_preserve_aliases_and_status_codes() {
         };
         assert_eq!(response, expected, "{path}");
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }

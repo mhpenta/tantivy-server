@@ -33,7 +33,7 @@ impl Analysis {
                     "normalizer cannot be combined with field or analyzer".into(),
                 ));
             }
-            if !extract_lowercase_normalizers(Some(settings))?.contains(name) {
+            if !extract_lowercase_normalizers(Some(settings)).contains(name) {
                 return Err(AppError::IllegalArgument(format!(
                     "unknown normalizer [{name}]"
                 )));

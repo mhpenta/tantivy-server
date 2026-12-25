@@ -13,8 +13,6 @@ use tantivy::schema::{
     Schema, TextFieldIndexing, TextOptions, FAST, STORED, STRING,
 };
 
-use crate::error::Result;
-
 pub(super) use analyzers::{
     analyze_terms, extract_custom_analyzers, extract_lowercase_normalizers,
     normalize_analyzer_name, register_analyzers, resolve_analyzer_name, Analyzer,
@@ -95,7 +93,7 @@ pub struct CompiledSchema {
 }
 
 impl CompiledSchema {
-    pub fn from_spec(spec: IndexSchemaSpec) -> Result<Self> {
+    pub fn from_spec(spec: IndexSchemaSpec) -> Self {
         let mut builder = Schema::builder();
         let id_field = builder.add_text_field(FIELD_ID, STRING | FAST | STORED);
         let source_field = builder.add_text_field(FIELD_SOURCE, STORED);
@@ -236,7 +234,7 @@ impl CompiledSchema {
         }
 
         let tantivy_schema = builder.build();
-        Ok(Self {
+        Self {
             spec,
             tantivy_schema,
             id_field,
@@ -248,7 +246,7 @@ impl CompiledSchema {
             nested_prefixes,
             exists_path_ids,
             exists_path_names,
-        })
+        }
     }
 
     pub fn field_spec(&self, name: &str) -> Option<&FieldSpec> {

@@ -1,4 +1,5 @@
 use super::*;
+use tantivy_server::engine::IndexSelection;
 
 const ES: &str = "/docs/_delete_by_query";
 const V1: &str = "/v1/indexes/docs/delete_by_query";
@@ -94,7 +95,7 @@ async fn explicit_display_only_fields_never_select_or_delete_documents() {
     ] {
         assert_invalid_text_clause(&app, clause, "field [title] is not indexed").await;
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -115,7 +116,7 @@ async fn invalid_query_strings_never_select_or_delete_documents() {
         let clause = json!({"query_string":{"query":text,"default_operator":"bad"}});
         assert_invalid_text_clause(&app, clause, "default_operator").await;
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -191,7 +192,7 @@ async fn malformed_patterns_never_select_or_delete_documents() {
     assert_invalid_text_clause(&app, alias, "wildcard").await;
     let unmapped = json!({"wildcard":{"unmapped":{"wildcard":"*","bogus":true}}});
     assert_invalid_text_clause(&app, unmapped, "bogus").await;
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -233,7 +234,7 @@ async fn valid_text_queries_delete_exactly_the_search_and_count_matches() {
             let result = request_ok(&app, Method::POST, route, Some(json!({"query":query}))).await;
             assert_eq!(result["deleted"], matched.len(), "{route} {query}");
             assert_selection(&app, json!({"match_all":{}}), &survivors).await;
-            engine.shutdown().await;
+            engine.shutdown().await.unwrap();
         }
     }
 }
@@ -268,7 +269,7 @@ async fn repeated_range_keys_are_rejected_before_json_can_overwrite_them() {
         let count = request_ok(&app, Method::POST, "/docs/_count", None).await;
         assert_eq!(count["count"], 3);
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -327,7 +328,7 @@ async fn malformed_ranges_never_reach_the_delete_writer() {
     let response = request_ok(&app, Method::POST, ES, Some(body)).await;
     assert_eq!(response["deleted"], 1);
     assert_eq!(remaining(&app).await, ["a", "c"]);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -356,7 +357,7 @@ async fn scored_and_reader_dependent_deletes_remove_exactly_the_search_matches()
             .filter(|id| !expected.contains(id))
             .collect();
         assert_eq!(remaining(&app).await, survivors);
-        engine.shutdown().await;
+        engine.shutdown().await.unwrap();
     }
 }
 
@@ -391,7 +392,7 @@ async fn capped_deletes_bound_the_actual_selection_on_both_apis() {
         let again = request_ok(&app, Method::POST, route, Some(body)).await;
         assert_eq!(again["deleted"], 0);
         assert!(remaining(&app).await.is_empty());
-        engine.shutdown().await;
+        engine.shutdown().await.unwrap();
     }
 }
 
@@ -422,7 +423,7 @@ async fn limit_is_global_across_segments_and_skips_deleted_documents() {
     let survivors = remaining(&app).await;
     assert_eq!(survivors.len(), 2);
     assert!(survivors.iter().any(|id| id == "c"));
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -460,7 +461,7 @@ async fn invalid_limits_and_unsupported_delete_constraints_never_mutate() {
         }
     }
     assert_eq!(remaining(&app).await, ["a", "b", "c"]);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -481,7 +482,7 @@ async fn scoring_error_after_a_match_does_not_queue_a_partial_delete() {
     assert!(err["error"]["reason"].as_str().unwrap().contains("log"));
     request_ok(&app, Method::POST, "/docs/_refresh", None).await;
     assert_eq!(remaining(&app).await, ["a", "b", "bad", "c", "good"]);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -505,7 +506,7 @@ async fn non_finite_boosted_scores_fail_search_count_and_delete_together() {
     }
     request_ok(&app, Method::POST, "/docs/_refresh", None).await;
     assert_eq!(remaining(&app).await, ["a", "b", "c"]);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -519,7 +520,7 @@ async fn filtered_aliases_are_rejected_before_any_publication() {
         let (status, err, _) = send_json(&app, Method::PUT, path, Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
         assert!(err["error"]["reason"].as_str().unwrap().contains("filter"));
-        assert!(!engine.index_exists(&["new".into()]).await);
+        assert!(!engine.index_exists(IndexSelection::One("new")).await);
     }
     for path in ["/docs/_alias/one", "/docs/_aliases/one"] {
         for method in [Method::PUT, Method::POST] {
@@ -546,7 +547,7 @@ async fn filtered_aliases_are_rejected_before_any_publication() {
     let (status, _, _) = send_json(&app, Method::POST, "/one/_delete_by_query", Some(body)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(remaining(&app).await, ["a", "b", "c"]);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -603,5 +604,5 @@ async fn outer_range_boost_does_not_change_inner_threshold_or_deletion() {
         };
         assert_eq!(remaining(&app).await, survivors);
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }

@@ -102,7 +102,7 @@ async fn query_string_and_structured_queries_agree_on_admitted_values() {
     ] {
         assert_report_ids(&app, query, &["a"]).await;
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -163,7 +163,7 @@ async fn display_only_fields_are_checked_when_used_for_search() {
     ] {
         assert_report_ids(&app, query, &ids).await;
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -235,7 +235,7 @@ async fn query_string_scopes_terms_phrases_patterns_and_explicit_groups() {
     ] {
         assert_report_ids(&app, json!({"query_string":options}), &ids).await;
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -288,7 +288,7 @@ async fn query_string_minimum_counts_only_outer_optional_clauses() {
         "default_operator":"AND","minimum_should_match":2
     }});
     assert_report_ids(&app, explicit_or, &["a", "b", "d"]).await;
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -317,7 +317,7 @@ async fn query_string_phrase_slop_is_a_default_and_intervals_stay_ordered() {
         "query":"Acme warrant","ordered":true,"max_gaps":2
     }}}});
     assert_report_ids(&app, ordered, &["d"]).await;
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -346,7 +346,7 @@ async fn term_case_insensitive_is_opt_in_and_does_not_analyze() {
         )
         .await;
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -377,7 +377,7 @@ async fn supported_match_and_query_string_options_remain_usable() {
         &["a", "b", "c"],
     )
     .await;
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -418,7 +418,7 @@ async fn long_fields_reject_overflow_in_documents_and_exact_queries() {
     for (n, id) in [(i64::MIN, "min"), (i64::MAX, "max"), (42, "integral")] {
         assert_report_ids(&app, json!({"term":{"rank":n}}), &[id]).await;
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -471,7 +471,7 @@ async fn dis_max_credits_the_best_clause_and_a_fraction_of_each_other_match() {
             }
         }
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -503,7 +503,7 @@ async fn dis_max_rejects_invalid_options_and_children() {
         let query = json!({"dis_max":{"queries":[{"match_all":{}}],(key):value}});
         assert_query_error(&app, query, key).await;
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -539,7 +539,7 @@ async fn multi_match_rejects_invalid_boosts_in_all_modes() {
         )
         .await;
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -564,7 +564,7 @@ async fn phrase_terms_and_intervals_validate_boosts_before_scoring() {
         "boost",
     )
     .await;
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -595,7 +595,7 @@ async fn multi_match_phrase_limits_do_not_wrap() {
         &["a", "d"],
     )
     .await;
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -688,7 +688,7 @@ async fn unsupported_query_options_are_actionable_bad_requests() {
             .extend(options.as_object().unwrap().clone());
         assert_query_error(&app, json!({"query_string":clause}), reason).await;
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 async fn assert_query_error(app: &axum::Router, query: Value, reason: &str) {

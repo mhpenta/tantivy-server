@@ -1,8 +1,9 @@
+use crate::engine::IndexSelection;
 use std::sync::Arc;
 use std::time::Instant;
 
 use crate::config::{DataConfig, WriterConfig};
-use crate::engine::index::BulkAction;
+use crate::engine::index::{BulkAction, PinnedReader};
 use crate::engine::query::compile_es_query_with_cache;
 use crate::engine::schema::{parse_date_at, DayBoundary};
 use crate::engine::writer::RefreshPolicy;
@@ -308,7 +309,7 @@ async fn run_concurrent_level(
                 let q = &qs[i % qs.len()];
                 let t0 = Instant::now();
                 let resp = eng
-                    .search_es(&["reports".to_string()], &q.body)
+                    .search_es(IndexSelection::One("reports"), q.body.clone())
                     .await
                     .expect("search should succeed");
                 local_latencies_us.push((q.all_company, t0.elapsed().as_micros()));
@@ -381,7 +382,7 @@ async fn run_concurrent_level(
 async fn run_mixed_workload() -> [LevelStats; 3] {
     let (_dir, engine) = build_multi_segment_reports_engine(6, 4_000).await;
     let managed = engine.get_index("reports").await.unwrap();
-    let (searcher, _, _) = managed.searcher_index_and_cache().await.unwrap();
+    let searcher = managed.pinned_reader().await.unwrap().searcher;
     let num_segments = searcher.segment_readers().len();
     assert!(
         num_segments >= 4,
@@ -400,7 +401,7 @@ async fn run_mixed_workload() -> [LevelStats; 3] {
         }
     });
     engine
-        .search_es(&["reports".to_string()], &warmup_q)
+        .search_es(IndexSelection::One("reports"), warmup_q)
         .await
         .unwrap();
 
@@ -434,11 +435,11 @@ async fn run_mixed_workload() -> [LevelStats; 3] {
         }
     });
     let r1 = engine
-        .search_es(&["reports".to_string()], &q_range_first)
+        .search_es(IndexSelection::One("reports"), q_range_first)
         .await
         .unwrap();
     let r2 = engine
-        .search_es(&["reports".to_string()], &q_term_first)
+        .search_es(IndexSelection::One("reports"), q_term_first)
         .await
         .unwrap();
     assert_eq!(r1["hits"]["total"], r2["hits"]["total"]);
@@ -456,7 +457,7 @@ async fn run_mixed_workload() -> [LevelStats; 3] {
         .collect();
     assert_eq!(ids1, ids2);
 
-    let (hits_before, misses_before, _) = managed.fast_field_cache_stats().await.unwrap();
+    let cache_before = managed.fast_field_cache_stats().await.unwrap();
     let workload = Arc::new(generate_workload(1008, 240));
 
     eprintln!("concurrency perf (docs=24000, segments={num_segments})");
@@ -465,25 +466,25 @@ async fn run_mixed_workload() -> [LevelStats; 3] {
         run_concurrent_level(&engine, &workload, 4, 240).await,
         run_concurrent_level(&engine, &workload, 8, 320).await,
     ];
-    let (hits_after, misses_after, _) = managed.fast_field_cache_stats().await.unwrap();
+    let cache_after = managed.fast_field_cache_stats().await.unwrap();
 
     eprintln!(
         "FastFieldCache delta: hits={} misses={}",
-        hits_after - hits_before,
-        misses_after - misses_before,
+        cache_after.hits - cache_before.hits,
+        cache_after.misses - cache_before.misses,
     );
 
     // Zero new FastFieldCache misses across 680 randomized range+sort queries!
     assert_eq!(
-        misses_after, misses_before,
+        cache_after.misses, cache_before.misses,
         "range/sort queries should reuse FastFieldCache without re-opening columns"
     );
     assert!(
-        hits_after > hits_before + 600,
+        cache_after.hits > cache_before.hits + 600,
         "expected FastFieldCache hits to grow with queries"
     );
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
     levels
 }
 
@@ -513,7 +514,11 @@ async fn benchmark_concurrent_mixed_workload() {
 async fn optimized_query_matches_native_tantivy_parity() {
     let (_dir, engine) = build_multi_segment_reports_engine(5, 1_500).await;
     let managed = engine.get_index("reports").await.unwrap();
-    let (searcher, index, cache) = managed.searcher_index_and_cache().await.unwrap();
+    let PinnedReader {
+        searcher,
+        index,
+        cache,
+    } = managed.pinned_reader().await.unwrap();
 
     let company_id_field = managed.schema.field_handle("company_id").unwrap();
     let date_field = managed.schema.field_handle("report_date").unwrap();
@@ -661,7 +666,7 @@ async fn optimized_query_matches_native_tantivy_parity() {
         }
     }
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 // cargo test --release --lib concurrency_perf::benchmark_aggregations -- --ignored --nocapture
@@ -703,14 +708,20 @@ async fn benchmark_aggregations() {
         ),
     ] {
         let body = json!({"size":0,"aggs":aggs});
-        let expected = engine.search_es(&names, &body).await.unwrap();
+        let expected = engine
+            .search_es(IndexSelection::Names(&names), body.clone())
+            .await
+            .unwrap();
         assert_eq!(expected["hits"]["total"]["value"], 24_000);
         let start = Instant::now();
         for _ in 0..repeats {
-            let response = engine.search_es(&names, &body).await.unwrap();
+            let response = engine
+                .search_es(IndexSelection::Names(&names), body.clone())
+                .await
+                .unwrap();
             assert_eq!(response["aggregations"], expected["aggregations"]);
         }
         eprintln!("{name} search_ns={}", start.elapsed().as_nanos() / repeats);
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }

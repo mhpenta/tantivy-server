@@ -88,7 +88,7 @@ async fn typed_request_bodies_preserve_json_errors_and_scroll_boundaries() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(clear["num_freed"], 1);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -241,7 +241,7 @@ async fn auth_group_commit_lifecycle_and_track_total_hits_false() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cnt["count"], 8);
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -315,7 +315,7 @@ async fn structured_json_http_request_logging_is_flat_and_correlated() {
         .is_some());
     assert!(http_line.get("fields").is_none());
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -380,6 +380,6 @@ async fn cors_allows_only_configured_origins() {
                 assert_eq!(resp.headers()["access-control-allow-headers"], headers);
             }
         }
-        engine.shutdown().await;
+        engine.shutdown().await.unwrap();
     }
 }

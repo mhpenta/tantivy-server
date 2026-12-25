@@ -34,7 +34,7 @@ async fn bulk_accepts_payloads_larger_than_axum_2mb_default_limit() {
     assert_eq!(resp["errors"], false);
     assert_eq!(resp["items"].as_array().unwrap().len(), 50);
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -60,7 +60,7 @@ async fn bulk_responses_follow_input_order_across_indexes() {
         .map(|item| item["index"]["_id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, ["first", "second", "third"]);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -94,7 +94,7 @@ async fn bulk_actions_through_an_alias_share_the_concrete_index_order() {
     );
     let doc = index.get_document("same").await.unwrap();
     assert_eq!(doc, Some(json!({"a":1, "b":2})));
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -121,7 +121,7 @@ async fn missing_bulk_delete_is_a_result_not_a_batch_error() {
             {"delete": {"_index":"docs","_id":"x","status":404,"result":"not_found"}}
         ])
     );
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -161,7 +161,7 @@ async fn boundary_ambiguous_writes_are_rejected_but_search_fans_out() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(res["_shards"]["total"], 2);
     assert_eq!(res["hits"]["total"]["value"], 0);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -187,7 +187,7 @@ async fn boundary_missing_bulk_target_does_not_hide_completed_items() {
         "index_not_found_exception"
     );
     assert_eq!(items[2]["index"]["status"], 201);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -246,7 +246,7 @@ async fn es_and_v1_bulk_metrics_count_only_items_without_errors() {
             r#"tantivy_server_index_operations_total{index="docs",operation="bulk_update"} 1"#,
         ]
     );
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -307,5 +307,5 @@ async fn v1_bulk_routes_aliases_once_and_preserves_item_results() {
     assert_eq!(r["_shards"]["total"], 2);
     let (_, r, _) = send_json(&app, Method::GET, "/a/_doc/x", None).await;
     assert_eq!(r["_source"]["n"], 3);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }

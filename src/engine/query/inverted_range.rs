@@ -220,9 +220,8 @@ impl LazyInvertedRangeWeight {
         }
 
         // Peek up to MAX_SMALL_TERMS + 1 terms inside the range.
-        let (inside, overflowed) =
-            collect_small_inside(term_dict, &self.lower_bytes, &self.upper_bytes)?;
-        if !overflowed {
+        if let Some(inside) = collect_small_inside(term_dict, &self.lower_bytes, &self.upper_bytes)?
+        {
             if inside.is_empty() {
                 return Ok(SegmentPlan::Empty);
             }
@@ -363,13 +362,12 @@ impl Weight for LazyInvertedRangeWeight {
     }
 }
 
-/// Collects up to `MAX_SMALL_TERMS` terms inside `[lower, upper]`.
-/// Returns `(terms, overflowed)` where `overflowed == true` means `> MAX_SMALL_TERMS` terms exist.
+/// Return every matching term, or `None` if the range exceeds `MAX_SMALL_TERMS`.
 fn collect_small_inside(
     term_dict: &TermDictionary,
     lower: &Bound<Vec<u8>>,
     upper: &Bound<Vec<u8>>,
-) -> std::io::Result<(Vec<TermInfo>, bool)> {
+) -> std::io::Result<Option<Vec<TermInfo>>> {
     let mut builder = term_dict.range().without_keys();
     builder = match lower {
         Bound::Included(b) => builder.ge(b),
@@ -385,11 +383,11 @@ fn collect_small_inside(
     let mut inside = Vec::new();
     while stream.advance() {
         if inside.len() >= MAX_SMALL_TERMS {
-            return Ok((Vec::new(), true));
+            return Ok(None);
         }
         inside.push(stream.value().clone());
     }
-    Ok((inside, false))
+    Ok(Some(inside))
 }
 
 fn materialize_range_scorer(

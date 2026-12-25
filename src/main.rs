@@ -68,8 +68,10 @@ async fn run(cfg: Config) -> Result<()> {
     let engine = Arc::new(Engine::open(cfg.data.clone(), cfg.writer.clone())?);
     let result = serve(cfg, listener, Arc::clone(&engine)).await;
     tracing::info!("shutting down search engine...");
-    engine.shutdown().await;
-    tracing::info!("shutdown complete");
+    let result = result.and(engine.shutdown().await);
+    if result.is_ok() {
+        tracing::info!("shutdown complete");
+    }
     result
 }
 
@@ -87,7 +89,7 @@ async fn serve(cfg: Config, listener: TcpListener, engine: Arc<Engine>) -> Resul
             .await??
             .map(Arc::new)
     };
-    let mut scheduler = match &snapshots {
+    let scheduler = match &snapshots {
         Some(mgr) => BackupScheduler::start(&cfg.backup, Arc::clone(mgr))?,
         None => None,
     };
@@ -113,13 +115,15 @@ async fn serve(cfg: Config, listener: TcpListener, engine: Arc<Engine>) -> Resul
         .with_graceful_shutdown(shutdown)
         .await;
 
-    if let Some(ref mut s) = scheduler {
-        s.stop().await;
-    }
-    if let Some(ref mgr) = snapshots {
+    let stopped = match scheduler {
+        Some(scheduler) => scheduler.stop().await,
+        None => Ok(()),
+    };
+    // Drain in-flight snapshots even if the scheduler task failed.
+    if let Some(mgr) = snapshots {
         mgr.stop().await;
     }
-    result.map_err(AppError::from)
+    result.map_err(AppError::from).and(stopped)
 }
 
 // Register before serving so setup errors fail startup and reach main.

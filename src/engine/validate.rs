@@ -5,22 +5,21 @@ use tantivy::query::{AllQuery, EmptyQuery, TermQuery};
 use super::{
     query::{compile_es_query, CompiledQuery},
     schema::{register_analyzers, CompiledSchema},
-    Engine,
+    Engine, IndexSelection,
 };
 use crate::error::{AppError, Result};
 
 impl Engine {
     pub(crate) async fn validate_query(
         &self,
-        names: &[String],
+        selection: IndexSelection<'_>,
         query: Value,
         explain: bool,
         all_shards: bool,
     ) -> Result<Value> {
-        let resolved = match self.search_targets(names).await {
+        let resolved = match self.search_targets(selection).await {
             Ok(targets) if targets.is_empty() => {
-                let name = names.first().map_or("_all", String::as_str);
-                return validate_without_index(query, name.to_owned()).await;
+                return validate_without_index(query, "_all".into()).await;
             }
             Err(AppError::IndexNotFound(name)) => return validate_without_index(query, name).await,
             other => other?,

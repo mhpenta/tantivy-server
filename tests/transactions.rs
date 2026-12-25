@@ -1,7 +1,11 @@
 use serde_json::json;
 use tantivy_server::{
     config::{DataConfig, WriterConfig},
-    engine::{AliasOp, BulkAction, CreateIndexRequest, Engine, RefreshPolicy, WriteOutcome},
+    engine::{
+        AliasOp, BulkAction, CreateIndexRequest, Engine, FlushPolicy, ForceMergeOptions,
+        IndexSelection, RefreshPolicy, ScrollSelection, SearchRequest, SourceFilter, TotalHits,
+        TrackTotalHits, WriteOutcome,
+    },
     error::{AppError, Result},
 };
 use tempfile::TempDir;
@@ -45,6 +49,199 @@ async fn fixture() -> (TempDir, Engine) {
 }
 
 #[tokio::test]
+async fn typed_and_json_search_reject_zero_timeouts_before_resolution() -> Result<()> {
+    let dir = TempDir::new()?;
+    let engine = open_engine(&dir);
+    let request = SearchRequest {
+        timeout: Some(std::time::Duration::ZERO),
+        ..Default::default()
+    };
+    let error = engine
+        .search(IndexSelection::All, request)
+        .await
+        .unwrap_err();
+    assert!(matches!(&error, AppError::Invalid(message) if message == "timeout must be positive"));
+    for zero in [json!(0), json!("0ms"), json!("0s")] {
+        let parsed = SearchRequest::from_body(json!({"timeout": zero})).unwrap_err();
+        assert_eq!(parsed.to_string(), error.to_string());
+    }
+    let valid = SearchRequest::from_body(json!({"timeout":"1s"}))?;
+    engine.search(IndexSelection::All, valid).await?;
+    engine.shutdown().await
+}
+
+#[tokio::test]
+async fn owned_queries_work_across_indexes_and_for_targeted_deletes() -> Result<()> {
+    let (_dir, engine) = fixture().await;
+    let one = engine.get_index("one").await?;
+    let two = engine.get_index("two").await?;
+    for index in [&one, &two] {
+        index
+            .put_document("match", json!({"a":1}), RefreshPolicy::None)
+            .await?;
+        index
+            .put_document("keep", json!({"a":2}), RefreshPolicy::WaitFor)
+            .await?;
+    }
+    let query = || json!({"term":{"a":1}});
+    let both = engine.count(IndexSelection::All, Some(query())).await?;
+    assert_eq!(both.count, 2);
+    assert_eq!(both.targets, 2);
+    assert_eq!(
+        engine
+            .count(IndexSelection::One("one"), Some(query()))
+            .await?
+            .count,
+        1
+    );
+    let deleted = engine
+        .delete_by_query("one", query(), RefreshPolicy::WaitFor)
+        .await?;
+    assert_eq!(deleted.deleted, 1);
+    assert_eq!(one.count(Some(query())).await?, 0);
+    assert_eq!(two.count(Some(query())).await?, 1);
+    assert_eq!(engine.count(IndexSelection::All, None).await?.count, 3);
+    engine.shutdown().await
+}
+
+#[tokio::test]
+async fn only_explicit_all_selects_every_index_and_aliases_expand_once() -> Result<()> {
+    let dir = TempDir::new()?;
+    let engine = open_engine(&dir);
+    assert!(!engine.index_exists(IndexSelection::All).await);
+    assert!(!engine.index_exists(IndexSelection::Names(&[])).await);
+    for name in ["one", "two", "three"] {
+        engine.create_index(name, Default::default()).await?;
+    }
+    engine
+        .update_aliases(
+            ["one", "two"]
+                .map(|index| AliasOp::Add {
+                    index: index.into(),
+                    alias: "pair".into(),
+                })
+                .into(),
+        )
+        .await?;
+    let names = ["pair".into(), "two".into(), "one".into()];
+    for selection in [IndexSelection::One("pair"), IndexSelection::Names(&names)] {
+        assert_eq!(engine.resolve_index_names(selection).await?, ["one", "two"]);
+        assert_eq!(
+            engine
+                .search(selection, SearchRequest::default())
+                .await?
+                .targets,
+            2
+        );
+    }
+    assert_eq!(engine.count(IndexSelection::All, None).await?.targets, 3);
+    assert!(matches!(
+        engine.refresh(IndexSelection::Names(&[])).await,
+        Err(AppError::Invalid(_))
+    ));
+    assert!(engine
+        .get_aliases(IndexSelection::All, Some(&[]))
+        .await
+        .is_err());
+    for name in ["*", "_all"] {
+        assert!(engine
+            .resolve_index_names(IndexSelection::One(name))
+            .await
+            .is_err());
+    }
+    engine.shutdown().await
+}
+
+#[tokio::test]
+async fn force_merge_flushes_by_default_and_respects_committed_only() -> Result<()> {
+    let (_dir, engine) = fixture().await;
+    let selection = IndexSelection::One("one");
+    let idx = engine.get_index("one").await?;
+    idx.put_document("buffered", json!({"a":1}), RefreshPolicy::None)
+        .await?;
+    let committed = ForceMergeOptions {
+        flush: FlushPolicy::CommittedOnly,
+        ..Default::default()
+    };
+    engine.force_merge(selection, committed).await?;
+    assert_eq!(engine.count(selection, None).await?.count, 0);
+    engine
+        .force_merge(selection, ForceMergeOptions::default())
+        .await?;
+    assert_eq!(engine.count(selection, None).await?.count, 1);
+    engine.shutdown().await
+}
+
+#[tokio::test]
+async fn shutdown_reports_a_failed_commit_and_still_commits_other_indexes() -> Result<()> {
+    let (dir, engine) = fixture().await;
+    for name in ["one", "two"] {
+        engine
+            .get_index(name)
+            .await?
+            .create_document("x", json!({"a":1}), RefreshPolicy::None)
+            .await?;
+    }
+
+    // The first writer cannot publish its final commit. The second must still stop.
+    let first = dir.path().join("one");
+    let offline = dir.path().join("offline");
+    std::fs::rename(&first, &offline)?;
+    let result = engine.shutdown().await;
+    std::fs::rename(&offline, &first)?;
+    let error = result.unwrap_err();
+    assert!(matches!(&error, AppError::IndexShutdown { index, .. } if index == "one"));
+    assert!(std::error::Error::source(&error).is_some());
+    assert!(!engine.get_index("two").await?.is_open().await);
+
+    let reopened = open_engine(&dir);
+    assert_eq!(
+        reopened.get_index("two").await?.get_document("x").await?,
+        Some(json!({"a":1}))
+    );
+    reopened.shutdown().await
+}
+
+#[tokio::test]
+async fn typed_search_defaults_match_an_empty_body() -> Result<()> {
+    let (_dir, engine) = fixture().await;
+    let names = ["one".to_owned()];
+    let index = engine.get_index(&names[0]).await?;
+    for i in 0..12 {
+        index
+            .create_document(&i.to_string(), json!({"a": i}), RefreshPolicy::None)
+            .await?;
+    }
+    index.flush().await?;
+    for request in [
+        SearchRequest::default(),
+        SearchRequest::from_body(json!({}))?,
+    ] {
+        assert_eq!(request.size, 10);
+        assert_eq!(request.from, 0);
+        assert_eq!(request.track_total_hits, TrackTotalHits::Enabled(true));
+        assert!(matches!(request.source_filter, SourceFilter::All));
+        let response = engine
+            .search(IndexSelection::Names(&names), request)
+            .await?;
+        assert_eq!(response.hits.len(), 10);
+        assert_eq!(response.total, Some(TotalHits::Exact(12)));
+        let hit = response.hits.into_iter().next().unwrap().into_es_json();
+        assert!(hit["_source"]["a"].is_number());
+    }
+    let error = engine
+        .search(IndexSelection::One("missing"), SearchRequest::default())
+        .await
+        .unwrap_err();
+    let info = error.status_and_type();
+    assert_eq!(info.status, http::StatusCode::NOT_FOUND);
+    assert_eq!(info.kind, "index_not_found_exception");
+    assert_eq!(info.index, Some("missing"));
+    assert!(!info.internal);
+    engine.shutdown().await
+}
+
+#[tokio::test]
 async fn document_helpers_report_the_actual_write_outcome() -> Result<()> {
     use RefreshPolicy::WaitFor;
     use WriteOutcome::{Created, Deleted, Missing, Updated};
@@ -53,40 +250,55 @@ async fn document_helpers_report_the_actual_write_outcome() -> Result<()> {
     let index = engine.get_index("one").await?;
     assert_eq!(
         index
-            .put_document("x", json!({"a":1}), false, WaitFor)
+            .put_document("x", json!({"a":1,"tag":"old"}), WaitFor)
             .await?,
         Created
     );
+    assert!(matches!(
+        index.create_document("x", json!({"a":9}), WaitFor).await,
+        Err(AppError::DocumentExists(..))
+    ));
     assert_eq!(
-        index
-            .put_document("x", json!({"a":2}), false, WaitFor)
-            .await?,
+        index.put_document("x", json!({"a":2}), WaitFor).await?,
         Updated
     );
     assert_eq!(
-        index
-            .update_document("x", json!({"b":3}), true, WaitFor)
-            .await?,
+        index.upsert_document("x", json!({"b":3}), WaitFor).await?,
         Updated
     );
     assert_eq!(index.get_document("x").await?, Some(json!({"a":2,"b":3})));
     assert_eq!(index.delete_document("x", WaitFor).await?, Deleted);
     assert_eq!(index.delete_document("x", WaitFor).await?, Missing);
     assert!(matches!(
-        index
-            .update_document("x", json!({"a":4}), false, WaitFor)
-            .await,
+        index.update_document("x", json!({"a":4}), WaitFor).await,
         Err(AppError::DocumentNotFound(..))
     ));
     assert_eq!(
-        index
-            .update_document("x", json!({"a":4}), true, WaitFor)
-            .await?,
+        index.upsert_document("x", json!({"a":4}), WaitFor).await?,
         Created
     );
     assert_eq!(index.get_document("x").await?, Some(json!({"a":4})));
-    engine.shutdown().await;
-    Ok(())
+    engine.shutdown().await
+}
+
+#[tokio::test]
+async fn disk_usage_flushes_pending_writes_only_when_requested() -> Result<()> {
+    let (_dir, engine) = fixture().await;
+    let index = engine.get_index("one").await?;
+    index
+        .create_document("x", json!({"a":1}), RefreshPolicy::None)
+        .await?;
+    let names = ["one".into()];
+    let before = engine
+        .disk_usage(IndexSelection::Names(&names), FlushPolicy::CommittedOnly)
+        .await?;
+    assert_eq!(before["one"].num_docs, 0);
+    let after = engine
+        .disk_usage(IndexSelection::Names(&names), FlushPolicy::FlushPending)
+        .await?;
+    assert_eq!(after["one"].num_docs, 1);
+    assert_eq!(index.get_document("x").await?, Some(json!({"a":1})));
+    engine.shutdown().await
 }
 
 #[tokio::test]
@@ -116,8 +328,7 @@ async fn bulk_multi_keeps_flat_library_results_in_request_order() -> Result<()> 
             }}
         ])
     );
-    engine.shutdown().await;
-    Ok(())
+    engine.shutdown().await
 }
 
 #[tokio::test]
@@ -159,34 +370,34 @@ async fn mutations_see_previous_actions_before_refresh() {
         WriteOutcome::Deleted
     );
     assert_eq!(
-        idx.put_document("x", json!({"a":5}), true, Buffered)
+        idx.create_document("x", json!({"a":5}), Buffered)
             .await
             .unwrap(),
         WriteOutcome::Created
     );
     assert!(matches!(
-        idx.put_document("x", json!({"a":6}), true, Buffered).await,
+        idx.create_document("x", json!({"a":6}), Buffered).await,
         Err(AppError::DocumentExists(..))
     ));
     assert_eq!(
         idx.get_document("x").await.unwrap(),
         Some(json!({"a":3,"b":4}))
     );
-    idx.update_document("x", json!({"b":7}), false, WaitFor)
+    idx.update_document("x", json!({"b":7}), WaitFor)
         .await
         .unwrap();
     assert_eq!(
         idx.get_document("x").await.unwrap(),
         Some(json!({"a":5,"b":7}))
     );
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn concurrent_creates_have_one_winner_and_updates_compose() {
     let (_dir, e) = fixture().await;
     let idx = e.get_index("one").await.unwrap();
-    let create = || idx.put_document("x", json!({}), true, RefreshPolicy::WaitFor);
+    let create = || idx.create_document("x", json!({}), RefreshPolicy::WaitFor);
     let (a, b) = tokio::join!(create(), create());
     assert!(matches!(
         (a, b),
@@ -194,8 +405,8 @@ async fn concurrent_creates_have_one_winner_and_updates_compose() {
             | (Err(AppError::DocumentExists(..)), Ok(WriteOutcome::Created))
     ));
     let (a, b) = tokio::join!(
-        idx.update_document("x", json!({"a":1}), false, RefreshPolicy::WaitFor),
-        idx.update_document("x", json!({"b":2}), false, RefreshPolicy::WaitFor)
+        idx.update_document("x", json!({"a":1}), RefreshPolicy::WaitFor),
+        idx.update_document("x", json!({"b":2}), RefreshPolicy::WaitFor)
     );
     assert_eq!(a.unwrap(), WriteOutcome::Updated);
     assert_eq!(b.unwrap(), WriteOutcome::Updated);
@@ -203,7 +414,7 @@ async fn concurrent_creates_have_one_winner_and_updates_compose() {
         idx.get_document("x").await.unwrap(),
         Some(json!({"a":1,"b":2}))
     );
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -216,7 +427,9 @@ async fn alias_changes_agree_with_routing_before_and_after_restart() -> Result<(
             Err(AppError::IndexNotFound(_))
         ));
         assert_eq!(
-            engine.resolve_index_names(&["after".into()]).await?,
+            engine
+                .resolve_index_names(IndexSelection::One("after"))
+                .await?,
             ["one"]
         );
         Ok(())
@@ -240,11 +453,10 @@ async fn alias_changes_agree_with_routing_before_and_after_restart() -> Result<(
         .await?;
     assert_eq!(handle.aliases().await, ["after"]);
     check_aliases(&engine).await?;
-    engine.shutdown().await;
+    engine.shutdown().await?;
     let reopened = open_engine(&dir);
     check_aliases(&reopened).await?;
-    reopened.shutdown().await;
-    Ok(())
+    reopened.shutdown().await
 }
 
 #[tokio::test]
@@ -263,7 +475,7 @@ async fn an_index_cannot_be_its_own_alias() {
         Err(AppError::IndexNotFound(_))
     ));
     assert!(!dir.path().join("three").exists());
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -285,7 +497,7 @@ async fn failed_alias_batch_preserves_registry_and_disk() {
         .unwrap();
         assert_eq!(meta["aliases"], json!([]));
     }
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -320,7 +532,36 @@ async fn alias_publish_failure_restores_an_already_renamed_file() {
     assert!(e.get_index("new").await.is_err());
     assert_eq!(e.get_index("old").await.unwrap().name(), "one");
     assert!(!second_dir.join(format!("{META_FILE_NAME}.tmp")).exists());
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn clear_scroll_distinguishes_selected_ids_from_all() -> Result<()> {
+    let (_dir, engine) = fixture().await;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let request = SearchRequest {
+            scroll_ttl: Some(std::time::Duration::from_secs(60)),
+            ..Default::default()
+        };
+        let page = engine.search(IndexSelection::One("one"), request).await?;
+        ids.push(page.scroll_id.unwrap());
+    }
+
+    let first = ScrollSelection::Ids(&ids[..1]);
+    assert_eq!(engine.clear_scroll(first)?, 1);
+    assert!(matches!(
+        engine.clear_scroll(first),
+        Err(AppError::ScrollNotFound)
+    ));
+    assert!(matches!(
+        engine.clear_scroll(ScrollSelection::Ids(&[])),
+        Err(AppError::ScrollNotFound)
+    ));
+    engine.scroll_page(&ids[1], None).await?;
+    assert_eq!(engine.clear_scroll(ScrollSelection::All)?, 1);
+    assert_eq!(engine.clear_scroll(ScrollSelection::All)?, 0);
+    engine.shutdown().await
 }
 
 #[test]
@@ -341,20 +582,29 @@ fn scroll_planning_waits_for_the_blocking_pool_and_releases_failed_reservations(
             started.await.unwrap();
             let names = ["one".to_string()];
             let body = json!({"size":1});
-            let mut first = Box::pin(e.search_es_with_scroll(&names, &body, Some("1m")));
+            let mut first = Box::pin(e.search_es_with_scroll(
+                IndexSelection::Names(&names),
+                body.clone(),
+                Some("1m"),
+            ));
             assert!(futures_util::poll!(&mut first).is_pending());
             assert_eq!(e.active_scroll_count(), 1);
             drop(first);
             assert_eq!(e.active_scroll_count(), 0);
 
-            let mut cleared = Box::pin(e.search_es_with_scroll(&names, &body, Some("1m")));
+            let mut cleared =
+                Box::pin(e.search_es_with_scroll(IndexSelection::Names(&names), body, Some("1m")));
             assert!(futures_util::poll!(&mut cleared).is_pending());
-            assert_eq!(e.clear_scroll(&[], true).unwrap(), 1);
+            assert_eq!(e.clear_scroll(ScrollSelection::All).unwrap(), 1);
 
             // Even a query rejected by the compiler must yield to the runtime
             // while the only blocking worker is occupied.
             let invalid = json!({"query": {"unknown_clause": {}}});
-            let mut bad = Box::pin(e.search_es_with_scroll(&names, &invalid, Some("1m")));
+            let mut bad = Box::pin(e.search_es_with_scroll(
+                IndexSelection::Names(&names),
+                invalid,
+                Some("1m"),
+            ));
             assert!(futures_util::poll!(&mut bad).is_pending());
             assert_eq!(e.active_scroll_count(), 1);
             drop(release);
@@ -364,7 +614,7 @@ fn scroll_planning_waits_for_the_blocking_pool_and_releases_failed_reservations(
                 matches!(bad.await, Err(AppError::Invalid(msg)) if msg.contains("unknown_clause"))
             );
             assert_eq!(e.active_scroll_count(), 0);
-            e.shutdown().await;
+            e.shutdown().await.unwrap();
         });
 }
 
@@ -372,7 +622,7 @@ fn scroll_planning_waits_for_the_blocking_pool_and_releases_failed_reservations(
 async fn filter_reports_scoring_errors() {
     let (_dir, e) = fixture().await;
     let idx = e.get_index("one").await.unwrap();
-    idx.put_document("x", json!({"b":0}), false, RefreshPolicy::WaitFor)
+    idx.put_document("x", json!({"b":0}), RefreshPolicy::WaitFor)
         .await
         .unwrap();
     let query = json!({"function_score":{"field_value_factor":{"field":"b","modifier":"log"}}});
@@ -381,14 +631,17 @@ async fn filter_reports_scoring_errors() {
         json!({"filter":query,"aggs":{"sum":{"sum":{"field":"b"}}}}),
     ] {
         let result = e
-            .search_es(&["one".into()], &json!({"size":0,"aggs":{"bad":def}}))
+            .search_es(
+                IndexSelection::One("one"),
+                json!({"size":0,"aggs":{"bad":def}}),
+            )
             .await;
         assert!(
             matches!(result, Err(AppError::Invalid(ref msg)) if msg.contains("log")),
             "{result:?}"
         );
     }
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -415,7 +668,7 @@ async fn global_aggregations_merge_before_formatting_and_truncation() {
         "stored":{"terms":{"field":"tag","size":1,"min_doc_count":3},"aggs":{"s":{"sum":{"field":"a"}}}}
     }});
     let res = e
-        .search_es(&["one".into(), "two".into()], &body)
+        .search_es(IndexSelection::Names(&["one".into(), "two".into()]), body)
         .await
         .unwrap();
     let a = &res["aggregations"];
@@ -429,7 +682,7 @@ async fn global_aggregations_merge_before_formatting_and_truncation() {
         a["stored"]["buckets"],
         json!([{"key":"2","doc_count":3,"s":{"value":6.0}}])
     );
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -437,21 +690,21 @@ async fn buffered_query_deletes_respect_writer_order() {
     use RefreshPolicy::{None as Buffered, WaitFor};
     let (_dir, e) = fixture().await;
     let idx = e.get_index("one").await.unwrap();
-    idx.put_document("x", json!({"a":1}), true, Buffered)
+    idx.create_document("x", json!({"a":1}), Buffered)
         .await
         .unwrap();
     assert!(idx
-        .update_document("x", json!(123), false, Buffered)
+        .update_document("x", json!(123), Buffered)
         .await
         .is_err());
     assert_eq!(
-        idx.delete_by_query(&json!({"term":{"a":1}}), Buffered)
+        idx.delete_by_query(json!({"term":{"a":1}}), Buffered)
             .await
             .unwrap(),
         1
     );
     assert_eq!(
-        idx.put_document("x", json!({"a":2}), true, WaitFor)
+        idx.create_document("x", json!({"a":2}), WaitFor)
             .await
             .unwrap(),
         WriteOutcome::Created
@@ -463,12 +716,12 @@ async fn buffered_query_deletes_respect_writer_order() {
         WriteOutcome::Deleted
     );
     assert_eq!(
-        idx.put_document("x", json!({"b":3}), true, WaitFor)
+        idx.create_document("x", json!({"b":3}), WaitFor)
             .await
             .unwrap(),
         WriteOutcome::Created
     );
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -476,18 +729,18 @@ async fn scored_deletes_see_pending_writes_and_preserve_later_replacements() {
     use RefreshPolicy::{None as Buffered, WaitFor};
     let (_dir, e) = fixture().await;
     let idx = e.get_index("one").await.unwrap();
-    idx.put_document("keep", json!({"a":1}), true, Buffered)
+    idx.create_document("keep", json!({"a":1}), Buffered)
         .await
         .unwrap();
-    idx.put_document("replace", json!({"a":3}), true, Buffered)
+    idx.create_document("replace", json!({"a":3}), Buffered)
         .await
         .unwrap();
     let query = json!({"function_score":{
         "field_value_factor":{"field":"a"}, "boost_mode":"replace", "min_score":2
     }});
-    assert_eq!(idx.delete_by_query(&query, Buffered).await.unwrap(), 1);
+    assert_eq!(idx.delete_by_query(query, Buffered).await.unwrap(), 1);
     assert_eq!(
-        idx.put_document("replace", json!({"a":5}), true, WaitFor)
+        idx.create_document("replace", json!({"a":5}), WaitFor)
             .await
             .unwrap(),
         WriteOutcome::Created
@@ -501,7 +754,7 @@ async fn scored_deletes_see_pending_writes_and_preserve_later_replacements() {
         idx.get_document("keep").await.unwrap(),
         Some(json!({"a":1}))
     );
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -509,14 +762,9 @@ async fn global_date_buckets_and_sorted_top_hits_use_all_shards() {
     let (_dir, e) = fixture().await;
     for (name, day, n) in [("one", "2024-01-01", 1), ("two", "2024-01-03", 2)] {
         let idx = e.get_index(name).await.unwrap();
-        idx.put_document(
-            "doc",
-            json!({"a":n,"date":day}),
-            false,
-            RefreshPolicy::WaitFor,
-        )
-        .await
-        .unwrap();
+        idx.put_document("doc", json!({"a":n,"date":day}), RefreshPolicy::WaitFor)
+            .await
+            .unwrap();
     }
     let body = json!({"size":0,"aggs":{
         "days":{"date_histogram":{"field":"date","calendar_interval":"day"}},
@@ -525,7 +773,7 @@ async fn global_date_buckets_and_sorted_top_hits_use_all_shards() {
         "page":{"top_hits":{"sort":[{"a":"desc"}],"from":1,"size":1}}
     }});
     let res = e
-        .search_es(&["one".into(), "two".into()], &body)
+        .search_es(IndexSelection::Names(&["one".into(), "two".into()]), body)
         .await
         .unwrap();
     let aggs = &res["aggregations"];
@@ -535,7 +783,7 @@ async fn global_date_buckets_and_sorted_top_hits_use_all_shards() {
     assert_eq!(aggs["range"]["buckets"][0]["mean"]["value"], 1.5);
     assert_eq!(aggs["page"]["hits"]["total"]["value"], 2);
     assert_eq!(aggs["page"]["hits"]["hits"][0]["_index"], "one");
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -550,7 +798,7 @@ async fn aggregation_routing_is_independent_of_mapping_order() {
     e.create_index("other", req).await.unwrap();
     for (name, n) in [("one", 2), ("other", 4)] {
         let idx = e.get_index(name).await.unwrap();
-        idx.put_document("doc", json!({"a":n}), false, RefreshPolicy::WaitFor)
+        idx.put_document("doc", json!({"a":n}), RefreshPolicy::WaitFor)
             .await
             .unwrap();
     }
@@ -559,15 +807,18 @@ async fn aggregation_routing_is_independent_of_mapping_order() {
         ["other".into(), "one".into()],
     ] {
         let body = json!({"size":0,"aggs":{"avg":{"avg":{"field":"a"}}}});
-        let res = e.search_es(&names, &body).await.unwrap();
+        let res = e
+            .search_es(IndexSelection::Names(&names), body)
+            .await
+            .unwrap();
         assert_eq!(res["aggregations"]["avg"]["value"], 3.0);
         let bad = json!({"size":0,"aggs":{"terms":{"terms":{"field":"b"}}}});
         assert!(matches!(
-            e.search_es(&names, &bad).await,
+            e.search_es(IndexSelection::Names(&names), bad).await,
             Err(AppError::Invalid(_))
         ));
     }
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 async fn populate_teams(e: &Engine) {
@@ -575,10 +826,9 @@ async fn populate_teams(e: &Engine) {
         e.get_index(name)
             .await
             .unwrap()
-            .put_document(
+            .create_document(
                 id,
                 json!({"a":9,"b":rank,"team":"red"}),
-                true,
                 RefreshPolicy::WaitFor,
             )
             .await
@@ -595,7 +845,7 @@ async fn boundary_collapse_merges_all_members_before_paging() {
         "collapse":{"field":"team","inner_hits":{"name":"members","from":1,"size":1,"sort":[{"b":"desc"}]}}
     });
     let r = e
-        .search_es(&["one".into(), "two".into()], &q)
+        .search_es(IndexSelection::Names(&["one".into(), "two".into()]), q)
         .await
         .unwrap();
     let head = &r["hits"]["hits"][0];
@@ -603,7 +853,7 @@ async fn boundary_collapse_merges_all_members_before_paging() {
     let members = &head["inner_hits"]["members"]["hits"];
     assert_eq!(members["total"]["value"], 3);
     assert_eq!(members["hits"][0]["_id"], "y");
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -618,7 +868,10 @@ async fn boundary_cursor_preserves_ties_including_duplicate_ids_across_indexes()
         ["two", "one"],
         ["one", "two"],
     ] {
-        let r = e.search_es(&names.map(String::from), &q).await.unwrap();
+        let r = e
+            .search_es(IndexSelection::Names(&names.map(String::from)), q.clone())
+            .await
+            .unwrap();
         let Some(hit) = r["hits"]["hits"].get(0) else {
             break;
         };
@@ -633,7 +886,7 @@ async fn boundary_cursor_preserves_ties_including_duplicate_ids_across_indexes()
             (json!("two"), json!("y"))
         ]
     );
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -658,7 +911,7 @@ async fn boundary_numeric_sort_and_cursor_agree_across_index_mappings() {
         e.get_index(name)
             .await
             .unwrap()
-            .put_document(id, json!({"a":value}), true, RefreshPolicy::WaitFor)
+            .create_document(id, json!({"a":value}), RefreshPolicy::WaitFor)
             .await
             .unwrap();
     }
@@ -666,13 +919,16 @@ async fn boundary_numeric_sort_and_cursor_agree_across_index_mappings() {
         let names = names.map(String::from);
         let mut q = json!({"size":1,"sort":[{"a":"asc"}]});
         for expected in ["c", "b", "a", "e", "d"] {
-            let r = e.search_es(&names, &q).await.unwrap();
+            let r = e
+                .search_es(IndexSelection::Names(&names), q.clone())
+                .await
+                .unwrap();
             let hit = &r["hits"]["hits"][0];
             assert_eq!(hit["_id"], expected, "{r}");
             q["search_after"] = hit["sort"].clone();
         }
     }
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -690,9 +946,13 @@ async fn incompatible_sorts_fail_for_search_scroll_and_top_hits() {
     let names = ["one".into(), "other".into()];
     let sorted = json!({"sort":[{"a":"asc"}]});
     let top_hits = json!({"size":0,"aggs":{"page":{"top_hits":sorted}}});
-    for (body, scroll) in [(&sorted, None), (&sorted, Some("1m")), (&top_hits, None)] {
+    for (body, scroll) in [
+        (sorted.clone(), None),
+        (sorted, Some("1m")),
+        (top_hits, None),
+    ] {
         let error = e
-            .search_es_with_scroll(&names, body, scroll)
+            .search_es_with_scroll(IndexSelection::Names(&names), body, scroll)
             .await
             .unwrap_err();
         assert!(
@@ -701,7 +961,7 @@ async fn incompatible_sorts_fail_for_search_scroll_and_top_hits() {
         );
     }
     assert_eq!(e.active_scroll_count(), 0);
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -730,19 +990,22 @@ async fn cursor_uses_the_insertion_point_when_an_id_is_absent_from_a_segment() {
     ] {
         let mut q = json!({"size":1,"sort":sort});
         for id in ["a", "b", "c", "d", "e", "f"] {
-            let page = e.search_es(&names, &q).await.unwrap();
+            let page = e
+                .search_es(IndexSelection::Names(&names), q.clone())
+                .await
+                .unwrap();
             let hit = &page["hits"]["hits"][0];
             assert_eq!(hit["_id"], id, "{page}");
             assert_eq!(hit["sort"].as_array().unwrap().len(), 3);
             q["search_after"] = hit["sort"].clone();
         }
-        let last = e.search_es(&names, &q).await.unwrap();
+        let last = e.search_es(IndexSelection::Names(&names), q).await.unwrap();
         assert_eq!(last["hits"]["hits"], json!([]));
     }
     let r = e
         .search_es(
-            &names,
-            &json!({"sort":["a"],"collapse":{"field":"team","inner_hits":{"name":"all","size":6}}}),
+            IndexSelection::Names(&names),
+            json!({"sort":["a"],"collapse":{"field":"team","inner_hits":{"name":"all","size":6}}}),
         )
         .await
         .unwrap();
@@ -750,13 +1013,16 @@ async fn cursor_uses_the_insertion_point_when_an_id_is_absent_from_a_segment() {
     assert_eq!(hit["sort"], json!([1, "a", "one"]));
     assert_eq!(hit["inner_hits"]["all"]["hits"]["total"]["value"], 6);
     let r = e
-        .search_es(&names[..1], &json!({"sort":["a"]}))
+        .search_es(IndexSelection::Names(&names[..1]), json!({"sort":["a"]}))
         .await
         .unwrap();
     assert_eq!(r["hits"]["hits"][0]["sort"], json!([1]));
     let old = e
-        .search_es(&names, &json!({"sort":["a"],"search_after":[1]}))
+        .search_es(
+            IndexSelection::Names(&names),
+            json!({"sort":["a"],"search_after":[1]}),
+        )
         .await;
     assert!(matches!(old, Err(AppError::Invalid(_))));
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }

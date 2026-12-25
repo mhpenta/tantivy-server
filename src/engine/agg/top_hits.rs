@@ -8,8 +8,8 @@ use crate::engine::highlight::HighlightRequest;
 use crate::engine::request::or_default;
 use crate::engine::schema::CompiledSchema;
 use crate::engine::search::{
-    annotate_hits, cmp_sort_keys, execute_single_index_hits, HitContext, SearchContext, SortSpec,
-    SourceFilter,
+    annotate_hits, cmp_sort_keys, execute_single_index_hits, HitContext, SearchContext, SearchHit,
+    SortSpec, SourceFilter,
 };
 use crate::error::{AppError, Result};
 
@@ -150,7 +150,7 @@ pub(super) fn execute(
         .into_iter()
         .skip(from)
         .take(size)
-        .map(|h| h.to_es_json())
+        .map(SearchHit::into_es_json)
         .collect();
     Ok(PartialAggregation {
         value: json!({

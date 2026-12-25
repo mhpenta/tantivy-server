@@ -5,8 +5,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::json::{DefaultJson, EsQuery, QueryValue};
-use super::{split_index_names, SharedState};
+use super::{index_selection, split_index_names, SharedState};
 use crate::engine::analysis::Analysis;
+use crate::engine::IndexSelection;
 use crate::error::{AppError, Result};
 
 #[derive(Deserialize)]
@@ -68,13 +69,14 @@ pub(super) async fn field_caps(
     if patterns.is_empty() || patterns.iter().any(String::is_empty) {
         return Err(AppError::RequestValidation("no fields specified".into()));
     }
-    let names = index
-        .map(|Path(i)| split_index_names(&i))
-        .unwrap_or_default();
+    let names = index.map(|Path(i)| split_index_names(&i)).transpose()?;
+    let selection = names
+        .as_deref()
+        .map_or(IndexSelection::All, index_selection);
     Ok(Json(
         state
             .engine
-            .field_caps(&names, &patterns, params.include_unmapped, metadata)
+            .field_caps(selection, &patterns, params.include_unmapped, metadata)
             .await?,
     ))
 }
@@ -198,12 +200,13 @@ pub(super) async fn validate(
         ));
     }
 
-    let names = index
-        .map(|Path(i)| split_index_names(&i))
-        .unwrap_or_default();
+    let names = index.map(|Path(i)| split_index_names(&i)).transpose()?;
+    let selection = names
+        .as_deref()
+        .map_or(IndexSelection::All, index_selection);
     match state
         .engine
-        .validate_query(&names, query, params.explain, params.all_shards)
+        .validate_query(selection, query, params.explain, params.all_shards)
         .await
     {
         Ok(result) => Ok(Json(result)),

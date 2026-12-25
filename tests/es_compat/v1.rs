@@ -85,7 +85,7 @@ async fn native_v1_api_e2e() {
     let (status, _, _) = send_json(&app, Method::DELETE, "/v1/indexes/notes", None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -100,7 +100,7 @@ async fn boundary_v1_omits_untracked_totals() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(response["hits"][0]["id"], "x");
     assert!(response.get("total").is_none(), "{response}");
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -139,5 +139,5 @@ async fn v1_and_es_share_collapsed_hits_and_keep_their_response_formats() {
     assert_eq!(v1_hit["inner_hits"], es_hit["inner_hits"]);
     assert_eq!(v1_hit["inner_hits"]["members"]["hits"]["total"]["value"], 2);
     assert_eq!(v1_hit["sort"], es_hit["sort"]);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }

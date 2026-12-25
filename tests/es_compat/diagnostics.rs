@@ -1,4 +1,5 @@
 use super::*;
+use tantivy_server::engine::IndexSelection;
 
 async fn create_reports(app: &axum::Router) {
     request_ok(app, Method::PUT, "/reports", Some(json!({
@@ -110,7 +111,7 @@ async fn field_caps_reports_mapping_flags_and_merges_concrete_indices() {
             StatusCode::BAD_REQUEST
         );
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -190,7 +191,7 @@ async fn analysis_uses_the_mapped_pipeline_and_utf16_offsets() {
             StatusCode::BAD_REQUEST
         );
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -232,7 +233,7 @@ async fn analyzed_text_positions_predict_phrase_slop_across_values() {
             );
         }
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -262,7 +263,11 @@ async fn validation_checks_the_dsl_even_without_any_indexes() {
         assert_eq!(result["error"]["type"], "index_not_found_exception");
         assert_eq!(result["error"]["index"], "_all");
     }
-    assert!(engine.resolve_index_names(&[]).await.unwrap().is_empty());
+    assert!(engine
+        .resolve_index_names(IndexSelection::All)
+        .await
+        .unwrap()
+        .is_empty());
     create_reports(&app).await;
     let path = "/missing/_validate/query";
     assert_eq!(
@@ -278,7 +283,7 @@ async fn validation_checks_the_dsl_even_without_any_indexes() {
     let (status, result, _) = send_json(&app, Method::POST, path, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(result["error"]["index"], "missing");
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -395,7 +400,7 @@ async fn validation_separates_malformed_dsl_from_mapping_errors_without_running_
         .0,
         StatusCode::BAD_REQUEST
     );
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -454,7 +459,7 @@ async fn validation_reports_mapping_incompatibilities_per_index() {
             assert_eq!(entry["error"].is_string(), valid_index != index);
         }
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 async fn passages(app: &axum::Router) {
@@ -557,7 +562,7 @@ async fn named_children_match_independently_and_preserve_scores_highlights_and_a
     }
     assert_eq!(baseline["hits"], named["hits"]);
     assert_eq!(baseline["aggregations"], named["aggregations"]);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -599,7 +604,7 @@ async fn post_filter_names_annotate_top_hits_without_filtering_the_aggregation()
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error["error"]["type"], "parsing_exception");
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -684,7 +689,7 @@ async fn names_cover_query_forms_and_omit_empty_matches_on_sorted_pages() {
         .0,
         StatusCode::BAD_REQUEST
     );
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -745,7 +750,7 @@ async fn named_quorum_and_broad_ranges_seek_across_segments_and_pages() {
             assert_eq!(hit["matched_queries"], json!(expected), "{hit}");
         }
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -830,5 +835,5 @@ async fn matched_queries_follow_the_pinned_index_for_scroll_and_top_hits() {
             "{h}"
         );
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }

@@ -137,9 +137,10 @@ fn parse_field(raw: &str, min: usize, max: usize, wrap_seven_to_zero: bool) -> R
 }
 
 /// Background UTC cron scheduler triggering periodic snapshots.
+#[derive(Debug)]
 pub struct BackupScheduler {
     stop_tx: watch::Sender<bool>,
-    handle: Option<JoinHandle<()>>,
+    handle: JoinHandle<()>,
 }
 
 impl BackupScheduler {
@@ -177,17 +178,15 @@ impl BackupScheduler {
             }
         });
 
-        Ok(Some(Self {
-            stop_tx,
-            handle: Some(handle),
-        }))
+        Ok(Some(Self { stop_tx, handle }))
     }
 
-    pub async fn stop(&mut self) {
+    /// Signal the scheduler once and surface any failure of its worker task.
+    pub async fn stop(self) -> Result<()> {
+        // A closed receiver means the task already exited. Join it either way.
         let _ = self.stop_tx.send(true);
-        if let Some(h) = self.handle.take() {
-            let _ = h.await;
-        }
+        self.handle.await?;
+        Ok(())
     }
 }
 
@@ -225,6 +224,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_reports_a_panicked_scheduler() {
+        let (stop_tx, _rx) = watch::channel(false);
+        let handle = tokio::spawn(async { panic!("scheduler failed") });
+        let error = BackupScheduler { stop_tx, handle }
+            .stop()
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AppError::Worker(err) if err.is_panic()));
+    }
+
+    #[tokio::test]
     async fn scheduler_exits_when_dropped_without_stop() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = BackupConfig {
@@ -240,11 +250,14 @@ mod tests {
         let mgr = BackupManager::from_config(cfg.clone(), Arc::new(engine), Default::default())
             .unwrap()
             .unwrap();
-        let mut scheduler = BackupScheduler::start(&cfg, Arc::new(mgr))
+        let scheduler = BackupScheduler::start(&cfg, Arc::new(mgr))
             .unwrap()
             .unwrap();
-        let worker = scheduler.handle.take().unwrap();
-        drop(scheduler);
+        let BackupScheduler {
+            stop_tx,
+            handle: worker,
+        } = scheduler;
+        drop(stop_tx);
         tokio::time::timeout(Duration::from_secs(2), worker)
             .await
             .unwrap()

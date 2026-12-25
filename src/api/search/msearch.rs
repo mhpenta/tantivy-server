@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use super::{merge_search_body, EsSearchResponse};
 use crate::api::{json::QueryValue, SharedState};
+use crate::engine::IndexSelection;
 use crate::error::{AppError, Result};
 
 const MAX_ITEMS: usize = 32;
@@ -30,7 +31,7 @@ pub(in crate::api) async fn all(
     Query(params): Query<Params>,
     body: Bytes,
 ) -> Result<Response> {
-    batch(state, vec![], params, body).await
+    batch(state, IndexSelection::All, params, body).await
 }
 pub(in crate::api) async fn indexed(
     State(state): State<SharedState>,
@@ -38,7 +39,8 @@ pub(in crate::api) async fn indexed(
     Query(params): Query<Params>,
     body: Bytes,
 ) -> Result<Response> {
-    batch(state, targets(&Value::String(index))?, params, body).await
+    let names = targets(&Value::String(index))?;
+    batch(state, crate::api::index_selection(&names), params, body).await
 }
 
 fn targets(value: &Value) -> Result<Vec<String>> {
@@ -94,10 +96,14 @@ struct Success {
     response: EsSearchResponse,
 }
 
-async fn item(state: &SharedState, default: &[String], pair: (Bytes, Bytes)) -> Result<Success> {
+async fn item(
+    state: &SharedState,
+    default: IndexSelection<'_>,
+    pair: (Bytes, Bytes),
+) -> Result<Success> {
     let (metadata, body) = pair;
     let names = if metadata.trim_ascii().is_empty() {
-        default.to_vec()
+        None
     } else {
         let QueryValue(Value::Object(header)) =
             serde_json::from_slice(&metadata).map_err(AppError::invalid_json)?
@@ -109,10 +115,7 @@ async fn item(state: &SharedState, default: &[String], pair: (Bytes, Bytes)) -> 
                 "unsupported msearch header '{k}'"
             )));
         }
-        match header.get("index") {
-            Some(i) => targets(i)?,
-            None => default.to_vec(),
-        }
+        header.get("index").map(targets).transpose()?
     };
     let QueryValue(Value::Object(obj)) =
         serde_json::from_slice(&body).map_err(AppError::invalid_json)?
@@ -123,8 +126,11 @@ async fn item(state: &SharedState, default: &[String], pair: (Bytes, Bytes)) -> 
         return Err(AppError::Invalid("scroll is unsupported in msearch".into()));
     }
     let req = merge_search_body(Default::default(), obj)?;
-    let response = state.engine.search(&names, req).await?;
-    state.metrics.record_search(&names);
+    let selection = names
+        .as_deref()
+        .map_or(default, crate::api::index_selection);
+    let response = state.engine.search(selection, req).await?;
+    state.metrics.record_search(selection);
     Ok(Success {
         status: 200,
         response: response.into(),
@@ -154,7 +160,7 @@ fn overflow() -> AppError {
 
 async fn batch(
     state: SharedState,
-    default: Vec<String>,
+    default: IndexSelection<'_>,
     params: Params,
     body: Bytes,
 ) -> Result<Response> {
@@ -169,7 +175,7 @@ async fn batch(
         ));
     }
     let mut pending = stream::iter(pairs(&body)?)
-        .map(|pair| item(&state, &default, pair))
+        .map(|pair| item(&state, default, pair))
         .buffered(concurrency);
     let mut out = Output(br#"{"responses":["#.to_vec());
     let mut first = true;

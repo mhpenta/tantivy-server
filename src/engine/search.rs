@@ -25,7 +25,7 @@ use tantivy::{
 pub(super) use collapse::{execute_collapsed, CollapseSpec};
 pub use collapse::{CollapseKey, CollapsedField, InnerHits};
 pub(super) use collector::SegmentSortReaders;
-use collector::{SortCandidate, SortedTopDocsCollector};
+use collector::{SortedCandidates, SortedTopDocsCollector};
 pub use sort::SortValue;
 pub(super) use sort::{cmp_sort_keys, SearchAfter, SortKeys, SortSpec};
 pub use source::SourceFilter;
@@ -265,16 +265,10 @@ pub(super) fn execute_single_index_hits(
             searcher.index().settings().sort_by_field.as_ref(),
         ) {
             let t_search = Instant::now();
-            let (candidates, total_matches) =
-                run_search_with_executor(searcher, query, &fast_collector, executor)?;
+            let sorted = run_search_with_executor(searcher, query, &fast_collector, executor)?;
             let search_ms = t_search.elapsed().as_millis() as u64;
 
-            let total = if track_total_hits {
-                total_matches
-            } else {
-                candidates.len() as u64
-            };
-            return hydrate_sorted_hits(ctx, candidates, total, None, false, search_ms);
+            return hydrate_sorted_hits(ctx, sorted, false, search_ms);
         }
     }
 
@@ -291,18 +285,10 @@ pub(super) fn execute_single_index_hits(
         fast_field_cache: fast_field_cache.cloned(),
     };
     let t_search = Instant::now();
-    let (candidates, total_matches, max_score) =
-        run_search_with_executor(searcher, query, &collector, executor)?;
+    let sorted = run_search_with_executor(searcher, query, &collector, executor)?;
     let search_ms = t_search.elapsed().as_millis() as u64;
 
-    hydrate_sorted_hits(
-        ctx,
-        candidates,
-        total_matches,
-        max_score,
-        expose_score,
-        search_ms,
-    )
+    hydrate_sorted_hits(ctx, sorted, expose_score, search_ms)
 }
 
 /// Executes single-index hits together with an additional Tantivy `Collector` (typically
@@ -371,15 +357,10 @@ pub(super) fn execute_single_index_hits_with_collector<C: Collector>(
             searcher.index().settings().sort_by_field.as_ref(),
         ) {
             let t_search = Instant::now();
-            let ((candidates, total_matches), extra_fruit) =
+            let (sorted, extra_fruit) =
                 run_search_with_executor(searcher, query, &(fast_collector, extra), executor)?;
             let search_ms = t_search.elapsed().as_millis() as u64;
-            let total = if track_total_hits {
-                total_matches
-            } else {
-                candidates.len() as u64
-            };
-            let hit_result = hydrate_sorted_hits(ctx, candidates, total, None, false, search_ms)?;
+            let hit_result = hydrate_sorted_hits(ctx, sorted, false, search_ms)?;
             return Ok((hit_result, extra_fruit));
         }
     }
@@ -393,17 +374,10 @@ pub(super) fn execute_single_index_hits_with_collector<C: Collector>(
         fast_field_cache: fast_field_cache.cloned(),
     };
     let t_search = Instant::now();
-    let ((candidates, total_matches, max_score), extra_fruit) =
+    let (sorted, extra_fruit) =
         run_search_with_executor(searcher, query, &(collector, extra), executor)?;
     let search_ms = t_search.elapsed().as_millis() as u64;
-    let hit_result = hydrate_sorted_hits(
-        ctx,
-        candidates,
-        total_matches,
-        max_score,
-        expose_score,
-        search_ms,
-    )?;
+    let hit_result = hydrate_sorted_hits(ctx, sorted, expose_score, search_ms)?;
     Ok((hit_result, extra_fruit))
 }
 
@@ -445,12 +419,15 @@ fn hydrate_score_hits(
 
 fn hydrate_sorted_hits(
     ctx: SearchContext<'_>,
-    candidates: Vec<SortCandidate>,
-    total: u64,
-    max_score: Option<f64>,
+    sorted: SortedCandidates,
     expose_score: bool,
     search_ms: u64,
 ) -> Result<HitResult> {
+    let SortedCandidates {
+        candidates,
+        total_matches: total,
+        max_score,
+    } = sorted;
     let t_hydrate = Instant::now();
     let mut hits = Vec::with_capacity(ctx.size.min(candidates.len()));
     for cand in candidates.into_iter().skip(ctx.from).take(ctx.size) {

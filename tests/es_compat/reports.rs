@@ -236,14 +236,14 @@ async fn reports_e2e_intervals_aggs_highlight_and_delete_by_query() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cnt_alias["count"], 3);
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 
     // Reopen from disk and verify docs & alias survived!
     let (app2, engine2) = test_app(&tmp);
     let (status, cnt_reopen, _) = send_json(&app2, Method::GET, "/reports_live/_count", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cnt_reopen["count"], 3);
-    engine2.shutdown().await;
+    engine2.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -466,5 +466,5 @@ async fn es_compat_scroll_snapshot_date_aggs_multi_index_and_metrics() {
         "body={body}"
     );
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }

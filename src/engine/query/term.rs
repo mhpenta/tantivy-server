@@ -105,19 +105,19 @@ pub(super) fn compile_terms(
     Ok(apply_boost(q, boost))
 }
 
-pub(super) fn compile_ids(values: &[Value], schema: &CompiledSchema) -> Result<Box<dyn Query>> {
+pub(super) fn compile_ids(values: &[Value], schema: &CompiledSchema) -> Box<dyn Query> {
     let terms: Vec<Term> = values
         .iter()
         .filter_map(value_as_string)
         .map(|s| Term::from_field_text(schema.id_field, &s))
         .collect();
     if terms.is_empty() {
-        return Ok(Box::new(EmptyQuery));
+        return Box::new(EmptyQuery);
     }
-    Ok(Box::new(TermSetQuery::new(terms)))
+    Box::new(TermSetQuery::new(terms))
 }
 
-pub(super) fn compile_exists(field_name: &str, schema: &CompiledSchema) -> Result<Box<dyn Query>> {
+pub(super) fn compile_exists(field_name: &str, schema: &CompiledSchema) -> Box<dyn Query> {
     // The physical column records accepted values, including the empty
     // keyword, and excludes values dropped by ignore_above. Indexed keywords
     // have this column even when the mapping disables doc_values for sorting.
@@ -128,12 +128,12 @@ pub(super) fn compile_exists(field_name: &str, schema: &CompiledSchema) -> Resul
             .field_type()
             .is_fast()
         {
-            return Ok(Box::new(ExistsQuery::new(field_name.to_owned(), false)));
+            return Box::new(ExistsQuery::new(field_name.to_owned(), false));
         }
     }
     let path = match schema.field_spec(field_name) {
         Some(spec) if spec.indexed => spec.source_path.as_str(),
-        Some(_) => return Ok(Box::new(EmptyQuery)),
+        Some(_) => return Box::new(EmptyQuery),
         None if schema.dynamic_field.is_some() => field_name,
         None => {
             // Flattened objects have a path marker but no field of their own.
@@ -145,13 +145,13 @@ pub(super) fn compile_exists(field_name: &str, schema: &CompiledSchema) -> Resul
                 .next()
                 .is_some_and(|(key, _)| key.starts_with(&prefix))
             {
-                return Ok(Box::new(EmptyQuery));
+                return Box::new(EmptyQuery);
             }
             field_name
         }
     };
     let term = Term::from_field_text(schema.exists_field, path);
-    Ok(Box::new(TermQuery::new(term, IndexRecordOption::Basic)))
+    Box::new(TermQuery::new(term, IndexRecordOption::Basic))
 }
 
 pub(super) fn compile_pattern(

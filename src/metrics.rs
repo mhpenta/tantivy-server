@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
-use crate::engine::index::IndexInfo;
+use crate::engine::{IndexInfo, IndexSelection};
 
 const HTTP_BUCKETS: [f64; 11] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
@@ -147,11 +147,11 @@ impl Metrics {
         }
     }
 
-    pub fn record_search(&self, indexes: &[String]) {
+    pub fn record_search(&self, indexes: IndexSelection<'_>) {
         match indexes {
-            [] => increment(&mut self.inner.lock().searches, "_all"),
-            [index] => increment(&mut self.inner.lock().searches, index),
-            indexes => {
+            IndexSelection::All => increment(&mut self.inner.lock().searches, "_all"),
+            IndexSelection::One(index) => increment(&mut self.inner.lock().searches, index),
+            IndexSelection::Names(indexes) => {
                 let unique: HashSet<_> = indexes.iter().map(String::as_str).collect();
                 let mut g = self.inner.lock();
                 for index in unique {
@@ -323,7 +323,7 @@ fn esc(s: &str) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::Metrics;
+    use super::{IndexSelection, Metrics};
     use std::time::Duration;
 
     #[test]
@@ -375,10 +375,14 @@ mod tests {
         let metrics = Metrics::new();
         let docs = ["docs".to_owned()];
         for _ in 0..2 {
-            metrics.record_search(&[]);
-            metrics.record_search(&docs);
+            metrics.record_search(IndexSelection::All);
+            metrics.record_search(IndexSelection::Names(&docs));
         }
-        metrics.record_search(&["docs".into(), "logs".into(), "docs".into()]);
+        metrics.record_search(IndexSelection::Names(&[
+            "docs".into(),
+            "logs".into(),
+            "docs".into(),
+        ]));
 
         let output = metrics.render_prometheus(&[], 0);
         let counters: Vec<_> = output

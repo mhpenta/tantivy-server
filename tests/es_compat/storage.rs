@@ -95,7 +95,7 @@ async fn index_sort_setting_persists_across_reopen_and_matches_unsorted_results(
             .await;
             assert_eq!(st, StatusCode::OK);
         }
-        engine.shutdown().await;
+        engine.shutdown().await.unwrap();
     }
 
     // Reopen from disk and verify sort_by_field persisted and results match unsorted index.
@@ -161,7 +161,7 @@ async fn index_sort_setting_persists_across_reopen_and_matches_unsorted_results(
         assert_eq!(dates(&r_sorted), dates(&r_unsorted), "mismatch for {query}");
     }
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -316,7 +316,7 @@ async fn forcemerge_disk_usage_and_stats_track_segments_and_deletes() {
 
     // FastFieldWarmer should have pre-warmed the merged segment with 0 misses on immediate sort.
     let managed = engine.get_index("filings").await.unwrap();
-    let (_, misses_before, _) = managed.fast_field_cache_stats().await.unwrap();
+    let cache_before = managed.fast_field_cache_stats().await.unwrap();
     let (st, search, _) = send_json(
         &app,
         Method::POST,
@@ -331,11 +331,11 @@ async fn forcemerge_disk_usage_and_stats_track_segments_and_deletes() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(search["hits"]["total"]["value"], 13);
     assert_eq!(search["hits"]["hits"].as_array().unwrap().len(), 5);
-    let (hits_after, misses_after, _) = managed.fast_field_cache_stats().await.unwrap();
-    assert_eq!(misses_after, misses_before);
-    assert!(hits_after > 0);
+    let cache_after = managed.fast_field_cache_stats().await.unwrap();
+    assert_eq!(cache_after.misses, cache_before.misses);
+    assert!(cache_after.hits > 0);
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -369,7 +369,7 @@ async fn forcemerge_with_a_segment_cap_also_expunges_large_segments() {
     assert_eq!(primaries["segments"]["count"], 2);
     assert_eq!(primaries["docs"]["count"], 12);
     assert_eq!(primaries["docs"]["deleted"], 0);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -400,5 +400,5 @@ async fn forcemerge_rechecks_segments_during_background_compaction() {
     assert_eq!(stats["_all"]["primaries"]["docs"]["count"], 8);
     let count = request_ok(&app, Method::GET, "/docs/_count", None).await;
     assert_eq!(count["count"], 8);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }

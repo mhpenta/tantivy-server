@@ -62,7 +62,7 @@ async fn highlighting_prefers_rare_terms_per_index_without_changing_hit_scores()
         }
     }
     assert_eq!(original["hits"], two["hits"]);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -97,7 +97,7 @@ async fn count_honors_url_query_and_search_precedence() {
     let body = json!({"query":{"match_none":{}}});
     let count = request_ok(&app, Method::POST, "/docs/_count", Some(body)).await;
     assert_eq!(count["count"], 0);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -140,7 +140,7 @@ async fn post_filter_limits_hits_and_totals_without_changing_scores_or_aggregati
             }
         }
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -173,7 +173,7 @@ async fn post_filter_applies_before_scrolling_and_collapse() {
     let collapsed = request_ok(&app, Method::POST, "/v1/search", Some(body)).await;
     assert_eq!(collapsed["total"], 2);
     assert_eq!(collapsed["hits"][0]["id"], "b");
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -198,7 +198,7 @@ async fn post_filter_preserves_internal_scoring_and_reports_errors() {
         let (status, err, _) = send_json(&app, Method::POST, "/docs/_search", Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -229,7 +229,7 @@ async fn source_filters_project_objects_and_arrays_with_and_without_highlighting
             }
         }
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -335,7 +335,7 @@ async fn collapse_keeps_raw_counts_and_only_expands_the_winning_documents() {
     let missing = request_ok(&app, Method::POST, "/evidence/_search", Some(request)).await;
     assert_eq!(missing["hits"]["hits"][0]["_id"], "none");
     assert!(missing["hits"]["hits"][0].get("fields").is_none());
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -445,7 +445,7 @@ async fn nested_intervals_preserve_child_boundaries_and_filters() {
             send_json(&app, Method::POST, "/passages/_search", Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -461,7 +461,7 @@ async fn match_all_range_threshold_is_unchanged_by_an_absent_exclusion() {
     let excluded = request_ok(&app, Method::POST, "/docs/_search", Some(body)).await;
     assert_eq!(plain["hits"]["total"]["value"], 0);
     assert_eq!(plain["hits"], excluded["hits"]);
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -484,7 +484,7 @@ async fn invalid_bool_boosts_are_rejected_with_and_without_pruning() {
                 .contains("bool.boost"));
         }
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -536,7 +536,7 @@ async fn search_and_scroll_preserve_null_scores_omitted_fields_and_sort_keys() {
             json!({"total":{"value":2, "relation":"eq"}, "max_score":null, "hits":[hits[i]]})
         );
     }
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -647,7 +647,7 @@ async fn es_compat_collapse_inner_hits_sort_missing_and_track_scores() {
         .unwrap()
         .contains("<em>supply</em>"));
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -778,5 +778,5 @@ async fn doc_scoped_fast_field_sort_and_explicit_score_sort_parity() {
         .collect();
     assert_eq!(after_idxs, vec![300, 400]);
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }

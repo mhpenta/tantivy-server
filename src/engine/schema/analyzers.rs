@@ -44,7 +44,7 @@ fn analysis_section(settings: Option<&Value>) -> Option<&Value> {
 
 pub(in crate::engine) fn extract_lowercase_normalizers(
     settings: Option<&Value>,
-) -> Result<HashSet<String>> {
+) -> HashSet<String> {
     let mut names = HashSet::new();
     names.insert("lowercase".to_string());
 
@@ -52,20 +52,24 @@ pub(in crate::engine) fn extract_lowercase_normalizers(
         .and_then(|a| a.get("normalizer"))
         .and_then(|n| n.as_object())
     else {
-        return Ok(names);
+        return names;
     };
 
     for (name, def) in normalizers {
-        let filters = def
+        if def
             .get("filter")
             .and_then(|f| f.as_array())
-            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect::<Vec<&str>>())
-            .unwrap_or_default();
-        if filters.iter().any(|f| f.eq_ignore_ascii_case("lowercase")) {
+            .is_some_and(|filters| {
+                filters
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|f| f.eq_ignore_ascii_case("lowercase"))
+            })
+        {
             names.insert(name.clone());
         }
     }
-    Ok(names)
+    names
 }
 
 pub(in crate::engine) fn extract_custom_analyzers(
