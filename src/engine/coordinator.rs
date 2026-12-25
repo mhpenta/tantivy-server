@@ -6,7 +6,7 @@ use super::{
     index,
     result::SearchResult,
     search::{self, cmp_sort_keys, SortSpec},
-    Engine, IndexSelection, ScrollSelection, SearchRequest, SearchResponse,
+    Engine, IndexSelection, ScrollAccess, ScrollSelection, SearchRequest, SearchResponse,
 };
 use crate::error::{AppError, Result};
 
@@ -24,7 +24,17 @@ impl Engine {
         scroll_id: &str,
         ttl: Option<Duration>,
     ) -> Result<SearchResponse> {
-        self.scrolls.continue_scroll(scroll_id, ttl).await
+        self.scroll_page_as(scroll_id, ttl, ScrollAccess::Unrestricted)
+            .await
+    }
+
+    pub(crate) async fn scroll_page_as(
+        &self,
+        scroll_id: &str,
+        ttl: Option<Duration>,
+        access: ScrollAccess,
+    ) -> Result<SearchResponse> {
+        self.scrolls.continue_scroll(scroll_id, ttl, access).await
     }
 
     /// Release the selected scrolls and return the number removed.
@@ -32,7 +42,15 @@ impl Engine {
     /// [`ScrollSelection::Ids`] returns [`AppError::ScrollNotFound`] if no IDs
     /// match. [`ScrollSelection::All`] succeeds even when there are no scrolls.
     pub fn clear_scroll(&self, selection: ScrollSelection<'_>) -> Result<usize> {
-        self.scrolls.clear(selection)
+        self.clear_scroll_as(selection, ScrollAccess::Unrestricted)
+    }
+
+    pub(crate) fn clear_scroll_as(
+        &self,
+        selection: ScrollSelection<'_>,
+        access: ScrollAccess,
+    ) -> Result<usize> {
+        self.scrolls.clear(selection, access)
     }
 
     pub async fn search(
@@ -40,9 +58,19 @@ impl Engine {
         selection: IndexSelection<'_>,
         request: SearchRequest,
     ) -> Result<SearchResponse> {
+        self.search_as(selection, request, ScrollAccess::Unrestricted)
+            .await
+    }
+
+    pub(crate) async fn search_as(
+        &self,
+        selection: IndexSelection<'_>,
+        request: SearchRequest,
+        access: ScrollAccess,
+    ) -> Result<SearchResponse> {
         request.validate()?;
         let timeout = request.timeout;
-        let search = self.execute_search(selection, request);
+        let search = self.execute_search(selection, request, access);
         match timeout {
             Some(duration) => tokio::time::timeout(duration, search)
                 .await
@@ -55,6 +83,7 @@ impl Engine {
         &self,
         selection: IndexSelection<'_>,
         request: SearchRequest,
+        access: ScrollAccess,
     ) -> Result<SearchResponse> {
         let started = Instant::now();
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -73,7 +102,10 @@ impl Engine {
             for handle in handles {
                 readers.push(handle.pin_for_scroll().await?);
             }
-            return self.scrolls.start(readers, request, now_ms, ttl).await;
+            return self
+                .scrolls
+                .start(readers, request, now_ms, ttl, access)
+                .await;
         }
 
         let mut shards = Vec::with_capacity(handles.len());

@@ -51,19 +51,30 @@ pub(crate) fn render_inner_hits(
     groups
         .into_iter()
         .map(|(name, group)| {
-            let mut page = json!({
-                "hits": {
-                    "total": {"value": group.total, "relation": "eq"},
-                    "max_score": group.max_score
-                }
-            });
-            page["hits"]["hits"] = hits_json(group.hits);
-            (name, page)
+            (
+                name,
+                render_hit_group(group.total, group.max_score, group.hits),
+            )
         })
         .collect()
 }
 
-fn hits_json(hits: Vec<SearchHit>) -> Value {
+pub(super) fn render_hit_group(
+    total: u64,
+    max_score: Option<f64>,
+    hits: impl IntoIterator<Item = SearchHit>,
+) -> Value {
+    let mut page = json!({
+        "hits": {
+            "total": {"value": total, "relation": "eq"},
+            "max_score": max_score
+        }
+    });
+    page["hits"]["hits"] = hits_json(hits);
+    page
+}
+
+fn hits_json(hits: impl IntoIterator<Item = SearchHit>) -> Value {
     Value::Array(hits.into_iter().map(SearchHit::into_es_json).collect())
 }
 

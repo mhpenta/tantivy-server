@@ -334,8 +334,7 @@ impl BackupManager {
             let name = snapshot_name.to_string();
             self.operations.spawn(async move {
                 let result =
-                    Self::restore_snapshot_inner(&engine, &temp_dir, store, layout, &name, req)
-                        .await;
+                    Self::restore_snapshot_inner(engine, temp_dir, store, layout, &name, req).await;
                 if let Err(ref e) = result {
                     tracing::error!(snapshot = %name, error = %e, "snapshot restore failed");
                 }
@@ -346,8 +345,8 @@ impl BackupManager {
     }
 
     async fn restore_snapshot_inner(
-        engine: &Engine,
-        temp_dir: &str,
+        engine: Arc<Engine>,
+        temp_dir: String,
         store: BackupStore,
         layout: StoreLayout,
         snapshot_name: &str,
@@ -386,16 +385,17 @@ impl BackupManager {
         let started = Instant::now();
         tracing::info!(snapshot = %snapshot_name, indexes = selected.len(), "snapshot restore started");
 
-        let mut staged = Vec::with_capacity(selected.len());
-        for item in selected {
-            let base = temp_dir.to_owned();
-            let store_dl = store.clone();
-            let temp_root = crate::blocking(move || {
-                let temp_root = Self::make_temp_dir(&base, "tantivy-restore-")?;
+        // If any download or validation fails, all previously staged TempDirs
+        // are removed on this worker before it returns the error.
+        let staging = Arc::clone(&engine);
+        let staged = crate::blocking(move || {
+            let mut staged = Vec::with_capacity(selected.len());
+            for item in selected {
+                let temp_root = Self::make_temp_dir(&temp_dir, "tantivy-restore-")?;
                 for f in &item.files {
                     validate_rel_path(&f.rel_path)?;
                     let dst = temp_root.path().join(&f.rel_path);
-                    store_dl.copy_to_file(&f.object_path, &dst)?;
+                    store.copy_to_file(&f.object_path, &dst)?;
                     let (actual_size, actual_sha) = sha256_file(&dst)?;
                     if actual_size != f.size {
                         return Err(AppError::Internal(format!(
@@ -410,11 +410,11 @@ impl BackupManager {
                         )));
                     }
                 }
-                Ok(temp_root)
-            })
-            .await?;
-            staged.push(engine.stage_restore(&item.name, temp_root).await?);
-        }
+                staged.push(staging.stage_restore_blocking(item.name, temp_root.path())?);
+            }
+            Ok(staged)
+        })
+        .await?;
         engine.restore_staged(staged).await?;
 
         tracing::info!(
@@ -872,7 +872,7 @@ fn validate_manifest(layout: &StoreLayout, name: &str, manifest: &SnapshotManife
     }
     let mut seen_idx = HashSet::new();
     for item in &manifest.indexes {
-        if !seen_idx.insert(item.name.clone()) || item.name.is_empty() || item.files.is_empty() {
+        if !seen_idx.insert(item.name.as_str()) || item.name.is_empty() || item.files.is_empty() {
             return Err(AppError::Internal(format!(
                 "invalid manifest index entry '{}'",
                 item.name
@@ -880,7 +880,7 @@ fn validate_manifest(layout: &StoreLayout, name: &str, manifest: &SnapshotManife
         }
         let mut seen_rel = HashSet::new();
         for f in &item.files {
-            if !seen_rel.insert(f.rel_path.clone()) {
+            if !seen_rel.insert(f.rel_path.as_str()) {
                 return Err(AppError::Internal(format!(
                     "duplicate manifest file '{}'",
                     f.rel_path

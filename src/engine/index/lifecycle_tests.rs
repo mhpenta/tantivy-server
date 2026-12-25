@@ -48,6 +48,37 @@ async fn setup() -> (tempfile::TempDir, Arc<Engine>, Arc<BackupManager>) {
 }
 
 #[tokio::test]
+#[cfg(unix)]
+async fn catalog_and_disk_size_skip_symlinks() -> crate::error::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let (dir, engine, _) = setup().await;
+    let idx = engine.get_index("idx").await?;
+    let before = engine.close_index("idx").await?.disk_size_bytes;
+    let other = dir.path().join("other");
+    fs::create_dir(&other)?;
+    fs::write(other.join("data"), [0; 1024])?;
+    symlink(&other, idx.dir.join("link"))?;
+    symlink(&idx.dir, idx.dir.join("loop"))?;
+    assert_eq!(idx.info().await.disk_size_bytes, before);
+    engine.shutdown().await?;
+
+    // The live directory is reachable only through a symlink at startup.
+    let root = dir.path().join("second");
+    fs::create_dir(&root)?;
+    symlink(&idx.dir, root.join("idx"))?;
+    let reopened = Engine::open(
+        DataConfig {
+            dir: root,
+            ..Default::default()
+        },
+        Default::default(),
+    )?;
+    assert!(!reopened.index_exists(IndexSelection::One("idx")).await);
+    reopened.shutdown().await
+}
+
+#[tokio::test]
 async fn snapshot_selection_pins_only_requested_indexes() -> crate::error::Result<()> {
     let (dir, engine, _) = setup().await;
     engine.create_index("other", Default::default()).await?;
@@ -694,4 +725,59 @@ async fn abandoned_pause_reopens_writer_and_deleted_handles_stay_retired() {
         Err(AppError::IndexNotFound(_))
     ));
     engine.shutdown().await.unwrap();
+}
+
+#[test]
+fn cancelled_pause_keeps_the_lock_until_the_blocking_worker_reopens() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (_dir, engine, _) = setup().await;
+            let idx = engine.get_index("idx").await.unwrap();
+            let paused = idx.pause().await.unwrap();
+            // Occupy the only blocking worker. Dropping the request must
+            // return immediately without reopening or releasing the lock.
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv_timeout(LIMIT).unwrap();
+            });
+            ready.await.unwrap();
+            drop(paused);
+            assert!(idx.state.try_read().is_err());
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            assert!(timeout(LIMIT, idx.is_open()).await.unwrap());
+            engine.shutdown().await.unwrap();
+        });
+}
+
+#[tokio::test]
+async fn failed_reopen_reports_both_errors_and_allows_recovery() -> crate::error::Result<()> {
+    let (dir, engine, _) = setup().await;
+    let idx = engine.get_index("idx").await?;
+    let paused = idx.pause().await?;
+    let offline = dir.path().join("offline");
+    fs::rename(&idx.dir, &offline)?;
+    let error = tokio::task::spawn_blocking(move || {
+        paused.rollback_blocking(AppError::Conflict("swap failed".into()))
+    })
+    .await?;
+    fs::rename(offline, &idx.dir)?;
+    assert!(
+        matches!(error, AppError::Internal(msg) if msg.contains("swap failed")
+        && msg.contains("failed to reopen index 'idx'"))
+    );
+    assert!(!idx.is_open().await);
+    assert!(!load_metadata(&idx.dir)?.closed);
+    engine.close_index("idx").await?;
+    assert!(load_metadata(&idx.dir)?.closed);
+    idx.ensure_open().await?;
+    assert!(idx.is_open().await);
+    assert!(!load_metadata(&idx.dir)?.closed);
+    engine.shutdown().await
 }

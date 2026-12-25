@@ -1,5 +1,5 @@
 use axum::extract::{Path, Query, State};
-use axum::Json;
+use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -9,7 +9,9 @@ use response::EsSearchResponse;
 
 use super::json::{DefaultJson, QueryValue, SearchBody};
 use crate::api::{index_selection, split_index_names, SharedState};
-use crate::engine::{schema::parse_es_duration, IndexSelection, ScrollSelection, SearchRequest};
+use crate::engine::{
+    schema::parse_es_duration, IndexSelection, ScrollAccess, ScrollSelection, SearchRequest,
+};
 use crate::error::{AppError, Result};
 
 #[derive(Debug, Deserialize, Default)]
@@ -34,17 +36,22 @@ pub struct ScrollBody {
 
 pub async fn search_all(
     State(state): State<SharedState>,
+    Extension(access): Extension<ScrollAccess>,
     Query(params): Query<SearchQueryParams>,
     DefaultJson(SearchBody(body)): DefaultJson<SearchBody>,
 ) -> Result<Json<EsSearchResponse>> {
     let req = merge_search_body(params, body)?;
-    let resp = state.engine.search(IndexSelection::All, req).await?;
+    let resp = state
+        .engine
+        .search_as(IndexSelection::All, req, access)
+        .await?;
     state.metrics.record_search(IndexSelection::All);
     Ok(Json(resp.into()))
 }
 
 pub async fn search_index(
     State(state): State<SharedState>,
+    Extension(access): Extension<ScrollAccess>,
     Path(index): Path<String>,
     Query(params): Query<SearchQueryParams>,
     DefaultJson(SearchBody(body)): DefaultJson<SearchBody>,
@@ -52,7 +59,7 @@ pub async fn search_index(
     let names = split_index_names(&index)?;
     let req = merge_search_body(params, body)?;
     let selection = index_selection(&names);
-    let resp = state.engine.search(selection, req).await?;
+    let resp = state.engine.search_as(selection, req, access).await?;
     state.metrics.record_search(selection);
     Ok(Json(resp.into()))
 }
@@ -65,6 +72,7 @@ pub(super) struct ScrollQueryParams {
 
 pub async fn continue_scroll(
     State(state): State<SharedState>,
+    Extension(access): Extension<ScrollAccess>,
     Query(params): Query<ScrollQueryParams>,
     DefaultJson(body): DefaultJson<ScrollBody>,
 ) -> Result<Json<EsSearchResponse>> {
@@ -81,7 +89,7 @@ pub async fn continue_scroll(
         .map(parse_es_duration)
         .transpose()?
         .or(ttl);
-    let resp = state.engine.scroll_page(id, ttl).await?;
+    let resp = state.engine.scroll_page_as(id, ttl, access).await?;
     state.metrics.record_search(IndexSelection::All);
     Ok(Json(resp.into()))
 }
@@ -101,21 +109,24 @@ pub(super) struct ClearScroll {
 
 pub async fn clear_scroll(
     State(state): State<SharedState>,
+    Extension(access): Extension<ScrollAccess>,
     DefaultJson(body): DefaultJson<ClearScroll>,
 ) -> Result<Json<Value>> {
-    clear_scroll_inner(&state, None, body)
+    clear_scroll_inner(&state, access, None, body)
 }
 
 pub async fn clear_scroll_by_id(
     State(state): State<SharedState>,
+    Extension(access): Extension<ScrollAccess>,
     Path(scroll_id): Path<String>,
     DefaultJson(body): DefaultJson<ClearScroll>,
 ) -> Result<Json<Value>> {
-    clear_scroll_inner(&state, Some(&scroll_id), body)
+    clear_scroll_inner(&state, access, Some(&scroll_id), body)
 }
 
 fn clear_scroll_inner(
     state: &SharedState,
+    access: ScrollAccess,
     path: Option<&str>,
     body: ClearScroll,
 ) -> Result<Json<Value>> {
@@ -149,7 +160,7 @@ fn clear_scroll_inner(
     } else {
         ScrollSelection::Ids(&ids)
     };
-    let freed = state.engine.clear_scroll(selection)?;
+    let freed = state.engine.clear_scroll_as(selection, access)?;
     Ok(Json(json!({"succeeded": true, "num_freed": freed})))
 }
 

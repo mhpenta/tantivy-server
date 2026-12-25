@@ -39,6 +39,7 @@ pub use index::{
 pub use request::{SearchRequest, TrackTotalHits};
 pub use result::{SearchResponse, TotalHits};
 pub use routing::{BulkRequest, IndexSelection};
+pub(crate) use scroll::ScrollAccess;
 pub use scroll::ScrollSelection;
 pub use search::{CollapseKey, CollapsedField, InnerHits, SearchHit, SortValue, SourceFilter};
 pub use writer::{ForceMergeOptions, RefreshPolicy};
@@ -110,8 +111,13 @@ impl Engine {
     pub async fn health(&self) -> HealthReport {
         let mut issues = Vec::new();
         if let Some(required) = &self.data_cfg.required_file {
-            if !tokio::fs::try_exists(required).await.unwrap_or(false) {
-                issues.push(format!("required_file missing: {}", required.display()));
+            match tokio::fs::try_exists(required).await {
+                Ok(true) => {}
+                Ok(false) => issues.push(format!("required_file missing: {}", required.display())),
+                Err(error) => issues.push(format!(
+                    "failed to check required_file {}: {error}",
+                    required.display()
+                )),
             }
         }
 

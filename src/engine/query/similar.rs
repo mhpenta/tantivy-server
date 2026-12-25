@@ -13,13 +13,13 @@ use crate::error::{AppError, Result};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Options {
+struct Options<'a> {
     fields: Vec<String>,
     like: Value,
     #[serde(default)]
     unlike: Option<Value>,
-    #[serde(default)]
-    stop_words: Vec<String>,
+    #[serde(default, borrow)]
+    stop_words: Vec<&'a str>,
     min_term_freq: Option<u64>,
     min_doc_freq: Option<u64>,
     max_doc_freq: Option<u64>,
@@ -75,7 +75,7 @@ pub(super) fn compile(raw: &Value, ctx: CompileContext<'_>) -> Result<Box<dyn Qu
         .unwrap_or_default();
     if opts.stop_words.len() > 1024
         || like.iter().chain(&unlike).map(|s| s.len()).sum::<usize>()
-            + opts.stop_words.iter().map(String::len).sum::<usize>()
+            + opts.stop_words.iter().map(|word| word.len()).sum::<usize>()
             > 65_536
     {
         return Err(AppError::Invalid(
@@ -91,6 +91,7 @@ pub(super) fn compile(raw: &Value, ctx: CompileContext<'_>) -> Result<Box<dyn Qu
         .minimum_should_match
         .unwrap_or_else(|| Value::String("30%".into()));
     parse_min_should_match(Some(&minimum), limit, false)?;
+    let stop_words: HashSet<_> = opts.stop_words.into_iter().collect();
     let mut terms = BTreeMap::new();
     for field in &opts.fields {
         let spec = ctx
@@ -107,9 +108,9 @@ pub(super) fn compile(raw: &Value, ctx: CompileContext<'_>) -> Result<Box<dyn Qu
             .field_handle(field)
             .ok_or_else(|| AppError::Invalid(format!("missing field '{field}'")))?;
         let analyzer = spec.analyzer.unwrap_or_default().as_str();
-        let mut ignore: HashSet<_> = opts.stop_words.iter().cloned().collect();
+        let mut unlike_terms = HashSet::new();
         for passage in &unlike {
-            ignore.extend(
+            unlike_terms.extend(
                 analyze_terms(ctx.index, analyzer, passage)
                     .into_iter()
                     .map(|(_, t)| t),
@@ -118,7 +119,11 @@ pub(super) fn compile(raw: &Value, ctx: CompileContext<'_>) -> Result<Box<dyn Qu
         for passage in &like {
             for (_, word) in analyze_terms(ctx.index, analyzer, passage) {
                 let len = word.chars().count();
-                if ignore.contains(&word) || len < min_len || (max_len != 0 && len > max_len) {
+                if stop_words.contains(word.as_str())
+                    || unlike_terms.contains(&word)
+                    || len < min_len
+                    || (max_len != 0 && len > max_len)
+                {
                     continue;
                 }
                 *terms

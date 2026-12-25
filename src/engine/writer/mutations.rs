@@ -78,6 +78,15 @@ impl PreparedAction {
             Self::Update { id, .. } => (Operation::Update, id),
         }
     }
+
+    pub(in crate::engine) fn into_identity(self) -> (Operation, String) {
+        match self {
+            Self::Index { id, .. } => (Operation::Index, id),
+            Self::Create { id, .. } => (Operation::Create, id),
+            Self::Delete { id } => (Operation::Delete, id),
+            Self::Update { id, .. } => (Operation::Update, id),
+        }
+    }
 }
 
 /// Per-segment `_id` inverted-index reader with lexicographic `[min_id, max_id]`
@@ -217,11 +226,11 @@ impl PendingDocuments {
         match action {
             PreparedAction::Index { id, auto_id, built } => {
                 if auto_id {
-                    return self.upsert_prepared(writer, Operation::Index, id, None, built, false);
+                    return self.upsert_prepared(writer, Operation::Index, id, None, built);
                 }
                 let term = Term::from_field_text(schema.id_field, &id);
-                let existed = self.exists(lookup, &id, &term)?;
-                self.upsert_prepared(writer, Operation::Index, id, Some(term), built, existed)
+                let replacement = self.exists(lookup, &id, &term)?.then_some(term);
+                self.upsert_prepared(writer, Operation::Index, id, replacement, built)
             }
             PreparedAction::Create { id, auto_id, built } => {
                 if !auto_id {
@@ -231,7 +240,7 @@ impl PendingDocuments {
                         return Ok(MutationResult::rejected(Operation::Create, id, error));
                     }
                 }
-                self.upsert_prepared(writer, Operation::Create, id, None, built, false)
+                self.upsert_prepared(writer, Operation::Create, id, None, built)
             }
             PreparedAction::Delete { id } => {
                 let term = Term::from_field_text(schema.id_field, &id);
@@ -255,7 +264,7 @@ impl PendingDocuments {
                         return Ok(MutationResult::rejected(Operation::Update, id, error));
                     }
                     let built = schema.build_document_with_source(&id, &doc);
-                    return self.upsert_prepared(writer, Operation::Update, id, None, built, false);
+                    return self.upsert_prepared(writer, Operation::Update, id, None, built);
                 };
                 let (Some(base), Value::Object(changes)) = (source.as_object_mut(), doc) else {
                     return Ok(MutationResult::rejected(
@@ -267,7 +276,7 @@ impl PendingDocuments {
                 merge_update(base, changes);
                 let built = schema.build_document_with_source(&id, &source);
                 let term = Term::from_field_text(schema.id_field, &id);
-                self.upsert_prepared(writer, Operation::Update, id, Some(term), built, true)
+                self.upsert_prepared(writer, Operation::Update, id, Some(term), built)
             }
         }
     }
@@ -277,29 +286,25 @@ impl PendingDocuments {
         writer: &IndexWriter,
         kind: Operation,
         id: String,
-        term: Option<Term>,
+        replacement: Option<Term>,
         built: Result<(TantivyDocument, Bytes)>,
-        existed: bool,
     ) -> Result<MutationResult> {
         let (doc, raw) = match built {
             Ok(pair) => pair,
             Err(err) => return Ok(MutationResult::rejected(kind, id, err)),
         };
-        if existed {
-            if let Some(term) = term {
-                writer.delete_term(term);
-            }
-        }
+        let outcome = if let Some(term) = replacement {
+            writer.delete_term(term);
+            Outcome::Updated
+        } else {
+            Outcome::Created
+        };
         writer.add_document(doc)?;
         self.sources.insert(id.clone(), Some(raw));
         Ok(MutationResult {
             kind,
             id,
-            outcome: Ok(if existed {
-                Outcome::Updated
-            } else {
-                Outcome::Created
-            }),
+            outcome: Ok(outcome),
         })
     }
 }

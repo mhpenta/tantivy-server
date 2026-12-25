@@ -145,16 +145,9 @@ pub(super) fn compile(
             if name == "match_phrase" {
                 priority = Priority::PhraseOrConjunction;
             }
-            compile_phrase_field(field, options, schema, index, mode, hl)?
+            compile_phrase_field(field, options, ctx, mode, hl)?
         }
-        "multi_match" => compile_multi_match(
-            MultiMatchOptions::try_from(value)?,
-            ctx.now_ms,
-            schema,
-            index,
-            mode,
-            hl,
-        )?,
+        "multi_match" => compile_multi_match(MultiMatchOptions::try_from(value)?, ctx, mode, hl)?,
         "intervals" => {
             priority = Priority::PhraseOrConjunction;
             IntervalOptions::try_from(value)?.compile(mode, hl, ctx)?

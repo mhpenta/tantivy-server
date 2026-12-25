@@ -11,7 +11,8 @@ A single-binary, single-node search server written in Rust on top of [Tantivy](h
 - **Results & pagination:** Multi-field sorting with pre-sorted top-K early termination, `from`/`size`, `search_after`, `scroll`, field `collapse` with `inner_hits`, `_source` filtering, and rarity-weighted passage highlighting.
 - **Aggregations:** `terms`, `cardinality`, `histogram`, DST-aware `date_histogram`, `range`, `date_range`, `filter`, `filters`, `composite`, `significant_text`, `top_hits`, and numeric metrics (`min`, `max`, `avg`, `sum`, `stats`, `value_count`).
 - **Diagnostics:** `_field_caps`, `_analyze` (mapped pipelines and UTF-16 offsets), and `_validate/query`.
-- **Operations:** API key and Bearer auth, CORS, gzip, scheduled snapshots and staged restore (local, GCS, S3), liveness/readiness probes (`/_live`, `/_ready`), and Prometheus metrics (`/_metrics`).
+- **Access and transport** include read-only and administrative keys, global request limits, CORS, gzip, and HTTPS with supplied certificates or automatic Let's Encrypt renewal.
+- **Operations** include scheduled snapshots and staged restore (local, GCS, S3), liveness/readiness probes (`/_live`, `/_ready`), and Prometheus metrics (`/_metrics`).
 
 For API details, query semantics, and limits, see [docs/architecture.md](docs/architecture.md).
 
@@ -56,22 +57,74 @@ Define mappings for fields you want to search or aggregate by value. Unmapped fi
 | `TANTIVY_SERVER_CONFIG` | Config file path (when `--config` is omitted) |
 | `TANTIVY_SERVER_HOST`, `TANTIVY_SERVER_PORT` | `server.host`, `server.port` |
 | `TANTIVY_SERVER_REQUEST_TIMEOUT_SECS` | `server.request_timeout_secs` |
+| `TANTIVY_SERVER_REQUESTS_PER_SECOND`, `TANTIVY_SERVER_MAX_CONCURRENT_REQUESTS` | `server.requests_per_second`, `server.max_concurrent_requests` |
+| `TANTIVY_SERVER_TLS_MODE` | `tls.mode` (`off`, `manual`, `acme`) |
+| `TANTIVY_SERVER_TLS_CERT_PATH`, `TANTIVY_SERVER_TLS_KEY_PATH`, `TANTIVY_SERVER_TLS_RELOAD_INTERVAL_SECS` | Manual HTTPS certificate chain, private key and reload interval |
+| `TANTIVY_SERVER_TLS_DOMAIN`, `TANTIVY_SERVER_TLS_EMAIL`, `TANTIVY_SERVER_TLS_CACHE_DIR`, `TANTIVY_SERVER_TLS_STAGING` | ACME domain, contact, persistent cache and staging flag |
 | `TANTIVY_SERVER_DATA_DIR`, `TANTIVY_SERVER_DATA_REQUIRED_FILE` | `data.dir`, `data.required_file` |
 | `TANTIVY_SERVER_AUTH_ENABLED`, `TANTIVY_SERVER_AUTH_API_KEYS` | `auth.enabled`, `auth.api_keys` (comma-separated) |
+| `TANTIVY_SERVER_AUTH_READ_ONLY_API_KEYS` | `auth.read_only_api_keys` (comma-separated) |
 | `TANTIVY_SERVER_WRITER_HEAP_MB`, `TANTIVY_SERVER_WRITER_NUM_THREADS`, `TANTIVY_SERVER_WRITER_COMMIT_INTERVAL_MS` | `writer.*` |
 | `TANTIVY_SERVER_LOGGING_LEVEL`, `TANTIVY_SERVER_LOGGING_FORMAT` | `logging.level`, `logging.format` |
 
-### Exposing the Server
+### API keys
 
-The server binds to `127.0.0.1` with authentication disabled by default and logs a warning if bound to a non-loopback address without auth. Before accepting remote traffic, enable authentication and place the server behind a TLS-terminating reverse proxy:
+The default listener is plain HTTP on `127.0.0.1:9200` with authentication disabled. **Enable authentication before allowing remote access**, including through a proxy. HTTPS alone gives every reachable client full access if authentication is disabled.
 
-```bash
-export TANTIVY_SERVER_AUTH_ENABLED=true
-export TANTIVY_SERVER_AUTH_API_KEYS="$(openssl rand -hex 32)"
-TANTIVY_SERVER_HOST=0.0.0.0 ./target/release/tantivy-server --config config.yaml
+Set `auth.enabled: true` and supply at least one key across the two lists. Generate each key separately with `openssl rand -hex 32` and store it in a secret manager. Both roles accept `Authorization: Bearer <key>` and `Authorization: ApiKey <key>`.
+
+| Setting | Permissions |
+|---|---|
+| `auth.api_keys` (also accepts `admin_api_keys` in YAML) | Full administrative access. Existing keys retain their permissions. |
+| `auth.read_only_api_keys` | Search, multi-search, scrolls, counts, diagnostics, document reads, index and alias metadata, health, stats and metrics across **all indexes**. |
+
+The server rejects a key assigned to both roles. It returns `401` for invalid or missing credentials and `403` for insufficient permissions. Writes, index administration, snapshots and `_disk_usage` require an administrator. Even a GET to `_disk_usage` can request a flush.
+
+A read-only key can continue or clear only the scrolls it created. Pass specific IDs to `DELETE /_search/scroll` in the body or to `DELETE /_search/scroll/{scroll_id}` in the path. A request containing another key’s scroll fails with `403` before any IDs are cleared. Administrators can manage all scrolls and clear `_all`. Close scrolls promptly to release the shared capacity of 64 active contexts.
+
+Keep keys out of public client code. For cross-origin browser requests, configure exact origins in `cors.allowed_origins`.
+
+### HTTP and HTTPS
+
+Choose `tls.mode` in YAML or set `TANTIVY_SERVER_TLS_MODE`. Environment variables override YAML before validation. Switching modes discards the previous mode’s YAML settings. Environment variables for a different TLS mode cause a startup error. Each mode uses the same `server.host`, `server.port`, API routes and access controls.
+
+**Plain HTTP** is the default (`tls: {mode: off}`). Use it locally, through an SSH tunnel, or behind a TLS proxy. With a same-host proxy keep the backend on loopback and forward to `127.0.0.1:9200`.
+
+**Supplied certificates** use a PEM chain (leaf first) and matching unencrypted PEM private key. Invalid or missing files prevent startup. The server checks both files every 30 seconds by default. A valid replacement takes effect on new connections. A failed reload leaves the previous pair in service. Your certificate provider handles renewals.
+
+```yaml
+tls:
+  mode: manual
+  cert_path: /etc/tantivy/fullchain.pem
+  key_path: /etc/tantivy/privkey.pem
+  reload_interval_secs: 30
 ```
 
-Clients authenticate with `Authorization: Bearer <key>` or `Authorization: ApiKey <key>`. To allow browser cross-origin reads, list exact origins in `cors.allowed_origins` (empty denies all cross-origin reads).
+**Automatic HTTPS** uses [Let's Encrypt TLS-ALPN-01](https://letsencrypt.org/docs/challenge-types/#tls-alpn-01). Point one DNS hostname at this server and allow outbound HTTPS. For the example below, supply API keys via the environment and forward public TCP port 443 to 8443 without terminating TLS upstream. You can also set `server.port: 443` if the process can bind that port directly.
+
+```yaml
+server:
+  host: "0.0.0.0"
+  port: 8443
+auth:
+  enabled: true
+tls:
+  mode: acme
+  domain: search.example.com
+  email: ops@example.com
+  cache_dir: ./data/acme
+  staging: true
+```
+
+Replace the example domain and optional email. Test with `staging: true` first. Staging certificates are untrusted. Set `staging: false` (the default) and restart to obtain a publicly trusted certificate. Enabling ACME registers an account and agrees to the [Let's Encrypt subscriber agreement](https://letsencrypt.org/repository/). The server handles issuance and renewal. Persist the private cache across restarts, separate from index data. It holds account and certificate keys. On Unix the server creates it with mode `0700` and refuses to use a directory accessible to the group or others. For an existing dedicated cache, use `chmod 700` on that directory. The first HTTPS requests can fail until issuance succeeds. Check the server logs for ACME events. Neither TLS mode falls back to HTTP.
+
+### Request limits
+
+Both settings default to zero (unlimited). For example, set `server.requests_per_second: 100` for a continuously refilled bucket holding up to 100 requests and `server.max_concurrent_requests: 16` for up to 16 simultaneous handlers. Both APIs share these budgets across keys and connections, including long-running maintenance routes. Failed authorization and CORS preflights do not consume the budget.
+
+GET and HEAD requests to `/_live`, `/_ready`, `/_health` and `/_metrics` bypass both limits so monitoring continues during overload. When authentication is enabled, these endpoints still require a valid key.
+
+Excess requests get `429` with `Retry-After: 1` immediately. A batch counts as one request. A concurrency slot covers request handling through response creation and is released on timeout or cancellation. Background work and response transmission can continue after that.
 
 ## Development
 

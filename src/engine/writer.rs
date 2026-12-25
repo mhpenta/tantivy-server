@@ -147,7 +147,7 @@ struct Worker {
 }
 
 impl GroupCommitWriter {
-    pub(super) fn spawn(index: Index, reader: IndexReader, cfg: &WriterConfig) -> Result<Self> {
+    pub(super) fn spawn(index: &Index, reader: IndexReader, cfg: &WriterConfig) -> Result<Self> {
         let writer = index.writer_with_num_threads(cfg.num_threads(), cfg.heap_bytes())?;
         let (tx, rx) = mpsc::channel::<ActorMessage>(256);
         let commit_interval = cfg.commit_interval();
@@ -495,7 +495,7 @@ mod tests {
         let index = Index::create_in_ram(schema.build());
         let reader = index.reader().unwrap();
         let actor = GroupCommitWriter::spawn(
-            index,
+            &index,
             reader.clone(),
             &WriterConfig {
                 commit_interval_ms: 60_000,
@@ -524,7 +524,7 @@ mod tests {
         let index = Index::create_in_ram(schema.build());
         let reader = index.reader().unwrap();
         let actor = GroupCommitWriter::spawn(
-            index.clone(),
+            &index,
             reader.clone(),
             &WriterConfig {
                 commit_interval_ms: 60_000,

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::{
     catalog::Registry,
-    index::{BulkAction, ManagedIndex},
+    index::{BulkAction, BulkFailure, ManagedIndex},
     writer::{PreparedAction, RefreshPolicy},
     BulkItem, Engine, Operation,
 };
@@ -312,13 +312,14 @@ impl Engine {
     ) -> Result<Vec<BulkItem>> {
         match plan {
             PreparedBulkPlan::SingleOpen { index, actions } => {
-                let name: Arc<str> = index.name.as_str().into();
                 match index.bulk_prepared(actions, refresh).await {
                     Ok(items) => Ok(items),
-                    Err((error, ids)) if !ids.is_empty() => {
+                    Err(BulkFailure::BeforeDispatch { error, actions }) => {
+                        let name: Arc<str> = index.name.as_str().into();
                         let error = Arc::new(error);
-                        Ok(ids
+                        Ok(actions
                             .into_iter()
+                            .map(PreparedAction::into_identity)
                             .map(|(action, id)| BulkItem {
                                 index: name.clone(),
                                 action,
@@ -327,7 +328,7 @@ impl Engine {
                             })
                             .collect())
                     }
-                    Err((error, _)) => Err(error),
+                    Err(BulkFailure::Writer(error)) => Err(error),
                 }
             }
             PreparedBulkPlan::Multi { count, batches } => {
@@ -367,7 +368,9 @@ impl PreparedBatch {
             Ok(index) => index
                 .bulk_prepared(self.actions, refresh)
                 .await
-                .map_err(|(err, _)| err),
+                .map_err(|failure| match failure {
+                    BulkFailure::BeforeDispatch { error, .. } | BulkFailure::Writer(error) => error,
+                }),
             Err(error) => Err(error),
         };
         CompletedBatch {
@@ -455,17 +458,7 @@ impl PreparedBulkBuilder {
         }
         let position = self.count;
         self.count += 1;
-        let key: Arc<str> = target.name.as_str().into();
-        let batch_idx = *self.multi_by_target.entry(key.clone()).or_insert_with(|| {
-            self.multi_batches.push(PreparedBatch {
-                target: Ok(Arc::clone(&target)),
-                name: key,
-                actions: Vec::new(),
-                receipts: Vec::new(),
-            });
-            self.multi_batches.len() - 1
-        });
-        let batch = &mut self.multi_batches[batch_idx];
+        let batch = self.batch_for(requested_name, Ok(target));
         let (op, id) = action.identity();
         batch.receipts.push(Receipt {
             position,
@@ -487,21 +480,37 @@ impl PreparedBulkBuilder {
         }
         let position = self.count;
         self.count += 1;
-        let key: Arc<str> = requested_name.into();
-        let batch_idx = *self.multi_by_target.entry(key.clone()).or_insert_with(|| {
-            self.multi_batches.push(PreparedBatch {
-                target: Err(error),
-                name: key,
-                actions: Vec::new(),
-                receipts: Vec::new(),
+        self.batch_for(requested_name, Err(error))
+            .receipts
+            .push(Receipt {
+                position,
+                action: op,
+                id,
             });
-            self.multi_batches.len() - 1
+    }
+
+    fn batch_for(
+        &mut self,
+        requested_name: &str,
+        target: Result<Arc<ManagedIndex>>,
+    ) -> &mut PreparedBatch {
+        let name = match &target {
+            Ok(index) => index.name.as_str(),
+            Err(_) => requested_name,
+        };
+        if let Some(&slot) = self.multi_by_target.get(name) {
+            return &mut self.multi_batches[slot];
+        }
+        let name: Arc<str> = name.into();
+        let slot = self.multi_batches.len();
+        self.multi_by_target.insert(Arc::clone(&name), slot);
+        self.multi_batches.push(PreparedBatch {
+            target,
+            name,
+            actions: Vec::new(),
+            receipts: Vec::new(),
         });
-        self.multi_batches[batch_idx].receipts.push(Receipt {
-            position,
-            action: op,
-            id,
-        });
+        &mut self.multi_batches[slot]
     }
 
     fn promote_to_multi(&mut self) {

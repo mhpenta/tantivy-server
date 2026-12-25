@@ -147,9 +147,9 @@ pub async fn delete_document(
 
 #[derive(Deserialize)]
 pub(super) struct UpdateRequest {
-    doc: Value,
+    pub(super) doc: Value,
     #[serde(default)]
-    doc_as_upsert: bool,
+    pub(super) doc_as_upsert: bool,
 }
 
 pub async fn update_document(

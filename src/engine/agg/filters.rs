@@ -96,7 +96,7 @@ pub(super) fn execute(
     };
     // Summing overlapping counts would inflate the parent's hit count.
     Ok(PartialAggregation {
-        value: json!({"buckets":buckets}),
+        value: Value::from_iter([("buckets", buckets)]),
         total: None,
     })
 }

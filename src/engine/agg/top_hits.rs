@@ -1,15 +1,16 @@
 //! Fetch each shard's candidate hits, then page the globally sorted result.
 
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use super::{AggContext, PartialAggregation};
+use crate::engine::compat::render_hit_group;
 use crate::engine::highlight::HighlightRequest;
 use crate::engine::request::or_default;
 use crate::engine::schema::CompiledSchema;
 use crate::engine::search::{
-    annotate_hits, cmp_sort_keys, execute_single_index_hits, HitContext, SearchContext, SearchHit,
-    SortSpec, SourceFilter,
+    annotate_hits, cmp_sort_keys, execute_single_index_hits, HitContext, SearchContext, SortSpec,
+    SourceFilter,
 };
 use crate::error::{AppError, Result};
 
@@ -146,20 +147,8 @@ pub(super) fn execute(
             )?;
         }
     }
-    let hits_json: Vec<Value> = hits
-        .into_iter()
-        .skip(from)
-        .take(size)
-        .map(SearchHit::into_es_json)
-        .collect();
     Ok(PartialAggregation {
-        value: json!({
-            "hits": {
-                "total": { "value": total, "relation": "eq" },
-                "max_score": max_score,
-                "hits": hits_json
-            }
-        }),
+        value: render_hit_group(total, max_score, hits.into_iter().skip(from).take(size)),
         total: Some(total),
     })
 }

@@ -337,6 +337,7 @@ async fn cors_allows_only_configured_origins() {
             auth: AuthConfig {
                 enabled: true,
                 api_keys: vec!["test-key".into()],
+                ..Default::default()
             },
             cors: CorsConfig {
                 allowed_origins: allowed.iter().map(|o| o.to_string()).collect(),

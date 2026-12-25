@@ -15,6 +15,16 @@ pub enum TotalHits {
     AtLeast(u64),
 }
 
+impl TrackTotalHits {
+    pub(super) fn report(self, total: u64) -> Option<TotalHits> {
+        match self {
+            Self::Enabled(false) | Self::Threshold(0) => None,
+            Self::Threshold(limit) if total > limit => Some(TotalHits::AtLeast(limit)),
+            _ => Some(TotalHits::Exact(total)),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SearchResponse {
     pub took_ms: u64,
@@ -33,18 +43,11 @@ impl SearchResult {
         targets: usize,
         tracking: TrackTotalHits,
     ) -> SearchResponse {
-        let total = match tracking {
-            TrackTotalHits::Enabled(false) | TrackTotalHits::Threshold(0) => None,
-            TrackTotalHits::Threshold(limit) if self.total > limit => {
-                Some(TotalHits::AtLeast(limit))
-            }
-            _ => Some(TotalHits::Exact(self.total)),
-        };
         SearchResponse {
             took_ms,
             targets,
             scroll_id: None,
-            total,
+            total: tracking.report(self.total),
             max_score: self.max_score,
             hits: self.hits,
             aggregations: self.aggs,

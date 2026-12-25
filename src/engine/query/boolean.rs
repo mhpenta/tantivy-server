@@ -137,8 +137,6 @@ impl BoolOptions<'_> {
             should.len(),
             self.required_count > 0,
         )?;
-        must.sort_by_key(|clause| clause.priority);
-
         // Extract cached fast-field range filters into `FastRangeFilteredQuery` when
         // there is a non-trivial positive inner query and no optional `should` clauses.
         // This preserves Block-Max WAND pruning (`for_each_pruning`) on filtered OR
@@ -158,6 +156,7 @@ impl BoolOptions<'_> {
             if !should.is_empty() && min_should > should.len() {
                 return Ok(Box::new(EmptyQuery));
             }
+            must.sort_by_key(|clause| clause.priority);
             // If only one positive `Must` clause remains after extracting fast-field
             // range filters, there is no other inverted-index clause driving an
             // intersection. Convert `SeekableTermUnionQuery` back to `BooleanQuery::union`

@@ -110,6 +110,24 @@ async fn resolved_analyzers_and_index_states_keep_their_wire_names() {
 }
 
 #[tokio::test]
+async fn readiness_distinguishes_io_errors_from_a_missing_file() {
+    let dir = TempDir::new().unwrap();
+    let data = DataConfig {
+        dir: dir.path().join("indexes"),
+        // A NUL is an invalid path on every supported platform, even as root.
+        required_file: Some(dir.path().join("invalid\0marker")),
+        ..Default::default()
+    };
+    let (_app, engine) = test_app_with_data(data, None);
+    let report = engine.health().await;
+    assert!(!report.ready);
+    assert!(
+        matches!(report.issues.as_slice(), [issue] if issue.starts_with("failed to check required_file"))
+    );
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn health_checks_concrete_names_and_counts_only_open_shards() {
     let dir = TempDir::new().unwrap();
     let marker = dir.path().join("ready");

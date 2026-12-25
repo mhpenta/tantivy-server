@@ -1,3 +1,5 @@
+mod tls;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,7 +15,7 @@ use tokio::net::TcpListener;
 use tantivy_server::api::{build_router, AppState};
 use tantivy_server::backup::cron::BackupScheduler;
 use tantivy_server::backup::BackupManager;
-use tantivy_server::config::Config;
+use tantivy_server::config::{Config, TlsConfig};
 use tantivy_server::engine::Engine;
 use tantivy_server::error::{AppError, Result};
 use tantivy_server::metrics::Metrics;
@@ -65,8 +67,11 @@ async fn run(cfg: Config) -> Result<()> {
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| AppError::Internal(format!("failed to bind TCP listener {addr}: {e}")))?;
+    let tls = tls::Tls::prepare(&cfg.tls)
+        .await
+        .map_err(|e| AppError::Invalid(format!("TLS configuration failed: {e}")))?;
     let engine = Arc::new(Engine::open(cfg.data.clone(), cfg.writer.clone())?);
-    let result = serve(cfg, listener, Arc::clone(&engine)).await;
+    let result = serve(cfg, listener, tls, Arc::clone(&engine)).await;
     tracing::info!("shutting down search engine...");
     let result = result.and(engine.shutdown().await);
     if result.is_ok() {
@@ -75,8 +80,16 @@ async fn run(cfg: Config) -> Result<()> {
     result
 }
 
-async fn serve(cfg: Config, listener: TcpListener, engine: Arc<Engine>) -> Result<()> {
+async fn serve(
+    cfg: Config,
+    listener: TcpListener,
+    tls: Option<tls::Tls>,
+    engine: Arc<Engine>,
+) -> Result<()> {
     let addr = listener.local_addr()?;
+    if matches!(cfg.tls, TlsConfig::Acme { .. }) && addr.port() != 443 {
+        tracing::info!(%addr, "ACME TLS-ALPN-01 requires forwarding public TCP port 443 to this listener without TLS termination");
+    }
     let shutdown = shutdown_signal()
         .map_err(|e| AppError::Internal(format!("failed to register shutdown signals: {e}")))?;
     let metrics = Arc::new(Metrics::new());
@@ -110,10 +123,15 @@ async fn serve(cfg: Config, listener: TcpListener, engine: Arc<Engine>) -> Resul
     }
 
     let router = build_router(state);
-    tracing::info!(%addr, revision = env!("TANTIVY_SERVER_GIT_REVISION"), "tantivy-server listening");
-    let result = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown)
-        .await;
+    tracing::info!(%addr, https = tls.is_some(), revision = env!("TANTIVY_SERVER_GIT_REVISION"), "tantivy-server listening");
+    let result = match tls {
+        Some(tls) => tls.serve(listener, router, shutdown).await,
+        None => {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown)
+                .await
+        }
+    };
 
     let stopped = match scheduler {
         Some(scheduler) => scheduler.stop().await,

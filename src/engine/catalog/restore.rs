@@ -2,7 +2,7 @@
 //! rename commits the batch on disk, and a single registry write publishes it.
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tempfile::TempDir;
@@ -24,38 +24,49 @@ struct Target {
     previous: Option<PausedIndex>,
 }
 
+fn resume_previous(targets: Vec<Target>, cause: AppError) -> AppError {
+    targets
+        .into_iter()
+        .filter_map(|target| target.previous)
+        .fold(cause, |error, previous| previous.rollback_blocking(error))
+}
+
 impl Engine {
     pub async fn restore_index(&self, name: &str, source_dir: &Path) -> Result<()> {
         let staged = self.stage_restore(name, source_dir.to_path_buf()).await?;
         self.restore_staged(vec![staged]).await
     }
 
-    pub(crate) async fn stage_restore(
+    pub(in crate::engine) async fn stage_restore(
         &self,
         name: &str,
-        source: impl AsRef<Path> + Send + 'static,
+        source: PathBuf,
     ) -> Result<StagedRestore> {
-        validate_index_name(name)?;
-        let root = self.catalog.root_dir.clone();
+        let engine = self.clone();
         let name = name.to_owned();
-        crate::blocking(move || {
-            let source = source.as_ref();
-            if !source.join(META_FILE_NAME).try_exists()? {
-                return Err(AppError::Invalid(format!(
-                    "restored index '{name}' is missing {META_FILE_NAME}"
-                )));
-            }
-            let stage = tempfile::Builder::new()
-                .prefix(&format!("{STAGING_PREFIX}restore-"))
-                .tempdir_in(root)?;
-            index::copy_index_dir(source, stage.path())?;
-            validate_snapshot_files(stage.path())?;
-            let mut meta = index::load_metadata(stage.path())?;
-            meta.name = name;
-            index::save_metadata(stage.path(), &meta)?;
-            Ok(StagedRestore { stage, meta })
-        })
-        .await
+        crate::blocking(move || engine.stage_restore_blocking(name, &source)).await
+    }
+
+    pub(crate) fn stage_restore_blocking(
+        &self,
+        name: String,
+        source: &Path,
+    ) -> Result<StagedRestore> {
+        validate_index_name(&name)?;
+        if !source.join(META_FILE_NAME).try_exists()? {
+            return Err(AppError::Invalid(format!(
+                "restored index '{name}' is missing {META_FILE_NAME}"
+            )));
+        }
+        let stage = tempfile::Builder::new()
+            .prefix(&format!("{STAGING_PREFIX}restore-"))
+            .tempdir_in(&self.catalog.root_dir)?;
+        index::copy_index_dir(source, stage.path())?;
+        validate_snapshot_files(stage.path())?;
+        let mut meta = index::load_metadata(stage.path())?;
+        meta.name = name;
+        index::save_metadata(stage.path(), &meta)?;
+        Ok(StagedRestore { stage, meta })
     }
 
     pub(crate) async fn restore_staged(&self, mut staged: Vec<StagedRestore>) -> Result<()> {
@@ -68,32 +79,46 @@ impl Engine {
         {
             return Err(AppError::Invalid("duplicate index in restore".into()));
         }
-        let mut targets = Vec::with_capacity(staged.len());
-        for staged in staged {
+        let mut targets: Vec<_> = staged
+            .into_iter()
+            .map(|staged| Target {
+                staged,
+                previous: None,
+            })
+            .collect();
+        for target in &mut targets {
             let current = self
                 .catalog
                 .registry
                 .read()
                 .await
                 .indexes
-                .get(&staged.meta.name)
+                .get(&target.staged.meta.name)
                 .cloned();
-            let previous = match current {
-                Some(idx) => Some(idx.pause().await?),
-                None => None,
-            };
-            targets.push(Target { staged, previous });
+            if let Some(idx) = current {
+                match idx.pause().await {
+                    Ok(paused) => target.previous = Some(paused),
+                    Err(error) => {
+                        return crate::blocking(move || Err(resume_previous(targets, error))).await;
+                    }
+                }
+            }
         }
         let permit = Arc::clone(&self.catalog.publication).lock_owned().await;
         let engine = self.clone();
         // The worker retains all pause guards through commit or rollback,
         // even if the caller drops its request.
-        crate::blocking(move || engine.install_restore(targets, permit)).await
+        crate::blocking(move || {
+            engine
+                .install_restore(&mut targets, permit)
+                .map_err(|error| resume_previous(targets, error))
+        })
+        .await
     }
 
     fn install_restore(
         &self,
-        mut targets: Vec<Target>,
+        targets: &mut Vec<Target>,
         permit: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<()> {
         let root = &self.catalog.root_dir;
@@ -103,7 +128,7 @@ impl Engine {
             .collect();
         {
             let registry = self.catalog.registry.blocking_read();
-            for target in &targets {
+            for target in targets.iter() {
                 let name = &target.staged.meta.name;
                 match (&target.previous, registry.indexes.get(name)) {
                     (None, None) if !root.join(name).try_exists()? => {}
@@ -151,7 +176,7 @@ impl Engine {
         fs::rename(cleanup.path(), &pending)?;
         let mut loaded = Vec::with_capacity(targets.len());
         let install = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-            for target in &targets {
+            for target in targets.iter() {
                 let name = &target.staged.meta.name;
                 let live = root.join(name);
                 if target.previous.is_some() {
@@ -160,8 +185,10 @@ impl Engine {
                     fs::create_dir(pending.join("new").join(name))?;
                 }
                 fs::rename(target.staged.stage.path(), &live)?;
-                loaded.push(ManagedIndex::load_from_dir(
+                let meta = index::load_metadata(&live)?;
+                loaded.push(ManagedIndex::from_metadata(
                     live,
+                    meta,
                     self.catalog.writer_cfg.clone(),
                 )?);
             }
@@ -179,7 +206,7 @@ impl Engine {
             }
             if let Err(rollback) = recover(root) {
                 // Do not reopen an old schema over a replacement directory.
-                for target in &mut targets {
+                for target in targets.iter_mut() {
                     if let Some(previous) = target.previous.take() {
                         previous.retire();
                     }
@@ -196,7 +223,7 @@ impl Engine {
             members.retain(|m| !names.contains(m.as_str()));
             !members.is_empty()
         });
-        for (target, index) in targets.into_iter().zip(loaded) {
+        for (target, index) in targets.drain(..).zip(loaded) {
             let name = target.staged.meta.name;
             if let Some(previous) = target.previous {
                 previous.retire();

@@ -121,7 +121,7 @@ impl Analysis {
                 position = end_position + self.gap;
             }
         }
-        Ok(json!({"tokens": tokens}))
+        Ok(Value::from_iter([("tokens", Value::Array(tokens))]))
     }
 }
 

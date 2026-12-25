@@ -354,14 +354,14 @@ pub(super) fn histogram(
 
 struct DateRangeCollector {
     field: String,
-    ranges: Vec<DateRangeBound>,
+    ranges: Arc<Vec<DateRangeBound>>,
     force_scoring: bool,
     fast_field_cache: Option<Arc<FastFieldCache>>,
 }
 
 struct DateRangeSegmentCollector {
     column: LazyColumn<Column<DateTime>>,
-    ranges: Vec<DateRangeBound>,
+    ranges: Arc<Vec<DateRangeBound>>,
     counts: Vec<u64>,
     total_matches: u64,
     last_match: Vec<u64>,
@@ -379,7 +379,7 @@ impl Collector for DateRangeCollector {
         let n = self.ranges.len();
         Ok(DateRangeSegmentCollector {
             column: LazyColumn::new(segment_reader, &self.field, self.fast_field_cache.clone()),
-            ranges: self.ranges.clone(),
+            ranges: Arc::clone(&self.ranges),
             counts: vec![0; n],
             total_matches: 0,
             last_match: vec![0; n],
@@ -450,7 +450,7 @@ pub(super) fn range(
     let mut partials = Vec::with_capacity(shards.len());
     let mut collector = DateRangeCollector {
         field: field.to_string(),
-        ranges,
+        ranges: Arc::new(ranges),
         force_scoring: ctx.force_scoring,
         fast_field_cache: ctx.fast_field_cache.cloned(),
     };
@@ -465,8 +465,8 @@ pub(super) fn range(
         collector.merge_fruits(partials.into_iter().map(Ok).collect())?
     };
 
-    let ranges = collector.ranges;
-
+    // The segment collectors have finished, so we can move the keys into the response.
+    let ranges = Arc::unwrap_or_clone(collector.ranges);
     let mut out_buckets = Vec::with_capacity(ranges.len());
     for (r, doc_count) in ranges.into_iter().zip(counts) {
         let mut b = Map::new();

@@ -66,6 +66,12 @@ pub enum AppError {
     #[error("unauthorized")]
     Unauthorized,
 
+    #[error("this operation requires an administrative API key")]
+    Forbidden,
+
+    #[error("{0}")]
+    RequestLimit(&'static str),
+
     #[error("payload too large: {0}")]
     PayloadTooLarge(String),
 
@@ -184,7 +190,7 @@ impl AppError {
             AppError::ScrollNotFound => {
                 ErrorInfo::new(StatusCode::NOT_FOUND, "search_context_missing_exception")
             }
-            AppError::TooManyScrolls => {
+            AppError::TooManyScrolls | AppError::RequestLimit(_) => {
                 ErrorInfo::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests")
             }
             AppError::ServiceUnavailable(_) => {
@@ -194,6 +200,7 @@ impl AppError {
             AppError::Unauthorized => {
                 ErrorInfo::new(StatusCode::UNAUTHORIZED, "security_exception")
             }
+            AppError::Forbidden => ErrorInfo::new(StatusCode::FORBIDDEN, "security_exception"),
             AppError::PayloadTooLarge(_) => {
                 ErrorInfo::new(StatusCode::PAYLOAD_TOO_LARGE, "content_too_long_exception")
             }

@@ -83,6 +83,26 @@ fn prose() -> Result<Fixture> {
 }
 
 #[test]
+fn percentage_and_integer_thresholds_match_the_same_documents() -> Result<()> {
+    let tags: Vec<_> = (0..100).map(|n| format!("tag{n}")).collect();
+    let fixture = Fixture::new(
+        json!({"tags":{"type":"keyword"}}),
+        &[json!({"tags":&tags[..28]}), json!({"tags":&tags[..29]})],
+    )?;
+    let clauses: Vec<_> = tags
+        .iter()
+        .map(|tag| json!({"term":{"tags":tag}}))
+        .collect();
+    for threshold in [json!(29), json!("29%")] {
+        fixture.check(
+            json!({"bool":{"should":clauses, "minimum_should_match":threshold}}),
+            &[1],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn exclusions_preserve_analysis_thresholds_and_scores() -> Result<()> {
     let f = prose()?;
     for (options, ids) in [

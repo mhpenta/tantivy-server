@@ -180,9 +180,9 @@ impl SortSpec {
     }
 
     pub fn parse_es_sort(raw: &Value, schema: &CompiledSchema) -> Result<Vec<Self>> {
-        let items: Vec<&Value> = match raw {
-            Value::Array(arr) => arr.iter().collect(),
-            other => vec![other],
+        let items: &[Value] = match raw {
+            Value::Array(arr) => arr,
+            other => std::slice::from_ref(other),
         };
         let mut specs = Vec::with_capacity(items.len());
         for item in items {

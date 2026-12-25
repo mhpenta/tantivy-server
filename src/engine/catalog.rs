@@ -91,11 +91,13 @@ impl Catalog {
         let mut rollbacks = BTreeMap::new();
         for entry in fs::read_dir(&root_dir)? {
             let entry = entry?;
-            let path = entry.path();
-            if !path.is_dir() {
+            // Only manage directories physically present under the catalog root.
+            if !entry.file_type()?.is_dir() {
                 continue;
             }
-            let fname = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            let filename = entry.file_name();
+            let fname = filename.to_string_lossy();
             // Older restores shared a prefix with deleted indexes named
             // "rollback-*". Check the persisted name before recovering one.
             if let Some(suffix) = fname
@@ -141,17 +143,20 @@ impl Catalog {
         }
 
         for path in dirs {
-            let managed = ManagedIndex::load_from_dir(path, writer_cfg.clone())?;
-            let name = managed.name.clone();
-            // Collect aliases directly from persisted metadata on disk before async context.
-            let meta = crate::engine::index::load_metadata(&managed.dir)?;
-            for alias in meta.aliases {
-                aliases.entry(alias).or_default().insert(name.clone());
+            let meta = index::load_metadata(&path)?;
+            let name = meta.name.clone();
+            let closed = meta.closed;
+            for alias in &meta.aliases {
+                aliases
+                    .entry(alias.clone())
+                    .or_default()
+                    .insert(name.clone());
             }
+            let managed = ManagedIndex::from_metadata(path, meta, writer_cfg.clone())?;
             if let Some(backups) = rollbacks.remove(&name) {
                 // A previous server may have installed an unchecked closed
                 // snapshot before it crashed. Preserve its fallback on error.
-                if meta.closed && !backups.is_empty() {
+                if closed && !backups.is_empty() {
                     validate_snapshot_files(&managed.dir)?;
                 }
                 for backup in backups {
@@ -271,12 +276,13 @@ impl Engine {
             .create_in_dir(stage.path())?;
         register_analyzers(&idx);
         drop(idx);
+        let uuid = Uuid::new_v4();
         let meta = IndexMetadata {
             format_version: 1,
             name: name.to_string(),
-            uuid: Uuid::new_v4().to_string(),
+            uuid: uuid.to_string(),
             created_at: Utc::now(),
-            aliases: initial_aliases,
+            aliases: initial_aliases.clone(),
             settings: req.settings.unwrap_or_else(|| json!({})),
             mappings: req.mappings.unwrap_or_else(|| json!({})),
             schema_spec: compiled.spec.clone(),
@@ -284,9 +290,9 @@ impl Engine {
         };
         save_metadata(stage.path(), &meta)?;
         fs::rename(stage.path(), &target_dir)?;
-        let managed = match ManagedIndex::from_created(
+        let managed = match ManagedIndex::from_schema(
             target_dir.clone(),
-            meta.clone(),
+            meta,
             compiled,
             self.catalog.writer_cfg.clone(),
         ) {
@@ -301,16 +307,16 @@ impl Engine {
             indexes,
             aliases: aliases_map,
         } = &mut *registry;
-        for alias in &meta.aliases {
+        for alias in initial_aliases {
             aliases_map
-                .entry(alias.clone())
+                .entry(alias)
                 .or_default()
                 .insert(name.to_string());
         }
         indexes.insert(name.to_string(), Arc::clone(&managed));
 
         drop(registry);
-        tracing::info!(index = %name, uuid = %meta.uuid, "index created");
+        tracing::info!(index = %name, uuid = %uuid, "index created");
         Ok(managed)
     }
 
@@ -320,40 +326,46 @@ impl Engine {
         let permit = self.catalog.publication.clone().lock_owned().await;
         let engine = self.clone();
         crate::blocking(move || {
-            let name = managed.name.as_str();
-            let mut registry = engine.catalog.write_registry();
-            let Registry {
-                indexes,
-                aliases: aliases_map,
-            } = &mut *registry;
-            if !indexes
-                .get(name)
-                .is_some_and(|idx| Arc::ptr_eq(idx, &managed))
-            {
-                return Err(AppError::IndexNotFound(name.to_string()));
-            }
-            let tombstone = engine.catalog.root_dir.join(format!(
-                "{DELETING_PREFIX}{}-{}",
-                name,
-                Uuid::new_v4()
-            ));
-            if managed.dir.try_exists()? {
-                fs::rename(&managed.dir, &tombstone)?;
-            }
+            let tombstone = match engine.unpublish_index(&managed) {
+                Ok(path) => path,
+                Err(error) => {
+                    drop(permit);
+                    return Err(paused.rollback_blocking(error));
+                }
+            };
             paused.retire();
-            indexes.remove(name);
-            for targets in aliases_map.values_mut() {
-                targets.remove(name);
-            }
-            aliases_map.retain(|_, v| !v.is_empty());
-            engine.scrolls.close_for_index(name);
-            drop(registry);
             drop(permit);
             let _ = fs::remove_dir_all(&tombstone);
-            tracing::info!(index = %name, "index deleted");
+            tracing::info!(index = %managed.name, "index deleted");
             Ok(())
         })
         .await
+    }
+
+    fn unpublish_index(&self, managed: &Arc<ManagedIndex>) -> Result<PathBuf> {
+        let name = managed.name.as_str();
+        let mut registry = self.catalog.write_registry();
+        if !registry
+            .indexes
+            .get(name)
+            .is_some_and(|idx| Arc::ptr_eq(idx, managed))
+        {
+            return Err(AppError::IndexNotFound(name.to_owned()));
+        }
+        let tombstone = self
+            .catalog
+            .root_dir
+            .join(format!("{DELETING_PREFIX}{name}-{}", Uuid::new_v4()));
+        if managed.dir.try_exists()? {
+            fs::rename(&managed.dir, &tombstone)?;
+        }
+        registry.indexes.remove(name);
+        registry.aliases.retain(|_, targets| {
+            targets.remove(name);
+            !targets.is_empty()
+        });
+        self.scrolls.close_for_index(name);
+        Ok(tombstone)
     }
 
     async fn lookup_index(&self, name: &str) -> Result<Arc<ManagedIndex>> {

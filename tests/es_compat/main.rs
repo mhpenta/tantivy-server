@@ -15,6 +15,7 @@ use tantivy_server::config::{BackupConfig, Config, DataConfig, WriterConfig};
 use tantivy_server::engine::Engine;
 use tantivy_server::metrics::Metrics;
 
+mod access;
 mod bulk;
 mod dates;
 mod deletions;

@@ -121,12 +121,11 @@ impl BackupStore {
             )));
         }
 
-        if !raw.contains("://") {
+        let Some((scheme, rest)) = raw.split_once("://") else {
             let local = LocalStore::open(PathBuf::from(raw))?;
             return Ok(Some((BackupStore::Local(local), StoreLayout::new(""))));
-        }
+        };
 
-        let (scheme, rest) = raw.split_once("://").unwrap();
         match scheme.to_ascii_lowercase().as_str() {
             "file" | "local" => {
                 let path_str = if scheme.eq_ignore_ascii_case("file") {
@@ -301,13 +300,13 @@ impl LocalStore {
 
     fn copy_to_file(&self, key: &str, dst: &Path) -> Result<()> {
         let target = self.key_path(key)?;
-        if !target.exists() {
-            return Err(AppError::NotFound(format!("object '{key}' not found")));
-        }
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(&target, dst)?;
+        fs::copy(target, dst).map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => AppError::NotFound(format!("object '{key}' not found")),
+            _ => err.into(),
+        })?;
         Ok(())
     }
 
@@ -392,6 +391,25 @@ fn read_bounded(file: File, key: &str, max_bytes: usize) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_copy_distinguishes_missing_objects_from_io_errors() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = LocalStore::open(root.path().to_owned())?;
+        let dest = root.path().join("restored/file");
+        assert!(matches!(
+            store.copy_to_file("missing", &dest),
+            Err(AppError::NotFound(_))
+        ));
+        fs::write(root.path().join("source"), b"content")?;
+        store.copy_to_file("source", &dest)?;
+        assert_eq!(fs::read(&dest)?, b"content");
+        assert!(matches!(
+            store.copy_to_file("source", &dest.join("child")),
+            Err(AppError::Io(_))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn bounded_reads_accept_the_limit_and_reject_larger_files() -> Result<()> {

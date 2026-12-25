@@ -184,7 +184,7 @@ pub(super) fn execute_hits_and_aggregations(
             if !stored_fallback.is_empty() {
                 precollected_stored_addrs = Some((batch.stored_addrs, batch.total));
             }
-            native::write_results(native_res, &mut out);
+            native::write_results(native_res, &mut out)?;
             hits
         }
         (true, false) => {
@@ -207,7 +207,7 @@ pub(super) fn execute_hits_and_aggregations(
             let native_col = native::build_collector(native_json)?;
             let (hits, native_res) =
                 execute_single_index_hits_with_collector(ctx, native_col, executor)?;
-            native::write_results(native_res, &mut out);
+            native::write_results(native_res, &mut out)?;
             hits
         }
         (false, false) => execute_single_index_hits(ctx, executor)?,

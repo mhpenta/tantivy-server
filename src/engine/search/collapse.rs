@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -37,6 +38,28 @@ pub struct CollapseSpec {
     pub inner_hits: Vec<InnerHitsSpec>,
 }
 
+fn bounded_integer(
+    raw: Option<&Value>,
+    name: &str,
+    range: RangeInclusive<usize>,
+) -> Result<Option<usize>> {
+    let Some(value) = raw.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let n = value
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| range.contains(n))
+        .ok_or_else(|| {
+            AppError::Invalid(format!(
+                "collapse.{name} must be an integer in [{},{}]",
+                range.start(),
+                range.end()
+            ))
+        })?;
+    Ok(Some(n))
+}
+
 impl CollapseSpec {
     pub fn from_es(raw: &Value, outer_size: usize, schema: &CompiledSchema) -> Result<Self> {
         let obj = raw
@@ -57,22 +80,11 @@ impl CollapseSpec {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| AppError::Invalid("collapse.field must be a nonempty string".into()))?;
-        if let Some(v) = obj.get("max_concurrent_group_searches") {
-            if !v.is_null() {
-                let n = v.as_i64().ok_or_else(|| {
-                    AppError::Invalid(
-                        "collapse.max_concurrent_group_searches must be an integer in [1,16]"
-                            .into(),
-                    )
-                })?;
-                if !(1..=16).contains(&n) {
-                    return Err(AppError::Invalid(
-                        "collapse.max_concurrent_group_searches must be an integer in [1,16]"
-                            .into(),
-                    ));
-                }
-            }
-        }
+        bounded_integer(
+            obj.get("max_concurrent_group_searches"),
+            "max_concurrent_group_searches",
+            1..=16,
+        )?;
 
         let fspec = schema
             .field_spec(field)
@@ -93,15 +105,15 @@ impl CollapseSpec {
 
         let mut inner_hits = Vec::new();
         if let Some(raw_inner) = obj.get("inner_hits").filter(|v| !v.is_null()) {
-            let items: Vec<&Value> = match raw_inner {
-                Value::Object(_) => vec![raw_inner],
+            let items: &[Value] = match raw_inner {
+                Value::Object(_) => std::slice::from_ref(raw_inner),
                 Value::Array(arr) => {
                     if arr.is_empty() {
                         return Err(AppError::Invalid(
                             "collapse.inner_hits array must not be empty".into(),
                         ));
                     }
-                    arr.iter().collect()
+                    arr
                 }
                 _ => {
                     return Err(AppError::Invalid(
@@ -160,38 +172,10 @@ impl CollapseSpec {
                         "collapse.inner_hits: duplicate name '{name}'"
                     )));
                 }
-                let size = match ih_obj.get("size").filter(|v| !v.is_null()) {
-                    Some(v) => {
-                        let n = v.as_i64().ok_or_else(|| {
-                            AppError::Invalid(
-                                "collapse.inner_hits.size must be an integer in [0,100]".into(),
-                            )
-                        })?;
-                        if !(0..=100).contains(&n) {
-                            return Err(AppError::Invalid(
-                                "collapse.inner_hits.size must be an integer in [0,100]".into(),
-                            ));
-                        }
-                        n as usize
-                    }
-                    None => 3,
-                };
-                let from = match ih_obj.get("from").filter(|v| !v.is_null()) {
-                    Some(v) => {
-                        let n = v.as_i64().ok_or_else(|| {
-                            AppError::Invalid(
-                                "collapse.inner_hits.from must be an integer in [0,10000]".into(),
-                            )
-                        })?;
-                        if !(0..=10_000).contains(&n) {
-                            return Err(AppError::Invalid(
-                                "collapse.inner_hits.from must be an integer in [0,10000]".into(),
-                            ));
-                        }
-                        n as usize
-                    }
-                    None => 0,
-                };
+                let size =
+                    bounded_integer(ih_obj.get("size"), "inner_hits.size", 0..=100)?.unwrap_or(3);
+                let from = bounded_integer(ih_obj.get("from"), "inner_hits.from", 0..=10_000)?
+                    .unwrap_or(0);
                 if from.saturating_add(size) > 10_000 {
                     return Err(AppError::Invalid(
                         "collapse.inner_hits from + size must be <= 10000".into(),

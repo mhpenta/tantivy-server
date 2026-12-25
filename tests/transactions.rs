@@ -71,6 +71,61 @@ async fn typed_and_json_search_reject_zero_timeouts_before_resolution() -> Resul
 }
 
 #[tokio::test]
+async fn phrase_prefix_expansion_is_shared_by_search_count_and_delete() -> Result<()> {
+    let dir = TempDir::new()?;
+    let engine = open_engine(&dir);
+    for (name, query) in [
+        (
+            "single",
+            json!({"match_phrase_prefix":{"body":{"query":"ap","max_expansions":1}}}),
+        ),
+        (
+            "phrase",
+            json!({"match_phrase_prefix":{"body":{"query":"new ap","max_expansions":1}}}),
+        ),
+        (
+            "multi",
+            json!({"multi_match":{"type":"phrase_prefix","query":"new ap","fields":["body"],"max_expansions":1}}),
+        ),
+    ] {
+        let request = CreateIndexRequest {
+            mappings: Some(json!({"properties":{"body":{"type":"text"}}})),
+            ..Default::default()
+        };
+        engine.create_index(name, request).await?;
+        let index = engine.get_index(name).await?;
+        // Commit separately, with the lexicographically first expansion in the second segment.
+        for id in ["apricot", "apple"] {
+            index
+                .put_document(
+                    id,
+                    json!({"body":format!("new {id}")}),
+                    RefreshPolicy::WaitFor,
+                )
+                .await?;
+        }
+        assert_eq!(index.info().await.segment_count, 2);
+        for body in [
+            json!({"query":query}),
+            json!({"query":query,"sort":["_id"]}),
+        ] {
+            let response = engine.search_es(IndexSelection::One(name), body).await?;
+            let hits = response["hits"]["hits"].as_array().unwrap();
+            assert_eq!(hits.len(), 1, "{name}");
+            assert_eq!(hits[0]["_id"], "apple");
+        }
+        assert_eq!(index.count(Some(query.clone())).await?, 1);
+        assert_eq!(
+            index.delete_by_query(query, RefreshPolicy::WaitFor).await?,
+            1
+        );
+        assert!(index.get_document("apple").await?.is_none());
+        assert!(index.get_document("apricot").await?.is_some());
+    }
+    engine.shutdown().await
+}
+
+#[tokio::test]
 async fn owned_queries_work_across_indexes_and_for_targeted_deletes() -> Result<()> {
     let (_dir, engine) = fixture().await;
     let one = engine.get_index("one").await?;
@@ -565,6 +620,81 @@ async fn clear_scroll_distinguishes_selected_ids_from_all() -> Result<()> {
 }
 
 #[test]
+fn cancelled_scroll_continuation_leaves_the_next_page_available() -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let (_dir, engine) = fixture().await;
+            let index = engine.get_index("one").await?;
+            for id in ["a", "b", "c"] {
+                index
+                    .put_document(id, json!({}), RefreshPolicy::None)
+                    .await?;
+            }
+            index.flush().await?;
+            let first = engine
+                .search_es_with_scroll(
+                    IndexSelection::One("one"),
+                    json!({"sort":["_id"],"size":1}),
+                    Some("1m"),
+                )
+                .await?;
+            assert_eq!(first["hits"]["hits"][0]["_id"], "a");
+            let id = first["_scroll_id"].as_str().unwrap();
+
+            // Queue page two behind the only blocking worker, then cancel it.
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let (ready, started) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                ready.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            started.await.unwrap();
+            let mut cancelled = Box::pin(engine.scroll_page(id, None));
+            assert!(futures_util::poll!(&mut cancelled).is_pending());
+            drop(cancelled);
+            drop(release);
+            worker.await?;
+
+            for expected in ["b", "c"] {
+                let page = engine.scroll_page(id, None).await?;
+                assert_eq!(page.hits[0].id, expected);
+            }
+            engine.shutdown().await
+        })
+}
+
+#[tokio::test]
+async fn every_scroll_page_respects_the_search_total_hits_policy() -> Result<()> {
+    let (_dir, engine) = fixture().await;
+    let index = engine.get_index("one").await?;
+    for id in ["a", "b"] {
+        index
+            .put_document(id, json!({}), RefreshPolicy::None)
+            .await?;
+    }
+    index.flush().await?;
+    let selection = IndexSelection::One("one");
+    for tracking in [json!(false), json!(0), json!(1), json!(2), json!(true)] {
+        let body = json!({"size":1,"track_total_hits":tracking});
+        let search = engine.search_es(selection, body.clone()).await?;
+        let expected = search["hits"].get("total");
+        let first = engine
+            .search_es_with_scroll(selection, body, Some("1m"))
+            .await?;
+        assert_eq!(first["hits"].get("total"), expected);
+        let id = first["_scroll_id"].as_str().unwrap();
+        for _ in 0..2 {
+            let next = engine.continue_scroll(id, None).await?;
+            assert_eq!(next["hits"].get("total"), expected);
+        }
+    }
+    engine.shutdown().await
+}
+
+#[test]
 fn scroll_planning_waits_for_the_blocking_pool_and_releases_failed_reservations() {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -834,6 +964,43 @@ async fn populate_teams(e: &Engine) {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn collapse_validates_integer_limits_and_accepts_null_defaults() -> Result<()> {
+    let (_dir, engine) = fixture().await;
+    let selection = IndexSelection::One("one");
+    for (concurrency, from, size) in [(1, 0, 100), (16, 10_000, 0)] {
+        let body = json!({"collapse":{
+            "field":"team", "max_concurrent_group_searches":concurrency,
+            "inner_hits":{"from":from,"size":size}
+        }});
+        engine.search_es(selection, body).await?;
+    }
+    let defaults = json!({"collapse":{
+        "field":"team", "max_concurrent_group_searches":null,
+        "inner_hits":{"from":null,"size":null}
+    }});
+    engine.search_es(selection, defaults).await?;
+    for mut collapse in [
+        json!({"max_concurrent_group_searches":0}),
+        json!({"max_concurrent_group_searches":17}),
+        json!({"inner_hits":{"from":-1}}),
+        json!({"inner_hits":{"from":10_001,"size":0}}),
+        json!({"inner_hits":{"size":101}}),
+        json!({"inner_hits":{"size":"2"}}),
+    ] {
+        collapse["field"] = json!("team");
+        let body = json!({"collapse":collapse});
+        assert!(
+            matches!(
+                engine.search_es(selection, body).await,
+                Err(AppError::Invalid(_))
+            ),
+            "{collapse}"
+        );
+    }
+    engine.shutdown().await
 }
 
 #[tokio::test]

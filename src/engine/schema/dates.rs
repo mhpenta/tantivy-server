@@ -1,5 +1,7 @@
 //! Date and duration parsing shared by document ingestion and query bounds.
 
+use std::time::Duration;
+
 use chrono::{DateTime as ChronoDateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use serde_json::Value;
 use tantivy::DateTime;
@@ -231,46 +233,90 @@ fn parse_fixed_date(s: &str, boundary: DayBoundary) -> Option<DateTime> {
 
 /// Parse an Elasticsearch duration string (e.g. `5s`, `30m`, `7d`, `2w`, `100ms`, `500micros`, `1000nanos`)
 /// or numeric milliseconds into a `std::time::Duration`.
-pub fn parse_es_duration(raw: &str) -> Result<std::time::Duration> {
+pub fn parse_es_duration(raw: &str) -> Result<Duration> {
     let s = raw.trim();
     if s.is_empty() {
         return Err(AppError::Invalid("duration must not be empty".into()));
     }
     if let Ok(ms) = s.parse::<u64>() {
-        return Ok(std::time::Duration::from_millis(ms));
+        return Ok(Duration::from_millis(ms));
     }
+    let invalid = || AppError::Invalid(format!("invalid duration '{raw}'"));
     let split_idx = s
         .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .ok_or_else(|| AppError::Invalid(format!("invalid duration '{raw}'")))?;
-    let num: f64 = s[..split_idx]
-        .parse()
-        .map_err(|_| AppError::Invalid(format!("invalid duration '{raw}'")))?;
-    if !num.is_finite() || num < 0.0 {
-        return Err(AppError::Invalid(format!("invalid duration '{raw}'")));
+        .ok_or_else(invalid)?;
+    let (number, suffix) = s.split_at(split_idx);
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    if (whole.is_empty() && fraction.is_empty()) || fraction.contains('.') {
+        return Err(invalid());
     }
-    let unit = s[split_idx..].trim();
-    let nanos_f = match unit {
-        "nanos" | "ns" => num,
-        "micros" | "us" => num * 1_000.0,
-        "ms" => num * 1_000_000.0,
-        "s" => num * 1_000_000_000.0,
-        "m" => num * 60.0 * 1_000_000_000.0,
-        "h" => num * 3_600.0 * 1_000_000_000.0,
-        "d" => num * 86_400.0 * 1_000_000_000.0,
-        "w" => num * 7.0 * 86_400.0 * 1_000_000_000.0,
-        _ => {
+    let unit: u128 = match suffix.trim() {
+        "nanos" | "ns" => 1,
+        "micros" | "us" => 1_000,
+        "ms" => 1_000_000,
+        "s" => 1_000_000_000,
+        "m" => 60 * 1_000_000_000,
+        "h" => 3_600 * 1_000_000_000,
+        "d" => 86_400 * 1_000_000_000,
+        "w" => 604_800 * 1_000_000_000,
+        unit => {
             return Err(AppError::Invalid(format!(
                 "unsupported duration unit '{unit}' in '{raw}'"
             )))
         }
     };
-    Ok(std::time::Duration::from_nanos(nanos_f.round() as u64))
+    let whole = if whole.is_empty() {
+        0
+    } else {
+        whole.parse::<u128>().map_err(|_| invalid())?
+    };
+    // Keep one extra decimal place to round fractional nanoseconds half up.
+    let tenths = fraction.bytes().rev().fold(0u128, |carry, digit| {
+        u128::from(digit - b'0') * unit + carry / 10
+    });
+    let nanos = whole
+        .checked_mul(unit)
+        .and_then(|n| n.checked_add((tenths + 5) / 10))
+        .ok_or_else(invalid)?;
+    let seconds = u64::try_from(nanos / 1_000_000_000).map_err(|_| invalid())?;
+    Ok(Duration::new(seconds, (nanos % 1_000_000_000) as u32))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn durations_preserve_large_units_and_round_fractional_nanoseconds() -> Result<()> {
+        for ms in [20_000_000_000_000u64, u64::MAX] {
+            assert_eq!(
+                parse_es_duration(&format!("{ms}ms"))?,
+                parse_es_duration(&ms.to_string())?
+            );
+        }
+        assert_eq!(
+            parse_es_duration("18446744073709551615.999999999s")?,
+            Duration::MAX
+        );
+        assert_eq!(parse_es_duration("1.5m")?, Duration::from_secs(90));
+        assert_eq!(parse_es_duration(".5ns")?, Duration::from_nanos(1));
+        assert_eq!(
+            parse_es_duration("0.49999999999999999999ns")?,
+            Duration::ZERO
+        );
+        assert_eq!(parse_es_duration("0.9999999995s")?, Duration::from_secs(1));
+        for raw in [
+            "18446744073709551616s",
+            "18446744073709551615.9999999995s",
+            "1.2.3ms",
+            ".ns",
+            "-1s",
+        ] {
+            assert!(parse_es_duration(raw).is_err(), "{raw}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn partial_dates_include_the_complete_utc_period() {

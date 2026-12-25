@@ -1,12 +1,11 @@
-use std::borrow::Cow;
-
 use axum::body::Bytes;
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Value;
 use uuid::Uuid;
 
+use super::document::UpdateRequest;
+use super::json::AppJson;
 use crate::engine::{
     compat::BulkDetailRef,
     routing::{BulkResolver, PreparedBulkBuilder, PreparedBulkPlan},
@@ -186,8 +185,20 @@ struct ParsedMetaSpec {
     id: Option<ParsedId>,
 }
 
+// Match keys directly in the deserializer, including escaped spellings.
+#[derive(Deserialize)]
+#[serde(field_identifier)]
+enum MetaKey {
+    #[serde(rename = "_index")]
+    Index,
+    #[serde(rename = "_id")]
+    Id,
+    #[serde(other)]
+    Other,
+}
+
 struct ParsedMetaLine {
-    action: String,
+    action: Operation,
     spec: ParsedMetaSpec,
 }
 
@@ -209,11 +220,11 @@ impl<'de> Deserialize<'de> for ParsedMetaSpec {
             ) -> std::result::Result<Self::Value, A::Error> {
                 let mut index = None;
                 let mut id = None;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "_index" => index = map.next_value::<OptionString>()?.0,
-                        "_id" => id = Some(map.next_value::<BulkIdValue>()?.0),
-                        _ => {
+                while let Some(key) = map.next_key()? {
+                    match key {
+                        MetaKey::Index => index = map.next_value::<OptionString>()?.0,
+                        MetaKey::Id => id = Some(map.next_value::<BulkIdValue>()?.0),
+                        MetaKey::Other => {
                             map.next_value::<IgnoredAny>()?;
                         }
                     }
@@ -287,8 +298,18 @@ impl<'de> Deserialize<'de> for BulkIdValue {
     }
 }
 
+// Keep the typed operation on the normal path and retain the original
+// spelling of unknown actions for the Elasticsearch-compatible error.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ActionKey {
+    Known(Operation),
+    Unsupported(String),
+}
+
 enum MetaLineOutcome {
     Ok(ParsedMetaLine),
+    Unsupported(String),
     NotObject,
     WrongKeyCount,
     SpecNotObject,
@@ -308,7 +329,7 @@ impl<'de> Deserialize<'de> for MetaLineOutcome {
                 self,
                 mut map: A,
             ) -> std::result::Result<Self::Value, A::Error> {
-                let Some(action) = map.next_key::<String>()? else {
+                let Some(action) = map.next_key()? else {
                     return Ok(MetaLineOutcome::WrongKeyCount);
                 };
                 let spec_opt: SpecOrOther = map.next_value()?;
@@ -317,9 +338,14 @@ impl<'de> Deserialize<'de> for MetaLineOutcome {
                     while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
                     return Ok(MetaLineOutcome::WrongKeyCount);
                 }
-                match spec_opt.0 {
-                    Some(spec) => Ok(MetaLineOutcome::Ok(ParsedMetaLine { action, spec })),
-                    None => Ok(MetaLineOutcome::SpecNotObject),
+                match (action, spec_opt.0) {
+                    (ActionKey::Known(action), Some(spec)) => {
+                        Ok(MetaLineOutcome::Ok(ParsedMetaLine { action, spec }))
+                    }
+                    (ActionKey::Unsupported(name), Some(_)) => {
+                        Ok(MetaLineOutcome::Unsupported(name))
+                    }
+                    (_, None) => Ok(MetaLineOutcome::SpecNotObject),
                 }
             }
             ignore_json_values!(
@@ -384,6 +410,11 @@ pub(super) fn parse_bulk_prepared(
             .map_err(|e| AppError::Invalid(format!("bulk action line {}: {e}", i + 1)))?
         {
             MetaLineOutcome::Ok(meta) => meta,
+            MetaLineOutcome::Unsupported(name) => {
+                return Err(AppError::Invalid(format!(
+                    "unsupported bulk action '{name}'"
+                )));
+            }
             MetaLineOutcome::NotObject => {
                 return Err(AppError::Invalid(format!(
                     "bulk action line {} must be an object",
@@ -404,7 +435,7 @@ pub(super) fn parse_bulk_prepared(
             }
         };
 
-        let action_name = meta.action.as_str();
+        let op = meta.action;
         let (id, auto_id) = match meta.spec.id {
             Some(ParsedId::Valid(id)) => (id, false),
             Some(ParsedId::Invalid) => {
@@ -413,10 +444,11 @@ pub(super) fn parse_bulk_prepared(
                     i + 1
                 )));
             }
-            None if matches!(action_name, "update" | "delete") => {
+            None if matches!(op, Operation::Update | Operation::Delete) => {
                 return Err(AppError::Invalid(format!(
-                    "bulk action line {}: {action_name} requires _id",
-                    i + 1
+                    "bulk action line {}: {} requires _id",
+                    i + 1,
+                    op.label()
                 )));
             }
             None => (Uuid::new_v4().to_string(), true),
@@ -431,21 +463,17 @@ pub(super) fn parse_bulk_prepared(
                 AppError::Invalid(format!("bulk action line {} missing _index", i + 1))
             })?;
 
-        match action_name {
-            "delete" => match builder.resolve_target(idx_name) {
+        match op {
+            Operation::Delete => match builder.resolve_target(idx_name) {
                 Ok(target) => builder.push_open(idx_name, target, PreparedAction::Delete { id }),
                 Err(err) => builder.push_unresolved(idx_name, err, Operation::Delete, id),
             },
-            "index" | "create" => {
+            Operation::Index | Operation::Create => {
                 let Some((doc_i, doc_line)) = lines.next() else {
                     return Err(AppError::Invalid(format!(
-                        "bulk {action_name} missing document body"
+                        "bulk {} missing document body",
+                        op.label()
                     )));
-                };
-                let op = if action_name == "create" {
-                    Operation::Create
-                } else {
-                    Operation::Index
                 };
                 let trimmed = doc_line.trim();
                 match builder.resolve_target(idx_name) {
@@ -472,23 +500,18 @@ pub(super) fn parse_bulk_prepared(
                     }
                 }
             }
-            "update" => {
+            Operation::Update => {
                 let Some((doc_i, doc_line)) = lines.next() else {
                     return Err(AppError::Invalid(
                         "bulk update missing document body".into(),
                     ));
                 };
-                let mut body_val: Value = serde_json::from_str(doc_line).map_err(|e| {
+                let AppJson(UpdateRequest {
+                    doc,
+                    doc_as_upsert: upsert,
+                }) = serde_json::from_str(doc_line).map_err(|e| {
                     AppError::Invalid(format!("bulk update line {}: {e}", doc_i + 1))
                 })?;
-                let doc = body_val
-                    .get_mut("doc")
-                    .map(Value::take)
-                    .ok_or_else(|| AppError::Invalid("bulk update body requires 'doc'".into()))?;
-                let upsert = body_val
-                    .get("doc_as_upsert")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
                 match builder.resolve_target(idx_name) {
                     Ok(target) => builder.push_open(
                         idx_name,
@@ -497,11 +520,6 @@ pub(super) fn parse_bulk_prepared(
                     ),
                     Err(err) => builder.push_unresolved(idx_name, err, Operation::Update, id),
                 }
-            }
-            other => {
-                return Err(AppError::Invalid(format!(
-                    "unsupported bulk action '{other}'"
-                )));
             }
         }
     }

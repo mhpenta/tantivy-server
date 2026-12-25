@@ -1,9 +1,27 @@
 server:
-  # Use "0.0.0.0" to accept remote connections. Enable auth first.
+  # Keep loopback for local use or a same-host proxy. Enable auth and TLS before remote access.
   host: "127.0.0.1"
   port: 9200
   request_timeout_secs: 30
   max_request_body_mb: 100
+  # Shared by both APIs except probes and /_metrics. Zero disables each limit independently.
+  requests_per_second: 0 # Allows up to one second of burst traffic
+  max_concurrent_requests: 0
+
+# One listener on server.host and server.port. Select one mode here or via TANTIVY_SERVER_TLS_MODE.
+tls:
+  mode: off # Plain HTTP
+  # For manual HTTPS, replace the mode above with the following settings.
+  # mode: manual
+  # cert_path: /etc/tantivy/fullchain.pem
+  # key_path: /etc/tantivy/privkey.pem
+  # reload_interval_secs: 30
+  # For Let's Encrypt, route public TCP 443 directly to this listener.
+  # mode: acme
+  # domain: search.example.com
+  # email: ops@example.com # Optional
+  # cache_dir: ./data/acme # Persistent and separate from index storage. Use mode 0700 on Unix.
+  # staging: true # Test first. Omit or set false for production.
 
 data:
   dir: "./data/indexes"
@@ -21,9 +39,10 @@ writer:
   group_commit_window_ms: 10
 
 auth:
-  # When enabled, api_keys needs at least one key. Generate one with: openssl rand -hex 32
+  # When enabled, set at least one key across the two lists. Generate each with openssl rand -hex 32.
   enabled: false
-  api_keys: []
+  api_keys: [] # Administrative keys. The YAML alias admin_api_keys is also accepted.
+  read_only_api_keys: [] # Reads across all indexes
 
 cors:
   # Browser origins allowed to call the API, e.g. ["https://app.example.com"].

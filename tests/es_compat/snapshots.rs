@@ -119,8 +119,10 @@ async fn retention_validates_all_survivors_before_deleting_any_snapshot() {
 async fn multi_index_restore_validates_the_last_index_before_replacing_the_first() {
     let data = TempDir::new().unwrap();
     let backup = TempDir::new().unwrap();
+    let downloads = TempDir::new().unwrap();
     let cfg = BackupConfig {
         store: backup.path().display().to_string(),
+        temp_dir: downloads.path().display().to_string(),
         ..Default::default()
     };
     let (app, engine) = test_app_with_backup(&data, Some(cfg));
@@ -154,6 +156,14 @@ async fn multi_index_restore_validates_the_last_index_before_replacing_the_first
         let (status, body, _) =
             send_json(&app, Method::POST, "/_snapshot/both/_restore", None).await;
         assert_eq!(status, expected_status, "{body}");
+        assert!(downloads.path().read_dir().unwrap().next().is_none());
+        for entry in data.path().read_dir().unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".creating-restore-"),
+                "{name:?}"
+            );
+        }
         for name in ["first", "second"] {
             let doc = request_ok(&app, Method::GET, &format!("/{name}/_doc/1"), None).await;
             assert_eq!(doc["_source"]["v"], expected_version);

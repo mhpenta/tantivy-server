@@ -83,6 +83,8 @@ pub struct IndexInfo {
     pub doc_count: u64,
     pub deleted_docs: u64,
     pub segment_count: usize,
+    /// Size of regular files in the index directory. `ManagedIndex::info`
+    /// reports zero when it cannot read the directory.
     pub disk_size_bytes: u64,
     pub created_at: DateTime<Utc>,
     pub aliases: Vec<String>,
@@ -120,6 +122,15 @@ pub struct BulkItemResult {
     pub result: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Value>,
+}
+
+// Only a failure to acquire the writer leaves us with the original actions.
+pub(super) enum BulkFailure {
+    BeforeDispatch {
+        error: AppError,
+        actions: Vec<PreparedAction>,
+    },
+    Writer(AppError),
 }
 
 struct OpenHandle {
@@ -226,7 +237,8 @@ impl IndexState {
 // cancellation, return it to its previous state after the files are back.
 pub(super) struct PausedIndex {
     index: Arc<ManagedIndex>,
-    state: OwnedRwLockWriteGuard<IndexState>,
+    state: Option<OwnedRwLockWriteGuard<IndexState>>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl PausedIndex {
@@ -235,21 +247,44 @@ impl PausedIndex {
     }
 
     pub(super) fn retire(mut self) {
-        self.state.lifecycle = Lifecycle::Retired;
+        if let Some(mut state) = self.state.take() {
+            state.lifecycle = Lifecycle::Retired;
+        }
+    }
+
+    // Only a writer that was running before the swap needs to be restarted.
+    fn take_paused(&mut self) -> Option<OwnedRwLockWriteGuard<IndexState>> {
+        self.state
+            .take()
+            .filter(|s| matches!(s.lifecycle, Lifecycle::Paused))
+    }
+
+    // Failures on the blocking worker can report both the original cause
+    // and any failure to resume the previous writer.
+    pub(super) fn rollback_blocking(mut self, cause: AppError) -> AppError {
+        if let Some(state) = self.take_paused() {
+            if let Err(error) = self.index.resume_blocking(state) {
+                return AppError::Internal(format!(
+                    "{cause}, failed to reopen index '{}': {error}",
+                    self.index.name
+                ));
+            }
+        }
+        cause
     }
 }
 
 impl Drop for PausedIndex {
     fn drop(&mut self) {
-        if matches!(self.state.lifecycle, Lifecycle::Paused) {
-            let idx = &self.index;
-            match open_handle(&idx.dir, &idx.schema, &idx.writer_cfg) {
-                Ok(handle) => self.state.lifecycle = Lifecycle::Open(Box::new(handle)),
-                Err(error) => {
-                    self.state.lifecycle = Lifecycle::Stopped;
-                    tracing::error!(index = %idx.name, %error, "failed to reopen previous index")
+        // Cancellation or unwinding can drop the guard on an async worker.
+        // Move the lock with the recovery job so no reader sees a partial swap.
+        if let Some(state) = self.take_paused() {
+            let index = Arc::clone(&self.index);
+            self.runtime.spawn_blocking(move || {
+                if let Err(error) = index.resume_blocking(state) {
+                    tracing::error!(index = %index.name, %error, "failed to reopen previous index");
                 }
-            }
+            });
         }
     }
 }
@@ -289,9 +324,21 @@ impl ManagedIndex {
         &self.name
     }
 
-    pub(super) fn load_from_dir(dir: PathBuf, writer_cfg: WriterConfig) -> Result<Self> {
-        let meta = load_metadata(&dir)?;
+    pub(super) fn from_metadata(
+        dir: PathBuf,
+        meta: IndexMetadata,
+        writer_cfg: WriterConfig,
+    ) -> Result<Self> {
         let schema = Arc::new(CompiledSchema::from_spec(meta.schema_spec.clone()));
+        Self::from_schema(dir, meta, schema, writer_cfg)
+    }
+
+    pub(super) fn from_schema(
+        dir: PathBuf,
+        meta: IndexMetadata,
+        schema: Arc<CompiledSchema>,
+        writer_cfg: WriterConfig,
+    ) -> Result<Self> {
         let name = meta.name.clone();
         let lifecycle = if meta.closed {
             Lifecycle::Closed
@@ -304,27 +351,6 @@ impl ManagedIndex {
             schema,
             writer_cfg,
             state: Arc::new(RwLock::new(IndexState { meta, lifecycle })),
-            in_flight_searches: Arc::new(AtomicUsize::new(0)),
-        })
-    }
-
-    pub(super) fn from_created(
-        dir: PathBuf,
-        meta: IndexMetadata,
-        schema: Arc<CompiledSchema>,
-        writer_cfg: WriterConfig,
-    ) -> Result<Self> {
-        let name = meta.name.clone();
-        let handle = open_handle(&dir, &schema, &writer_cfg)?;
-        Ok(Self {
-            name,
-            dir,
-            schema,
-            writer_cfg,
-            state: Arc::new(RwLock::new(IndexState {
-                meta,
-                lifecycle: Lifecycle::Open(Box::new(handle)),
-            })),
             in_flight_searches: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -350,9 +376,9 @@ impl ManagedIndex {
             return info;
         }
         let dir = self.dir.clone();
-        info.disk_size_bytes = tokio::task::spawn_blocking(move || {
+        info.disk_size_bytes = crate::blocking(move || {
             let _guard = guard;
-            dir_size(&dir)
+            Ok(dir_size(&dir)?)
         })
         .await
         .unwrap_or_else(|error| {
@@ -430,24 +456,36 @@ impl ManagedIndex {
     }
 
     pub(super) async fn pause(self: &Arc<Self>) -> Result<PausedIndex> {
-        let mut paused = PausedIndex {
+        let mut state = self.writable_state().await?;
+        let handle = state.lifecycle.take_open(Lifecycle::Paused);
+        let paused = PausedIndex {
             index: Arc::clone(self),
-            state: self.writable_state().await?,
+            state: Some(state),
+            runtime: tokio::runtime::Handle::current(),
         };
-        let Some(handle) = paused.state.lifecycle.take_open(Lifecycle::Paused) else {
+        let Some(handle) = handle else {
             return Ok(paused);
         };
-        tokio::task::spawn_blocking(move || {
-            handle.shutdown()?;
-            Ok(paused)
+        crate::blocking(move || match handle.shutdown() {
+            Ok(()) => Ok(paused),
+            Err(error) => Err(paused.rollback_blocking(error)),
         })
-        .await?
+        .await
+    }
+
+    fn resume_blocking(&self, mut state: OwnedRwLockWriteGuard<IndexState>) -> Result<()> {
+        state.lifecycle = Lifecycle::Stopped;
+        let handle = open_handle(&self.dir, &self.schema, &self.writer_cfg)?;
+        state.lifecycle = Lifecycle::Open(Box::new(handle));
+        Ok(())
     }
 
     async fn stop_writer(&self, reason: StopReason) -> Result<()> {
         let mut state = self.writable_state().await?;
-        if state.lifecycle.handle().is_none() {
-            return Ok(());
+        match (&state.lifecycle, &reason) {
+            // A failed reopen stops the writer without persisting a close.
+            (Lifecycle::Open(_), _) | (Lifecycle::Stopped, StopReason::Close) => {}
+            _ => return Ok(()),
         }
         let dir = self.dir.clone();
         // The worker owns the state through both persistence and shutdown,
@@ -463,7 +501,7 @@ impl ManagedIndex {
                 }
                 StopReason::Shutdown => Lifecycle::Stopped,
             };
-            if let Some(handle) = state.lifecycle.take_open(next) {
+            if let Lifecycle::Open(handle) = std::mem::replace(&mut state.lifecycle, next) {
                 handle.shutdown()?;
             }
             Ok(())
@@ -509,7 +547,7 @@ impl ManagedIndex {
         let src_dir = self.dir.clone();
         let dst_dir = dest_dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            let info = state.info(dir_size(&src_dir), pinned_searcher.as_ref());
+            let info = state.info(dir_size(&src_dir)?, pinned_searcher.as_ref());
             copy_index_dir(&src_dir, &dst_dir)?;
             Ok(info)
         })
@@ -708,24 +746,14 @@ impl ManagedIndex {
             .await
     }
 
-    pub(crate) async fn bulk_prepared(
+    pub(super) async fn bulk_prepared(
         &self,
         actions: Vec<PreparedAction>,
         refresh: RefreshPolicy,
-    ) -> std::result::Result<Vec<super::BulkItem>, (AppError, Vec<(super::Operation, String)>)>
-    {
+    ) -> std::result::Result<Vec<super::BulkItem>, BulkFailure> {
         let writer = match self.clone_writer().await {
             Ok(w) => w,
-            Err(err) => {
-                let ids = actions
-                    .into_iter()
-                    .map(|a| {
-                        let (op, id) = a.identity();
-                        (op, id.to_owned())
-                    })
-                    .collect();
-                return Err((err, ids));
-            }
+            Err(error) => return Err(BulkFailure::BeforeDispatch { error, actions }),
         };
         writer
             .bulk_prepared(
@@ -735,7 +763,7 @@ impl ManagedIndex {
                 refresh,
             )
             .await
-            .map_err(|err| (err, Vec::new()))
+            .map_err(BulkFailure::Writer)
     }
 
     pub async fn delete_by_query(&self, query: Value, refresh: RefreshPolicy) -> Result<u64> {
@@ -792,7 +820,7 @@ fn open_handle(
         .reload_policy(ReloadPolicy::Manual)
         .warmers(vec![Arc::downgrade(&warmer) as Weak<dyn Warmer>])
         .try_into()?;
-    let writer = GroupCommitWriter::spawn(index.clone(), reader.clone(), writer_cfg)?;
+    let writer = GroupCommitWriter::spawn(&index, reader.clone(), writer_cfg)?;
     Ok(OpenHandle {
         index,
         reader,

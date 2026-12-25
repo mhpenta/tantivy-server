@@ -228,9 +228,17 @@ pub(super) fn execute(raw: &Value, shards: &[AggContext<'_>]) -> Result<PartialA
         }
     }
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let buckets=ranked.into_iter().take(size).map(|(score,key,count,bg)|json!({"key":key,"doc_count":count,"score":score,"bg_count":bg})).collect::<Vec<_>>();
+    let buckets = ranked
+        .into_iter()
+        .take(size)
+        .map(|(score, key, count, bg)| {
+            json!({"key":key,"doc_count":count,"score":score,"bg_count":bg})
+        })
+        .collect();
+    let mut value = json!({"doc_count":fg.docs,"bg_count":background});
+    value["buckets"] = Value::Array(buckets);
     Ok(PartialAggregation {
-        value: json!({"doc_count":fg.docs,"bg_count":background,"buckets":buckets}),
+        value,
         total: Some(fg.docs),
     })
 }

@@ -3,10 +3,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use super::{index::ScrollReader, SearchRequest, SearchResponse, TotalHits};
+use super::{index::ScrollReader, SearchRequest, SearchResponse, TrackTotalHits};
 use parking_lot::Mutex;
 use tantivy::query::EnableScoring;
 use tantivy::{DocAddress, Score, Searcher, TERMINATED};
+use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::engine::fast_field_cache::FastFieldCache;
@@ -50,6 +51,7 @@ impl ScrollCursor {
 
 struct ScrollOptions {
     page_size: usize,
+    track_total_hits: TrackTotalHits,
     track_scores: bool,
     force_scoring: bool,
     has_explicit_sort: bool,
@@ -103,6 +105,7 @@ impl ScrollContext {
             expires_at: Instant::now() + ttl,
             options: ScrollOptions {
                 page_size: request.size,
+                track_total_hits: request.track_total_hits,
                 track_scores: request.track_scores,
                 force_scoring: request.requires_scoring_for_filter(),
                 has_explicit_sort: request.sort.is_some(),
@@ -114,20 +117,28 @@ impl ScrollContext {
         })
     }
 
-    fn next_page(&mut self, ttl_override: Option<Duration>) -> Result<SearchResponse> {
+    fn advance(&mut self, next: ScrollProgress, ttl_override: Option<Duration>) {
+        self.progress = next;
+        if let Some(ttl) = ttl_override {
+            self.options.ttl = ttl;
+        }
+        self.expires_at = Instant::now() + self.options.ttl;
+    }
+
+    fn prepare_page(&self) -> Result<(SearchResponse, ScrollProgress)> {
         if self.shards.iter().any(|s| s.lifetime.strong_count() == 0) {
             return Err(AppError::ScrollNotFound);
         }
         let started = Instant::now();
-        let ttl = ttl_override.unwrap_or(self.options.ttl);
-        self.options.ttl = ttl;
-        self.expires_at = Instant::now() + ttl;
 
         let (after, stats) = match &self.progress {
             ScrollProgress::Initial => (None, None),
             ScrollProgress::Active { after, stats } => (Some(after), Some(*stats)),
             ScrollProgress::Exhausted(stats) => {
-                return Ok(self.format_response(started, *stats, Vec::new()));
+                return Ok((
+                    self.format_response(started, *stats, Vec::new()),
+                    ScrollProgress::Exhausted(*stats),
+                ));
             }
         };
 
@@ -253,10 +264,7 @@ impl ScrollContext {
             )?;
         }
 
-        // A failed document read must leave the entire page available for retry.
-        self.progress = next;
-        self.expires_at = Instant::now() + ttl;
-        Ok(self.format_response(started, stats, hits))
+        Ok((self.format_response(started, stats, hits), next))
     }
 
     fn format_response(
@@ -269,7 +277,7 @@ impl ScrollContext {
             took_ms: started.elapsed().as_millis() as u64,
             hits,
             targets: self.shards.len(),
-            total: Some(TotalHits::Exact(stats.total)),
+            total: self.options.track_total_hits.report(stats.total),
             max_score: stats.max_score,
             scroll_id: Some(self.id.clone()),
             aggregations: None,
@@ -277,14 +285,31 @@ impl ScrollContext {
     }
 }
 
+/// Trusted engine callers and administrators manage every scroll. Readers
+/// can only use their own. Never include a key digest in debug output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScrollAccess {
+    Unrestricted,
+    Reader([u8; 32]),
+}
+
 struct ScrollEntry {
+    owner: ScrollAccess,
     // Independent of the page lock so invalidation never skips a busy scroll.
     indexes: Vec<(String, Weak<()>)>,
     // Reserve capacity while planning. Publish the cursor only after page one succeeds.
-    context: Option<Arc<Mutex<ScrollContext>>>,
+    context: Option<Arc<AsyncMutex<ScrollContext>>>,
 }
 
 impl ScrollEntry {
+    fn authorize(&self, access: ScrollAccess) -> Result<()> {
+        if access == ScrollAccess::Unrestricted || access == self.owner {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden)
+        }
+    }
+
     fn is_live(&self) -> bool {
         self.indexes
             .iter()
@@ -352,7 +377,7 @@ impl ScrollManager {
                 && entry
                     .context
                     .as_ref()
-                    .and_then(|ctx| ctx.try_lock())
+                    .and_then(|ctx| ctx.try_lock().ok())
                     .is_none_or(|guard| guard.expires_at > now)
         });
     }
@@ -363,12 +388,14 @@ impl ScrollManager {
         request: SearchRequest,
         now_ms: i64,
         ttl: Duration,
+        owner: ScrollAccess,
     ) -> Result<SearchResponse> {
         Self::validate_ttl(ttl)?;
         self.sweep_expired();
 
         let id = Uuid::new_v4().simple().to_string();
         let entry = ScrollEntry {
+            owner,
             indexes: readers
                 .iter()
                 .map(|s| (s.index_name.clone(), s.lifetime.clone()))
@@ -393,7 +420,8 @@ impl ScrollManager {
         };
         let (context, page) = crate::blocking(move || {
             let mut context = ScrollContext::plan(id, readers, request, now_ms, ttl)?;
-            let page = context.next_page(None)?;
+            let (page, next) = context.prepare_page()?;
+            context.advance(next, None);
             Ok((context, page))
         })
         .await?;
@@ -404,7 +432,7 @@ impl ScrollManager {
             .get_mut(&context.id)
             .filter(|entry| entry.is_live())
             .ok_or(AppError::ScrollNotFound)?;
-        entry.context = Some(Arc::new(Mutex::new(context)));
+        entry.context = Some(Arc::new(AsyncMutex::new(context)));
         registration.id = None;
         Ok(page)
     }
@@ -413,6 +441,7 @@ impl ScrollManager {
         &self,
         scroll_id: &str,
         ttl_override: Option<Duration>,
+        access: ScrollAccess,
     ) -> Result<SearchResponse> {
         if scroll_id.trim().is_empty() {
             return Err(AppError::Invalid("scroll_id is required".into()));
@@ -423,32 +452,52 @@ impl ScrollManager {
 
         let ctx = {
             let map = self.scrolls.lock();
-            map.get(scroll_id).and_then(|entry| entry.context.clone())
+            let entry = map.get(scroll_id).ok_or(AppError::ScrollNotFound)?;
+            entry.authorize(access)?;
+            entry.context.clone()
         }
         .ok_or(AppError::ScrollNotFound)?;
 
+        // Serialize requests through publication, but let the caller advance
+        // the cursor. A detached blocking task can only prepare a page.
+        let guard = ctx.lock_owned().await;
         let result = crate::blocking(move || {
-            let mut guard = ctx.lock();
             if Instant::now() > guard.expires_at {
                 return Err(AppError::ScrollNotFound);
             }
-            guard.next_page(ttl_override)
+            let (page, next) = guard.prepare_page()?;
+            Ok((guard, page, next))
         })
         .await;
 
-        if matches!(result, Err(AppError::ScrollNotFound)) {
-            let mut map = self.scrolls.lock();
-            map.remove(scroll_id);
+        match result {
+            Ok((mut guard, page, next)) => {
+                guard.advance(next, ttl_override);
+                Ok(page)
+            }
+            Err(AppError::ScrollNotFound) => {
+                self.scrolls.lock().remove(scroll_id);
+                Err(AppError::ScrollNotFound)
+            }
+            Err(error) => Err(error),
         }
-        result
     }
 
-    pub fn clear(&self, selection: ScrollSelection<'_>) -> Result<usize> {
+    pub fn clear(&self, selection: ScrollSelection<'_>, access: ScrollAccess) -> Result<usize> {
         let ids = match selection {
+            ScrollSelection::All if access != ScrollAccess::Unrestricted => {
+                return Err(AppError::Forbidden);
+            }
             ScrollSelection::All => return Ok(self.clear_all()),
             ScrollSelection::Ids(ids) => ids,
         };
         let mut map = self.scrolls.lock();
+        // Check the entire batch under the same lock before freeing any cursor.
+        if access != ScrollAccess::Unrestricted {
+            for entry in ids.iter().filter_map(|id| map.get(id)) {
+                entry.authorize(access)?;
+            }
+        }
         let freed = ids.iter().filter(|id| map.remove(*id).is_some()).count();
         if freed == 0 {
             return Err(AppError::ScrollNotFound);
@@ -707,7 +756,7 @@ mod tests {
             let (locked, ready) = tokio::sync::oneshot::channel();
             let (release, wait) = std::sync::mpsc::channel();
             let page = tokio::task::spawn_blocking(move || {
-                let _guard = context.lock();
+                let _guard = context.blocking_lock();
                 locked.send(()).unwrap();
                 wait.recv().unwrap();
             });

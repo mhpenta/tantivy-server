@@ -150,11 +150,11 @@ pub(super) fn compile_match_field(
 pub(super) fn compile_phrase_field(
     field_name: &str,
     options: PhraseOptions<'_>,
-    schema: &CompiledSchema,
-    index: &Index,
+    ctx: CompileContext<'_>,
     mode: ClauseMode,
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
+    let CompileContext { schema, index, .. } = ctx;
     let PhraseOptions {
         text,
         slop,
@@ -174,6 +174,10 @@ pub(super) fn compile_phrase_field(
         return Ok(Box::new(EmptyQuery));
     }
 
+    if max_expansions.is_some() {
+        // Resolve deletes against the same global prefix expansion as searches.
+        ctx.requires_searcher.set(true);
+    }
     let query = phrase_query(handle, &tokens, slop, max_expansions);
     if mode == ClauseMode::Scoring {
         hl.add_analyzed_phrase(field_name, tokens, slop, max_expansions.is_some());
@@ -244,9 +248,7 @@ pub(super) fn compile_dis_max(
 
 pub(super) fn compile_multi_match(
     options: MultiMatchOptions<'_>,
-    now_ms: i64,
-    schema: &CompiledSchema,
-    index: &Index,
+    ctx: CompileContext<'_>,
     clause_mode: ClauseMode,
     hl: &mut HighlightSpec,
 ) -> Result<Box<dyn Query>> {
@@ -273,8 +275,7 @@ pub(super) fn compile_multi_match(
                     boost: field_boost,
                     ..phrase
                 },
-                schema,
-                index,
+                ctx,
                 clause_mode,
                 hl,
             )?,
@@ -283,9 +284,9 @@ pub(super) fn compile_multi_match(
                 compile_match_field(
                     name,
                     input,
-                    now_ms,
-                    schema,
-                    index,
+                    ctx.now_ms,
+                    ctx.schema,
+                    ctx.index,
                     clause_mode.standalone(),
                     hl,
                 )?

@@ -170,19 +170,17 @@ pub(super) fn compute_disk_usage(searcher: &Searcher) -> Result<IndexDiskUsage> 
     })
 }
 
-pub(super) fn dir_size(path: &Path) -> u64 {
+// Match copy_index_dir: count regular files and never follow symlinks.
+pub(super) fn dir_size(path: &Path) -> std::io::Result<u64> {
     let mut total = 0u64;
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            // Reuse the size lookup for the file type. Only directories
-            // and symlinks need a path or a second filesystem call.
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.is_dir() || (meta.is_symlink() && entry.path().is_dir()) {
-                total += dir_size(&entry.path());
-            } else {
-                total += meta.len();
-            }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            total += dir_size(&entry.path())?;
+        } else if meta.is_file() {
+            total += meta.len();
         }
     }
-    total
+    Ok(total)
 }

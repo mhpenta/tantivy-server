@@ -38,6 +38,102 @@ async fn bulk_accepts_payloads_larger_than_axum_2mb_default_limit() {
 }
 
 #[tokio::test]
+async fn closed_bulk_target_preserves_item_ids_and_actions() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    engine
+        .create_index("docs", Default::default())
+        .await
+        .unwrap();
+    engine.close_index("docs").await.unwrap();
+    let payload = r#"{"index":{"_index":"docs","_id":"a"}}
+{}
+{"delete":{"_ind\u0065x":"docs","_i\u0064":2,"ignored":{"a":1}}}
+"#;
+    let (status, response) = send_raw(&app, Method::POST, "/_bulk", payload).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["errors"], true);
+    for (i, (action, id)) in [("index", "a"), ("delete", "2")].into_iter().enumerate() {
+        let item = &response["items"][i][action];
+        assert_eq!(item["_id"], id);
+        assert_eq!(item["_index"], "docs");
+        assert_eq!(item["error"]["type"], "index_closed_exception");
+    }
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn single_index_bulk_reports_commit_failure_for_the_whole_request() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    engine
+        .create_index("docs", Default::default())
+        .await
+        .unwrap();
+    let url = "/docs/_bulk?refresh=wait_for";
+    let (status, body) =
+        send_raw(&app, Method::POST, url, "{\"index\":{\"_id\":\"a\"}}\n{}\n").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["errors"], false);
+    // The writer accepts the delete but cannot publish its commit.
+    let live = dir.path().join("docs");
+    let offline = dir.path().join("offline");
+    std::fs::rename(&live, &offline).unwrap();
+    let (status, response) =
+        send_raw(&app, Method::POST, url, "{\"delete\":{\"_id\":\"a\"}}\n").await;
+    std::fs::rename(offline, live).unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{response}");
+    assert!(response.get("items").is_none());
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bulk_updates_validate_upsert_before_applying_any_writes() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    engine
+        .create_index("docs", Default::default())
+        .await
+        .unwrap();
+    let index = engine.get_index("docs").await.unwrap();
+    let path = "/docs/_bulk?refresh=wait_for";
+    let payload = r#"{"index":{"_id":"first"}}
+{}
+{"upd\u0061te":{"_id":"second"}}
+{"doc":{"n":2},"doc_as_upsert":"yes"}
+"#;
+    for invalid in [
+        payload.to_owned(),
+        payload.replace("\"yes\"", "null"),
+        payload.replace("\"yes\"", "1"),
+        payload.replace(
+            r#"{"doc":{"n":2},"doc_as_upsert":"yes"}"#,
+            r#"[{"n":2},true]"#,
+        ),
+    ] {
+        let (status, _) = send_raw(&app, Method::POST, path, &invalid).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+        assert_eq!(index.count(None).await.unwrap(), 0);
+    }
+    let unknown = payload.replace(r#"upd\u0061te"#, r#"merg\u0065"#);
+    let (status, body) = send_raw(&app, Method::POST, path, &unknown).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["reason"], "unsupported bulk action 'merge'");
+    assert_eq!(index.count(None).await.unwrap(), 0);
+
+    let valid = payload.replace("\"yes\"", "true");
+    let (status, body) = send_raw(&app, Method::POST, path, &valid).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["items"][1]["update"]["result"], "created");
+    assert_eq!(index.count(None).await.unwrap(), 2);
+    let omitted = payload.replace(r#","doc_as_upsert":"yes""#, "");
+    let (status, body) = send_raw(&app, Method::POST, path, &omitted).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["items"][1]["update"]["result"], "updated");
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn bulk_responses_follow_input_order_across_indexes() {
     let dir = TempDir::new().unwrap();
     let (app, engine) = test_app(&dir);

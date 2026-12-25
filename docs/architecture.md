@@ -11,11 +11,11 @@ The server supports a subset of the Elasticsearch v8 API. It sends the `X-Elasti
 | Search and count | `/_search` and `/_count` accept a query body or a `q` URL parameter. A supplied `q` takes precedence. Use `/{index}/_search` or `/{index}/_count` to target specific indexes. |
 | Multiple searches | GET or POST to `/_msearch` or `/{index}/_msearch` with up to 32 NDJSON header and body pairs. See [batch searches and passage discovery](#batch-searches-and-passage-discovery). |
 | Pagination | `from + size` is limited to 10,000. Use `search_after` for deeper pages or a scroll for a fixed view of the results. |
-| Scroll | Each keep-alive is limited to five minutes. The server rejects scroll requests with `from > 0`, `search_after`, `collapse`, or aggregations. |
+| Scroll | Each page honors the original `track_total_hits` setting. Each keep-alive is limited to five minutes. A read-only key may continue or clear only its own scrolls. Clearing `_all` requires an administrator. The server rejects scroll requests with `from > 0`, `search_after`, `collapse`, or aggregations. |
 | Nested documents | The engine flattens objects into dotted fields. Conditions on different fields can match different objects in the same array. |
 | Native API | `/v1/indexes`, `/v1/bulk`, and `/v1/search` use their own request and response formats. |
 | Index maintenance | `POST /{index}/_forcemerge` (or `/_forcemerge`) merges segments and expunges deletes. `GET`/`POST /{index}/_disk_usage` (or `/_disk_usage`) reports Tantivy per-component and per-field storage bytes. |
-| Operations | `/_live` reports liveness, `/_ready` checks readiness, and `/_metrics` exposes Prometheus metrics. |
+| Operations | `/_live` reports liveness, `/_ready` checks readiness, and `/_metrics` exposes Prometheus metrics. These endpoints and `/_health` bypass request budgets and retain normal authentication. |
 
 ### Elasticsearch client identification
 
@@ -31,7 +31,7 @@ Aliases represent index membership only. Creating an alias with a filter or anot
 
 Both `POST /{index}/_delete_by_query` and `POST /v1/indexes/{index}/delete_by_query` require a query. To delete at most one matching document, send `{"query":{"term":{"company_id":42}},"max_docs":1}`. The limit must be a positive integer. It can appear in the body or the URL. Conflicting values and unsupported request options return HTTP 400.
 
-The writer commits pending changes before selecting matches. For a capped delete, a score-dependent query or a query containing `more_like_this`, it collects matching IDs in index scan order from one reader, checks for errors and queues a single deletion targeting those IDs. The reported count comes from that selection. Memory use grows with the selected IDs. Other uncapped queries use Tantivy's direct query deletion.
+The writer commits pending changes before selecting matches. Capped deletes, score-dependent queries, `more_like_this` and phrase-prefix queries need a fixed view of the index. For these requests, the writer collects matching IDs in index scan order from one reader, checks for errors and queues a single deletion targeting those IDs. The reported count comes from that selection. Memory use grows with the selected IDs. Other uncapped queries use Tantivy's direct query deletion.
 
 ## Writes and visibility
 
@@ -40,6 +40,8 @@ Each open index owns a writer thread. It serializes mutations and tracks pending
 Document and bulk writes default to waiting for a commit and reader reload. With `refresh=true` or `refresh=wait_for`, concurrent requests can share a commit during `writer.group_commit_window_ms`. With `refresh=false`, requests can return before the changes are searchable. The writer commits pending changes periodically according to `writer.commit_interval_ms`.
 
 The Elasticsearch-compatible `_bulk` route validates the full JSON source of each `index` and `create` action, including unmapped fields. A duplicate key within an object, a number outside the JSON reader’s range or excessive nesting rejects the batch with HTTP 400 before any writes. Mapping errors remain per-item failures.
+
+Both `_update` and bulk `update` actions require a `doc` field. Omit `doc_as_upsert` for the default of `false`, or pass a JSON boolean. Explicit `null` is invalid. An invalid flag rejects the entire bulk request before any writes.
 
 ## Indexing and query execution
 
@@ -50,6 +52,8 @@ An index can declare `settings.index.sort` (or flat `index.sort.field` and `inde
 For a single `long` or `date` sort matching the index field and direction, the collector can stop after `from + size` live matches per segment. This requires `track_total_hits: false`, no scoring, no `search_after` and no aggregation that needs the remaining matches. Each document must have at most one value. When values are missing, the request must place them first for ascending order or last for descending order.
 
 A `bool.boost` must be finite and nonnegative. A nested `function_score` checks its own `min_score` before the enclosing Boolean boost scales the score. Search, count, aggregations and delete by query use the same rule.
+
+For `match_phrase_prefix` and `multi_match` with `type: "phrase_prefix"`, `max_expansions` limits the distinct terms for the final token across all segments of each field in each index. With a limit of one, the prefix `ap` selects `apple` ahead of `apricot` even when they occur in different segments. Scored search, sorted search, count and delete by query all use this ordering.
 
 When a single-index search requests both hits (`size > 0`) and aggregations without `collapse` or `post_filter`, the engine composes the hits collector with fast-batch and native aggregation collectors in a single postings traversal. A Tantivy `Warmer` pre-warms numeric and date fast-field columns on newly committed or merged segments before publication and garbage-collects cache entries by live `SearcherGeneration`.
 

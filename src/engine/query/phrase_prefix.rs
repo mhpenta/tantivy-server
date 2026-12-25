@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use tantivy::fieldnorm::FieldNormReader;
 use tantivy::postings::{Postings, SegmentPostings};
 use tantivy::query::{
-    Bm25Weight, BooleanQuery, EmptyScorer, EnableScoring, Explanation, Occur, Query, Scorer,
-    TermQuery, Weight,
+    Bm25Weight, BooleanQuery, EmptyQuery, EmptyScorer, EnableScoring, Explanation, Occur, Query,
+    Scorer, TermQuery, Weight,
 };
 use tantivy::schema::{Field, IndexRecordOption};
 use tantivy::{DocId, DocSet, Score, Searcher, SegmentReader, TantivyError, Term, TERMINATED};
@@ -50,7 +50,7 @@ fn expand_prefix_in_searcher(
         }
         let mut stream = range.into_stream()?;
         let mut taken = 0usize;
-        while stream.advance() && taken < limit {
+        while taken < limit && stream.advance() {
             unique_keys.insert(stream.key().to_vec());
             taken += 1;
         }
@@ -62,37 +62,6 @@ fn expand_prefix_in_searcher(
         let mut term = prefix.clone();
         term.clear_with_type(typ);
         term.append_bytes(&key);
-        out.push(term);
-    }
-    Ok(out)
-}
-
-/// Expand `prefix` up to `max_expansions` matching terms in a single segment.
-fn expand_prefix_in_segment(
-    reader: &SegmentReader,
-    field: Field,
-    prefix: &Term,
-    max_expansions: u32,
-) -> tantivy::Result<Vec<Term>> {
-    if max_expansions == 0 {
-        return Ok(Vec::new());
-    }
-    let limit = max_expansions as usize;
-    let inv = reader.inverted_index(field)?;
-    let prefix_bytes = prefix.serialized_value_bytes();
-    let end_bytes = prefix_end(prefix_bytes);
-    let mut range = inv.terms().range().ge(prefix_bytes);
-    if let Some(ref end) = end_bytes {
-        range = range.lt(end);
-    }
-    let mut stream = range.into_stream()?;
-    let typ = prefix.typ();
-    let mut out = Vec::with_capacity(limit.min(64));
-    while stream.advance() && out.len() < limit {
-        let key = stream.key();
-        let mut term = prefix.clone();
-        term.clear_with_type(typ);
-        term.append_bytes(key);
         out.push(term);
     }
     Ok(out)
@@ -148,58 +117,28 @@ impl ScoredPhrasePrefixQuery {
     }
 }
 
-struct EmptyWeight;
-
-impl Weight for EmptyWeight {
-    fn scorer(&self, _reader: &SegmentReader, _boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        Ok(Box::new(EmptyScorer))
-    }
-
-    fn explain(&self, _reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        Err(TantivyError::InvalidArgument(format!(
-            "Document #({doc}) does not match"
-        )))
-    }
-}
-
 impl Query for ScoredPhrasePrefixQuery {
     fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
-        if self.max_expansions == 0 {
-            return Ok(Box::new(EmptyWeight));
+        // The expansion limit applies across the entire pinned reader. A
+        // segment-local limit would change the match set when segments merge.
+        let searcher = enable_scoring.searcher().ok_or_else(|| {
+            TantivyError::InvalidArgument("phrase prefix requires an index reader".into())
+        })?;
+        let expanded_terms =
+            expand_prefix_in_searcher(searcher, self.field, &self.prefix.1, self.max_expansions)?;
+        if expanded_terms.is_empty() {
+            return EmptyQuery.weight(enable_scoring);
         }
-
-        // Single-token phrase prefix: expand matching terms into a scored disjunction.
         if self.phrase_terms.is_empty() {
-            match enable_scoring {
-                EnableScoring::Enabled { searcher, .. } => {
-                    let expanded = expand_prefix_in_searcher(
-                        searcher,
-                        self.field,
-                        &self.prefix.1,
-                        self.max_expansions,
-                    )?;
-                    if expanded.is_empty() {
-                        return Ok(Box::new(EmptyWeight));
-                    }
-                    let clauses: Vec<(Occur, Box<dyn Query>)> = expanded
-                        .into_iter()
-                        .map(|t| {
-                            let q: Box<dyn Query> =
-                                Box::new(TermQuery::new(t, IndexRecordOption::WithFreqs));
-                            (Occur::Should, q)
-                        })
-                        .collect();
-                    let bq = BooleanQuery::new(clauses);
-                    return bq.weight(enable_scoring);
-                }
-                EnableScoring::Disabled { .. } => {
-                    return Ok(Box::new(UnscoredSinglePrefixWeight {
-                        field: self.field,
-                        prefix: self.prefix.1.clone(),
-                        max_expansions: self.max_expansions,
-                    }));
-                }
-            }
+            let clauses = expanded_terms
+                .into_iter()
+                .map(|term| {
+                    let query: Box<dyn Query> =
+                        Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs));
+                    (Occur::Should, query)
+                })
+                .collect();
+            return BooleanQuery::new(clauses).weight(enable_scoring);
         }
 
         // Multi-token phrase prefix requires positions.
@@ -217,47 +156,32 @@ impl Query for ScoredPhrasePrefixQuery {
             )));
         }
 
-        let (expanded_terms, bm25_weight) = match enable_scoring {
-            EnableScoring::Enabled { searcher, .. } => {
-                let expanded = expand_prefix_in_searcher(
-                    searcher,
-                    self.field,
-                    &self.prefix.1,
-                    self.max_expansions,
-                )?;
-                if expanded.is_empty() {
-                    return Ok(Box::new(EmptyWeight));
-                }
-                // Check total_num_docs / total_num_tokens before computing BM25 to avoid NaN on empty indexes.
-                let mut total_docs = 0u64;
-                let mut total_tokens = 0u64;
-                for sr in searcher.segment_readers() {
-                    total_docs += u64::from(sr.max_doc());
-                    total_tokens += sr.inverted_index(self.field)?.total_num_tokens();
-                }
-                if total_docs == 0 || total_tokens == 0 {
-                    return Ok(Box::new(EmptyWeight));
-                }
-
-                // Lucene MultiPhraseQuery IDF: sum of non-prefix term IDFs + expanded suffix term IDFs.
-                let mut all_terms: Vec<Term> =
-                    Vec::with_capacity(self.phrase_terms.len() + expanded.len());
-                for (_, t) in &self.phrase_terms {
-                    all_terms.push(t.clone());
-                }
-                all_terms.extend(expanded.iter().cloned());
-                let bm25 = Bm25Weight::for_terms(searcher, &all_terms)?;
-                (Some(expanded), Some(bm25))
+        let bm25_weight = if enable_scoring.is_scoring_enabled() {
+            // Avoid a non-finite BM25 score for an empty field.
+            let mut total_tokens = 0;
+            for segment in searcher.segment_readers() {
+                total_tokens += segment.inverted_index(self.field)?.total_num_tokens();
             }
-            EnableScoring::Disabled { .. } => (None, None),
+            if total_tokens == 0 {
+                return EmptyQuery.weight(enable_scoring);
+            }
+            let terms: Vec<_> = self
+                .phrase_terms
+                .iter()
+                .map(|(_, term)| term)
+                .chain(&expanded_terms)
+                .cloned()
+                .collect();
+            Some(Bm25Weight::for_terms(searcher, &terms)?)
+        } else {
+            None
         };
 
         Ok(Box::new(ScoredPhrasePrefixWeight {
             field: self.field,
             phrase_terms: self.phrase_terms.clone(),
-            prefix: self.prefix.clone(),
+            suffix_offset: self.prefix.0,
             slop: self.slop,
-            max_expansions: self.max_expansions,
             expanded_terms,
             bm25_weight,
         }))
@@ -270,125 +194,12 @@ impl Query for ScoredPhrasePrefixQuery {
     }
 }
 
-struct UnscoredSinglePrefixWeight {
-    field: Field,
-    prefix: Term,
-    max_expansions: u32,
-}
-
-impl Weight for UnscoredSinglePrefixWeight {
-    fn scorer(&self, reader: &SegmentReader, _boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        let terms =
-            expand_prefix_in_segment(reader, self.field, &self.prefix, self.max_expansions)?;
-        if terms.is_empty() {
-            return Ok(Box::new(EmptyScorer));
-        }
-        let inv = reader.inverted_index(self.field)?;
-        let mut postings = Vec::with_capacity(terms.len());
-        for t in &terms {
-            if let Some(p) = inv.read_postings(t, IndexRecordOption::Basic)? {
-                if p.doc() != TERMINATED {
-                    postings.push(p);
-                }
-            }
-        }
-        if postings.is_empty() {
-            return Ok(Box::new(EmptyScorer));
-        }
-        Ok(Box::new(UnscoredUnionScorer::new(postings)))
-    }
-
-    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut s = self.scorer(reader, 1.0)?;
-        if s.seek(doc) != doc {
-            return Err(TantivyError::InvalidArgument(format!(
-                "Document #({doc}) does not match"
-            )));
-        }
-        Ok(Explanation::new("UnscoredSinglePrefix", 1.0))
-    }
-}
-
-struct UnscoredUnionScorer {
-    postings: Vec<SegmentPostings>,
-    current_doc: DocId,
-}
-
-impl UnscoredUnionScorer {
-    fn new(postings: Vec<SegmentPostings>) -> Self {
-        let current_doc = postings.iter().map(|p| p.doc()).min().unwrap_or(TERMINATED);
-        Self {
-            postings,
-            current_doc,
-        }
-    }
-}
-
-impl DocSet for UnscoredUnionScorer {
-    fn advance(&mut self) -> DocId {
-        if self.current_doc == TERMINATED {
-            return TERMINATED;
-        }
-        let prev = self.current_doc;
-        let mut next = TERMINATED;
-        for p in &mut self.postings {
-            let mut d = p.doc();
-            if d == prev {
-                d = p.advance();
-            }
-            if d < next {
-                next = d;
-            }
-        }
-        self.current_doc = next;
-        next
-    }
-
-    fn seek(&mut self, target: DocId) -> DocId {
-        if target <= self.current_doc {
-            return self.current_doc;
-        }
-        let mut next = TERMINATED;
-        for p in &mut self.postings {
-            let d = if p.doc() < target {
-                p.seek(target)
-            } else {
-                p.doc()
-            };
-            if d < next {
-                next = d;
-            }
-        }
-        self.current_doc = next;
-        next
-    }
-
-    fn doc(&self) -> DocId {
-        self.current_doc
-    }
-
-    fn size_hint(&self) -> u32 {
-        self.postings
-            .iter()
-            .map(|p| p.size_hint())
-            .max()
-            .unwrap_or(0)
-    }
-}
-
-impl Scorer for UnscoredUnionScorer {
-    fn score(&mut self) -> Score {
-        1.0
-    }
-}
-
 struct ScoredPhrasePrefixWeight {
     field: Field,
     phrase_terms: Vec<(usize, Term)>,
-    prefix: (usize, Term),
+    suffix_offset: usize,
     slop: u32,
-    max_expansions: u32,
-    expanded_terms: Option<Vec<Term>>,
+    expanded_terms: Vec<Term>,
     bm25_weight: Option<Bm25Weight>,
 }
 
@@ -421,22 +232,8 @@ impl ScoredPhrasePrefixWeight {
             phrase_postings.push((offset, p));
         }
 
-        let suffix_terms_owned: Vec<Term>;
-        let suffix_terms: &[Term] = match self.expanded_terms {
-            Some(ref terms) => terms.as_slice(),
-            None => {
-                suffix_terms_owned = expand_prefix_in_segment(
-                    reader,
-                    self.field,
-                    &self.prefix.1,
-                    self.max_expansions,
-                )?;
-                suffix_terms_owned.as_slice()
-            }
-        };
-
-        let mut suffixes: Vec<SegmentPostings> = Vec::with_capacity(suffix_terms.len());
-        for term in suffix_terms {
+        let mut suffixes = Vec::with_capacity(self.expanded_terms.len());
+        for term in &self.expanded_terms {
             if let Some(p) = inv.read_postings(term, IndexRecordOption::WithFreqsAndPositions)? {
                 if p.doc() != TERMINATED {
                     suffixes.push(p);
@@ -453,7 +250,7 @@ impl ScoredPhrasePrefixWeight {
         Ok(Some(ScoredPhrasePrefixScorer::new(
             phrase_postings,
             suffixes,
-            self.prefix.0,
+            self.suffix_offset,
             self.slop,
             similarity_weight,
             fieldnorm_reader,

@@ -22,10 +22,14 @@ pub(super) fn build_collector(definitions: Map<String, Value>) -> Result<Aggrega
     ))
 }
 
-pub(super) fn write_results(result: AggregationResults, out: &mut Map<String, Value>) {
+pub(super) fn write_results(
+    result: AggregationResults,
+    out: &mut Map<String, Value>,
+) -> Result<()> {
     for (name, aggregation) in result.0 {
-        out.insert(name, format_tantivy_agg_result(aggregation));
+        out.insert(name, format_tantivy_agg_result(aggregation)?);
     }
+    Ok(())
 }
 
 pub(super) fn execute(
@@ -56,7 +60,7 @@ pub(super) fn execute(
             need_count.then_some(total),
         )
     };
-    write_results(result, out);
+    write_results(result, out)?;
     Ok(count)
 }
 
@@ -145,8 +149,12 @@ fn normalize_in_place(def: &mut Value) -> Result<()> {
     Ok(())
 }
 
-fn format_tantivy_agg_result(res: AggregationResult) -> Value {
-    match res {
+fn to_json(value: impl serde::Serialize) -> Result<Value> {
+    serde_json::to_value(value).map_err(AppError::SerializeJson)
+}
+
+fn format_tantivy_agg_result(res: AggregationResult) -> Result<Value> {
+    Ok(match res {
         AggregationResult::MetricResult(metric) => match metric {
             MetricResult::Count(m) => json!({ "value": m.value.unwrap_or(0.0) as u64 }),
             MetricResult::Average(m) => json!({ "value": m.value }),
@@ -160,10 +168,10 @@ fn format_tantivy_agg_result(res: AggregationResult) -> Value {
                 "avg": s.avg,
                 "sum": s.sum
             }),
-            MetricResult::ExtendedStats(s) => serde_json::to_value(s).unwrap_or(Value::Null),
-            MetricResult::Percentiles(p) => serde_json::to_value(p).unwrap_or(Value::Null),
+            MetricResult::ExtendedStats(s) => to_json(s)?,
+            MetricResult::Percentiles(p) => to_json(p)?,
             MetricResult::Cardinality(c) => json!({ "value": c.value.unwrap_or(0.0) as u64 }),
-            MetricResult::TopHits(t) => serde_json::to_value(t).unwrap_or(Value::Null),
+            MetricResult::TopHits(t) => to_json(t)?,
         },
         AggregationResult::BucketResult(bucket) => match bucket {
             BucketResult::Terms {
@@ -171,54 +179,41 @@ fn format_tantivy_agg_result(res: AggregationResult) -> Value {
                 sum_other_doc_count,
                 doc_count_error_upper_bound,
             } => {
-                let items: Vec<Value> = buckets
-                    .into_iter()
-                    .map(|b| {
-                        let mut m = Map::new();
-                        m.insert("key".into(), key_to_json(b.key));
-                        m.insert("doc_count".into(), json!(b.doc_count));
-                        for (sub_k, sub_v) in b.sub_aggregation.0 {
-                            m.insert(sub_k, format_tantivy_agg_result(sub_v));
-                        }
-                        Value::Object(m)
-                    })
-                    .collect();
+                let mut items = Vec::with_capacity(buckets.len());
+                for bucket in buckets {
+                    let mut item = Map::new();
+                    item.insert("key".into(), key_to_json(bucket.key));
+                    item.insert("doc_count".into(), bucket.doc_count.into());
+                    write_results(bucket.sub_aggregation, &mut item)?;
+                    items.push(Value::Object(item));
+                }
                 terms::response(
                     items,
                     sum_other_doc_count,
                     doc_count_error_upper_bound.unwrap_or(0),
                 )
             }
-            BucketResult::Range { buckets } => format_range_buckets(buckets),
-            BucketResult::Histogram { buckets } => format_range_buckets(buckets),
+            BucketResult::Range { buckets } => format_range_buckets(buckets)?,
+            BucketResult::Histogram { buckets } => format_range_buckets(buckets)?,
             BucketResult::Composite { buckets, after_key } => {
                 let mut m = Map::new();
                 if !after_key.is_empty() {
-                    m.insert(
-                        "after_key".into(),
-                        serde_json::to_value(after_key).unwrap_or(Value::Null),
-                    );
+                    m.insert("after_key".into(), to_json(after_key)?);
                 }
-                let items: Vec<Value> = buckets
-                    .into_iter()
-                    .map(|b| serde_json::to_value(b).unwrap_or(Value::Null))
-                    .collect();
-                m.insert("buckets".into(), Value::Array(items));
+                m.insert("buckets".into(), to_json(buckets)?);
                 Value::Object(m)
             }
-            other => serde_json::to_value(other).unwrap_or(Value::Null),
+            other => to_json(other)?,
         },
-    }
+    })
 }
 
-fn format_range_buckets<T: serde::Serialize>(buckets: BucketEntries<T>) -> Value {
-    match buckets {
-        BucketEntries::Vec(v) => json!({ "buckets": v }),
-        BucketEntries::HashMap(m) => {
-            let ordered: BTreeMap<_, _> = m.into_iter().collect();
-            json!({ "buckets": ordered })
-        }
-    }
+fn format_range_buckets<T: serde::Serialize>(buckets: BucketEntries<T>) -> Result<Value> {
+    let buckets = match buckets {
+        BucketEntries::Vec(v) => to_json(v)?,
+        BucketEntries::HashMap(m) => to_json(BTreeMap::from_iter(m))?,
+    };
+    Ok(Value::from_iter([("buckets", buckets)]))
 }
 
 fn key_to_json(key: tantivy::aggregation::Key) -> Value {
@@ -227,5 +222,18 @@ fn key_to_json(key: tantivy::aggregation::Key) -> Value {
         tantivy::aggregation::Key::I64(n) => json!(n),
         tantivy::aggregation::Key::U64(n) => json!(n),
         tantivy::aggregation::Key::F64(f) => json!(f),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_bucket_serialization_errors_reach_the_caller() {
+        // JSON object keys cannot be arrays.
+        let bucket = BTreeMap::from([([1, 2], 3)]);
+        let result = format_range_buckets(BucketEntries::Vec(vec![bucket]));
+        assert!(matches!(result, Err(AppError::SerializeJson(_))));
     }
 }
