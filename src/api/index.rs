@@ -23,7 +23,7 @@ pub async fn create_index(
     Ok(Json(json!({
         "acknowledged": true,
         "shards_acknowledged": true,
-        "index": created.name
+        "index": created.name()
     })))
 }
 

@@ -1,0 +1,176 @@
+use super::*;
+
+#[tokio::test]
+async fn index_acknowledgements_preserve_alias_and_scroll_behavior() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    let (status, created, _) = send_json(
+        &app,
+        Method::PUT,
+        "/docs",
+        Some(json!({"aliases": {"live": {}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        created,
+        json!({"acknowledged": true, "shards_acknowledged": true, "index": "docs"})
+    );
+
+    let (status, page, _) = send_json(&app, Method::GET, "/live/_search?scroll=1m", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = page["_scroll_id"].as_str().unwrap();
+    for path in ["/live/_close", "/docs/_close", "/live/_open", "/docs/_open"] {
+        let (status, body, _) = send_json(&app, Method::POST, path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"acknowledged": true}));
+    }
+    let (status, error, _) = send_json(
+        &app,
+        Method::POST,
+        "/_search/scroll",
+        Some(json!({"scroll_id": id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error["error"]["type"], "search_context_missing_exception");
+    assert!(engine.get_index("live").await.unwrap().is_open().await);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn resolved_analyzers_and_index_states_keep_their_wire_names() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+    let body = json!({
+        "settings":{"analysis":{"analyzer":{"custom":{"tokenizer":"keyword", "filter":["lowercase"]}}}},
+        "mappings":{"properties":{"title":{"type":"text", "analyzer":"custom"}}}
+    });
+    let (status, created, _) = send_json(&app, Method::PUT, "/v1/indexes/notes", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["state"], "open");
+    assert_eq!(created["format_version"], 1);
+    assert!(created["disk_size_bytes"].as_u64().unwrap() > 0);
+    assert!(created.get("aliases").is_none());
+    let (status, _, _) = send_json(&app, Method::POST, "/notes/_close", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, closed, _) = send_json(&app, Method::GET, "/v1/indexes/notes", None).await;
+    assert_eq!(closed["state"], "close");
+    assert_eq!(closed["uuid"], created["uuid"]);
+    assert!(closed["disk_size_bytes"].as_u64().unwrap() > 0);
+    let (status, _, _) = send_json(&app, Method::POST, "/notes/_open", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let metadata: Value = serde_json::from_slice(
+        &std::fs::read(tmp.path().join("notes/tantivy_server_meta.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        metadata["schema_spec"]["fields"]["title"]["analyzer"],
+        "keyword_lowercase"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn health_checks_concrete_names_and_counts_only_open_shards() {
+    let dir = TempDir::new().unwrap();
+    let marker = dir.path().join("ready");
+    let data = DataConfig {
+        dir: dir.path().join("indexes"),
+        required_file: Some(marker.clone()),
+        expected_indexes: ["current", "docs", "archive", "missing", "archive"]
+            .map(String::from)
+            .into(),
+    };
+    let (app, engine) = test_app_with_data(data, None);
+    let (status, _, _) = send_json(
+        &app,
+        Method::PUT,
+        "/docs",
+        Some(json!({"aliases": {"current": {}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    engine
+        .create_index("archive", Default::default())
+        .await
+        .unwrap();
+    engine.close_index("archive").await.unwrap();
+
+    let expected = json!({
+        "status": "red",
+        "ready": false,
+        "index_count": 2,
+        "issues": [
+            format!("required_file missing: {}", marker.display()),
+            "expected index 'current' missing or closed",
+            "expected index 'archive' missing or closed",
+            "expected index 'missing' missing or closed",
+            "expected index 'archive' missing or closed"
+        ]
+    });
+    for path in ["/_health", "/_ready"] {
+        let (status, body, _) = send_json(&app, Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body, expected);
+    }
+    assert_eq!(engine.health().await, (false, expected));
+    let (status, cluster, _) = send_json(&app, Method::GET, "/_cluster/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cluster["status"], "red");
+    assert_eq!(cluster["active_primary_shards"], 1);
+    assert_eq!(cluster["active_shards"], 1);
+
+    std::fs::write(marker, "ok").unwrap();
+    engine.open_index("archive").await.unwrap();
+    let (_, body, _) = send_json(&app, Method::GET, "/_ready", None).await;
+    assert_eq!(
+        body["issues"],
+        json!([
+            "expected index 'current' missing or closed",
+            "expected index 'missing' missing or closed"
+        ])
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn get_index_preserves_closed_definitions_and_resolves_aliases() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    let mappings = json!({"properties": {"company_id": {"type": "long"}}});
+    let (status, _, _) = send_json(
+        &app,
+        Method::PUT,
+        "/docs",
+        Some(json!({"mappings": mappings, "aliases": {"live": {}, "current": {}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let info = engine.close_index("docs").await.unwrap();
+    let expected = json!({"docs": {
+        "aliases": {"live": {}, "current": {}},
+        "mappings": mappings,
+        "settings": {"index": {
+            "uuid": info.uuid,
+            "number_of_shards": "1",
+            "number_of_replicas": "0",
+            "creation_date": info.created_at.timestamp_millis().to_string()
+        }}
+    }});
+    for path in ["/docs", "/live", "/current,docs", "/_all"] {
+        let (status, body, _) = send_json(&app, Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, expected);
+    }
+    let (status, _, _) = send_json(&app, Method::GET, "/docs,missing", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, stats, _) = send_json(&app, Method::GET, "/docs/_stats", None).await;
+    assert!(
+        stats["indices"]["docs"]["total"]["store"]["size_in_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    engine.shutdown().await;
+}

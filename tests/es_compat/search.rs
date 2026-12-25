@@ -65,30 +65,6 @@ async fn highlighting_prefers_rare_terms_per_index_without_changing_hit_scores()
     engine.shutdown().await;
 }
 
-pub(super) async fn seed(app: &axum::Router, name: &str) {
-    let mapping = json!({"mappings":{"properties":{
-        "body":{"type":"text"}, "company_id":{"type":"long"},
-        "company":{"properties":{"name":{"type":"keyword"}, "ticker":{"type":"keyword"}}}
-    }}});
-    request_ok(app, Method::PUT, &format!("/{name}"), Some(mapping)).await;
-    let data = r#"{"index":{"_id":"a"}}
-{"company_id":1,"body":"risk risk risk risk risk","company":{"name":"Acme","ticker":"ACME"},"owners":[{"name":"Nancy","other":1},{"name":"Sam","other":2}]}
-{"index":{"_id":"b"}}
-{"company_id":2,"body":"risk in the market outlook plus some more really long text with terms and earnings of the fiscal year"}
-{"index":{"_id":"c"}}
-{"company_id":3,"body":"market earnings"}
-"#;
-    let (s, bulk) = send_raw(
-        app,
-        Method::POST,
-        &format!("/{name}/_bulk?refresh=true"),
-        data,
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(bulk["errors"], false, "{bulk}");
-}
-
 #[tokio::test]
 async fn count_honors_url_query_and_search_precedence() {
     let dir = TempDir::new().unwrap();
@@ -254,713 +230,6 @@ async fn source_filters_project_objects_and_arrays_with_and_without_highlighting
         }
     }
     engine.shutdown().await;
-}
-
-async fn query_options_fixture() -> (TempDir, axum::Router, Arc<Engine>) {
-    let dir = TempDir::new().unwrap();
-    let (app, engine) = test_app(&dir);
-    request_ok(&app, Method::PUT, "/reports", Some(json!({"mappings":{"properties":{
-        "category":{"type":"text","include_term_vectors":false},
-        "body":{"type":"text","analyzer":"verbatim"},
-        "title":{"type":"text","index":false},
-        "form":{"type":"text","index":false,"fields":{"keyword":{"type":"keyword","doc_values":false}}},
-        "code":{"type":"keyword","index":false},
-        "rank":{"type":"long"}
-    }}}))).await;
-    let docs = r#"{"index":{"_id":"a"}}
-{"body":"Acme new capacity","category":"Financial","title":"Acme","form":"10-Q","rank":1}
-{"index":{"_id":"b"}}
-{"body":"warrant Acme","category":"Notes","form":"10-Q","rank":2}
-{"index":{"_id":"c"}}
-{"body":"capacity","category":"Acme","form":"10-K","rank":3}
-{"index":{"_id":"d"}}
-{"body":"Acme warrant capacity","category":"Acme","form":"10-Q/A","rank":4}
-{"index":{"_id":"e"}}
-{"body":"Acme","code":"Acme","rank":5}
-"#;
-    let (_, bulk) = send_raw(&app, Method::POST, "/reports/_bulk?refresh=true", docs).await;
-    assert_eq!(bulk["errors"], false, "{bulk}");
-    (dir, app, engine)
-}
-
-async fn assert_report_ids(app: &axum::Router, query: Value, expected: &[&str]) {
-    let res = request_ok(
-        app,
-        Method::POST,
-        "/reports/_search",
-        Some(json!({"query":query})),
-    )
-    .await;
-    let mut ids: Vec<_> = res["hits"]["hits"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|h| h["_id"].as_str().unwrap())
-        .collect();
-    ids.sort_unstable();
-    assert_eq!(ids, expected, "{query}");
-    assert_eq!(res["hits"]["total"]["value"], expected.len(), "{query}");
-}
-
-#[tokio::test]
-async fn query_string_and_structured_queries_agree_on_admitted_values() {
-    let dir = TempDir::new().unwrap();
-    let (app, engine) = test_app(&dir);
-    request_ok(
-        &app,
-        Method::PUT,
-        "/reports",
-        Some(json!({"mappings":{"properties":{
-            "body":{"type":"text","analyzer":"verbatim"},
-            "form":{"type":"text","index":false,"fields":{
-                "keyword":{"type":"keyword","ignore_above":4,"doc_values":false}
-            }},
-            "raw":{"type":"text","analyzer":"keyword"},
-            "rank":{"type":"long"}
-        }}})),
-    )
-    .await;
-    let docs = r#"{"index":{"_id":"a"}}
-{"body":"10 extra Q","form":"10-Q","raw":"Acme","rank":0}
-{"index":{"_id":"b"}}
-{"body":"Q bond","form":"10-K","raw":"ACME"}
-{"index":{"_id":"c"}}
-{"body":"bond","form":"10-Q/A"}
-{"index":{"_id":"d"}}
-{"body":"other","form":"10-K/A"}
-{"index":{"_id":"e"}}
-{"form":""}
-{"index":{"_id":"f"}}
-{"form":[null,"8-K"]}
-"#;
-    let (_, bulk) = send_raw(&app, Method::POST, "/reports/_bulk?refresh=true", docs).await;
-    assert_eq!(bulk["errors"], false, "{bulk}");
-    for query in ["10-Q bond", "10-Q bond -nonexistent"] {
-        let clause = json!({"query_string":{
-            "query":query,"default_field":"body","minimum_should_match":2
-        }});
-        assert_report_ids(&app, clause, &["a", "b"]).await;
-    }
-    for query in [
-        json!({"query_string":{"query":"form.keyword:*"}}),
-        json!({"query_string":{"query":"form.keyword:[* TO *]"}}),
-        json!({"exists":{"field":"form.keyword"}}),
-        json!({"range":{"form.keyword":{}}}),
-    ] {
-        assert_report_ids(&app, query, &["a", "b", "e", "f"]).await;
-    }
-    assert_report_ids(&app, json!({"range":{"rank":{}}}), &["a"]).await;
-    for query in [
-        json!({"query_string":{"query":"raw:Acme"}}),
-        json!({"query_string":{"query":"raw:Acme*"}}),
-        json!({"prefix":{"raw":"Acme"}}),
-        json!({"wildcard":{"raw":"Ac?e"}}),
-    ] {
-        assert_report_ids(&app, query, &["a"]).await;
-    }
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn display_only_fields_are_checked_when_used_for_search() {
-    let (_dir, app, engine) = query_options_fixture().await;
-    for clause in [
-        json!({"query_string":{"fields":["body","title^2"],"query":"Acme warrant"}}),
-        json!({"query_string":{"fields":["*","title"],"query":"Acme"}}),
-        json!({"query_string":{"query":"title:(Acme OR warrant)"}}),
-        json!({"query_string":{"query":"body:Acme -title:Acm*"}}),
-        json!({"query_string":{"query":"title:\"Acme warrant\""}}),
-        json!({"query_string":{"query":"title:[A TO Z]"}}),
-        json!({"match":{"title":"Acme"}}),
-        json!({"match_phrase":{"title":"Acme warrant"}}),
-        json!({"term":{"title":"acme"}}),
-        json!({"terms":{"title":["acme"]}}),
-        json!({"prefix":{"title":"ac"}}),
-        json!({"wildcard":{"title":"ac*"}}),
-        json!({"range":{"title":{"gte":"a"}}}),
-        json!({"intervals":{"title":{"match":{"query":"Acme"}}}}),
-    ] {
-        assert_query_error(&app, clause, "field [title] is not indexed").await;
-    }
-    for kind in ["best_fields", "most_fields", "phrase", "phrase_prefix"] {
-        let query = json!({"multi_match":{"type":kind,"query":"Acme","fields":["body","title^3"]}});
-        assert_query_error(&app, query, "field [title] is not indexed").await;
-    }
-    assert_query_error(
-        &app,
-        json!({"query_string":{"query":"form:10-Q"}}),
-        "field [form] is not indexed",
-    )
-    .await;
-    for (query, ids) in [
-        (json!({"query_string":{"query":"title:*"}}), vec![]),
-        (json!({"query_string":{"query":"title:(*)"}}), vec![]),
-        (
-            json!({"query_string":{"default_field":"title","query":""}}),
-            vec![],
-        ),
-        (
-            json!({"query_string":{"fields":["title"],"query":"body:warrant"}}),
-            vec!["b", "d"],
-        ),
-        (
-            json!({"query_string":{"query":"title:(body:warrant)"}}),
-            vec!["b", "d"],
-        ),
-        (
-            json!({"query_string":{"fields":["form*"],"query":"10-Q"}}),
-            vec!["a", "b"],
-        ),
-        (json!({"query_string":{"query":"code:*"}}), vec!["e"]),
-        (
-            json!({"multi_match":{"fields":["missing","form.keyword"],"query":"10-Q"}}),
-            vec!["a", "b"],
-        ),
-    ] {
-        assert_report_ids(&app, query, &ids).await;
-    }
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn query_string_scopes_terms_phrases_patterns_and_explicit_groups() {
-    let (_dir, app, engine) = query_options_fixture().await;
-    for (options, ids) in [
-        (
-            json!({"fields":["category"],"query":"Acme"}),
-            vec!["c", "d"],
-        ),
-        (
-            json!({"fields":["category^3"],"query":"Financial"}),
-            vec!["a"],
-        ),
-        (
-            json!({"fields":["category","missing"],"query":"Acm*"}),
-            vec!["c", "d"],
-        ),
-        (
-            json!({"fields":["tit*","code","unmapped*"],"query":"Acme"}),
-            vec![],
-        ),
-        // "Acme" occurs only in category for c, only in body for a, b and e.
-        (
-            json!({"fields":["*"],"query":"Acm*"}),
-            vec!["a", "b", "c", "d", "e"],
-        ),
-        (json!({"query":"Acm*"}), vec!["a", "b", "c", "d", "e"]),
-        (json!({"fields":["missing"],"query":"*"}), vec![]),
-        (
-            json!({"fields":["category"],"query":"*"}),
-            vec!["a", "b", "c", "d"],
-        ),
-        (
-            json!({"fields":["category"],"query":"body:(Acme AND warrant)"}),
-            vec!["b", "d"],
-        ),
-        (
-            json!({"fields":["missing"],"query":"category:Financial"}),
-            vec!["a"],
-        ),
-        (
-            json!({"fields":["form.keyword"],"query":"10-Q"}),
-            vec!["a", "b"],
-        ),
-        (
-            json!({"default_field":"form.keyword","query":"10-Q"}),
-            vec!["a", "b"],
-        ),
-        (
-            json!({"fields":["*.keyword^2"],"query":"\"10-Q\""}),
-            vec!["a", "b"],
-        ),
-        (
-            json!({"default_field":"cat*","query":"Acme"}),
-            vec!["c", "d"],
-        ),
-        (
-            json!({"default_field":"*","query":"Acme"}),
-            vec!["a", "b", "c", "d", "e"],
-        ),
-        (json!({"fields":["*"],"query":"10-Q"}), vec!["a", "b"]),
-        (
-            json!({"fields":["rank"],"query":"[2 TO 3]"}),
-            vec!["b", "c"],
-        ),
-        (json!({"query":r"form.\*:10-Q"}), vec!["a", "b"]),
-        (json!({"query":"form.keyword:*"}), vec!["a", "b", "c", "d"]),
-    ] {
-        assert_report_ids(&app, json!({"query_string":options}), &ids).await;
-    }
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn query_string_minimum_counts_only_outer_optional_clauses() {
-    let (_dir, app, engine) = query_options_fixture().await;
-    for (query, minimum, ids) in [
-        ("Acme warrant capacity", json!(2), vec!["a", "b", "d"]),
-        (
-            "Acme OR warrant OR capacity",
-            json!("2"),
-            vec!["a", "b", "d"],
-        ),
-        (
-            "(Acme OR warrant OR capacity)",
-            json!("75%"),
-            vec!["a", "b", "d"],
-        ),
-        ("(Acme OR warrant) OR capacity", json!(2), vec!["a", "d"]),
-        ("body:(Acme OR capacity)^2", json!(2), vec!["a", "d"]),
-        (
-            "Acme OR (warrant OR capacity)^2",
-            json!(2),
-            vec!["a", "b", "d"],
-        ),
-        ("+Acme warrant capacity", json!("100%"), vec!["d"]),
-        ("+Acme warrant capacity", json!(1), vec!["a", "b", "d"]),
-        ("Acme capacity -warrant", json!("100%"), vec!["a"]),
-        ("Acme OR capacity", json!(3), vec![]),
-        ("warrant capacity", json!(0), vec!["a", "b", "c", "d"]),
-    ] {
-        let clause = json!({"query_string":{
-            "query":query,"fields":["body"],"minimum_should_match":minimum
-        }});
-        assert_report_ids(&app, clause, &ids).await;
-    }
-    // Implicit text is analyzed per field. An explicit OR creates two
-    // optional clauses, even if both fields match the same word.
-    for (query, ids) in [
-        ("Acme capacity", vec!["a", "b", "c", "d", "e"]),
-        ("Acme OR capacity", vec!["a", "c", "d"]),
-        ("Acme OR absent", vec![]),
-    ] {
-        let clause = json!({"query_string":{
-            "query":query,"fields":["body","category"],"minimum_should_match":2
-        }});
-        assert_report_ids(&app, clause, &ids).await;
-    }
-    let explicit_or = json!({"query_string":{
-        "query":"Acme OR warrant OR capacity","fields":["body"],
-        "default_operator":"AND","minimum_should_match":2
-    }});
-    assert_report_ids(&app, explicit_or, &["a", "b", "d"]).await;
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn query_string_phrase_slop_is_a_default_and_intervals_stay_ordered() {
-    let (_dir, app, engine) = query_options_fixture().await;
-    for (phrase, ids) in [
-        (r#""Acme capacity""#, vec!["a", "d"]),
-        (r#""Acme capacity"~0"#, vec![]),
-        (r#""Acme warrant""#, vec!["b", "d"]),
-        (r#""Acme warrant"~1"#, vec!["d"]),
-    ] {
-        assert_report_ids(
-            &app,
-            json!({"query_string":{"query":phrase,"fields":["body"],"phrase_slop":2}}),
-            &ids,
-        )
-        .await;
-    }
-    assert_report_ids(
-        &app,
-        json!({"query_string":{"query":"\"Acme warrant\"","fields":["body"]}}),
-        &["d"],
-    )
-    .await;
-    let ordered = json!({"intervals":{"body":{"match":{
-        "query":"Acme warrant","ordered":true,"max_gaps":2
-    }}}});
-    assert_report_ids(&app, ordered, &["d"]).await;
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn term_case_insensitive_is_opt_in_and_does_not_analyze() {
-    let (_dir, app, engine) = query_options_fixture().await;
-    for (field, value, enabled, ids) in [
-        ("form.keyword", "10-q", false, vec![]),
-        ("form.keyword", "10-q", true, vec!["a", "b"]),
-        ("body", "AcMe", false, vec![]),
-        ("body", "AcMe", true, vec!["a", "b", "d", "e"]),
-        ("body", "Acme warrant", true, vec![]),
-        ("body", "Acme!", true, vec![]),
-    ] {
-        assert_report_ids(
-            &app,
-            json!({"term":{(field):{"value":value,"case_insensitive":enabled}}}),
-            &ids,
-        )
-        .await;
-    }
-    for literal in ["10-Q/A", r"10-Q\/A", r#""10-Q/A""#] {
-        assert_report_ids(
-            &app,
-            json!({"query_string":{"fields":["form.keyword"],"query":literal}}),
-            &["d"],
-        )
-        .await;
-    }
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn supported_match_and_query_string_options_remain_usable() {
-    let (_dir, app, engine) = query_options_fixture().await;
-    for query in [
-        json!({"match":{"body":{
-            "query":"Acmee","operator":"OR","analyzer":"standard",
-            "fuzziness":1,"fuzzy_transpositions":true,"prefix_length":0
-        }}}),
-        json!({"query_string":{
-            "query":"Acmee~1","fields":["body"],"type":"best_fields",
-            "analyze_wildcard":false,"allow_leading_wildcard":true,
-            "fuzzy_prefix_length":0,"fuzzy_transpositions":true
-        }}),
-    ] {
-        assert_report_ids(&app, query, &["a", "b", "d", "e"]).await;
-    }
-    assert_report_ids(
-        &app,
-        json!({"match":{"body":{"query":"Acme","analyzer":"keyword"}}}),
-        &[],
-    )
-    .await;
-    assert_report_ids(
-        &app,
-        json!({"match":{"form.keyword":{"query":"10-X","fuzziness":1}}}),
-        &["a", "b", "c"],
-    )
-    .await;
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn long_fields_reject_overflow_in_documents_and_exact_queries() {
-    let (_dir, app, engine) = query_options_fixture().await;
-    for n in [
-        json!(i64::MAX as u64 + 1),
-        json!(u64::MAX),
-        json!(i64::MAX as f64),
-        json!(1e40),
-        json!(-1e40),
-    ] {
-        let (status, body, _) = send_json(
-            &app,
-            Method::PUT,
-            "/reports/_doc/overflow",
-            Some(json!({"rank":n})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{n}: {body}");
-        for query in [json!({"term":{"rank":n}}), json!({"terms":{"rank":[1,n]}})] {
-            assert_query_error(&app, query, "invalid integer term").await;
-        }
-    }
-
-    let docs = r#"{"index":{"_id":"max"}}
-{"rank":9223372036854775807}
-{"index":{"_id":"too-large"}}
-{"rank":9223372036854775808}
-{"index":{"_id":"min"}}
-{"rank":-9223372036854775808}
-{"index":{"_id":"integral"}}
-{"rank":42.0}
-"#;
-    let (status, bulk) = send_raw(&app, Method::POST, "/reports/_bulk?refresh=true", docs).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(bulk["items"][1]["index"]["status"], 400, "{bulk}");
-    for (n, id) in [(i64::MIN, "min"), (i64::MAX, "max"), (42, "integral")] {
-        assert_report_ids(&app, json!({"term":{"rank":n}}), &[id]).await;
-    }
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn dis_max_credits_the_best_clause_and_a_fraction_of_each_other_match() {
-    let (_dir, app, engine) = query_options_fixture().await;
-    // A scores 6 once. B scores 4, 3 and 1. D only matches the last clause.
-    let queries = json!([
-        {"terms":{"rank":[1],"boost":6}},
-        {"terms":{"rank":[2],"boost":4,"_name":"rank"}},
-        {"bool":{"must":{"terms":{"rank":[2],"boost":3}},
-                 "filter":{"match":{"body":"warrant"}}}},
-        {"ids":{"values":["b","d"],"_name":"id"}}
-    ]);
-    for (options, expected) in [
-        (json!({}), [("a", 6.0), ("b", 4.0), ("d", 1.0)]),
-        (
-            json!({"tie_breaker":null,"boost":null}),
-            [("a", 6.0), ("b", 4.0), ("d", 1.0)],
-        ),
-        (
-            json!({"tie_breaker":null,"boost":2}),
-            [("a", 12.0), ("b", 8.0), ("d", 2.0)],
-        ),
-        (
-            json!({"tie_breaker":0.25,"boost":2}),
-            [("a", 12.0), ("b", 10.0), ("d", 2.0)],
-        ),
-        (
-            json!({"tie_breaker":1,"boost":null}),
-            [("b", 8.0), ("a", 6.0), ("d", 1.0)],
-        ),
-    ] {
-        let mut clause = options;
-        clause["queries"] = queries.clone();
-        clause["_name"] = json!("group");
-        let result = request_ok(
-            &app,
-            Method::POST,
-            "/reports/_search",
-            Some(json!({"query":{"dis_max":clause}})),
-        )
-        .await;
-        let hits = result["hits"]["hits"].as_array().unwrap();
-        assert_eq!(hits.len(), expected.len(), "{result}");
-        for (hit, (id, score)) in hits.iter().zip(expected) {
-            assert_eq!(hit["_id"], id, "{result}");
-            assert_eq!(hit["_score"], score, "{hit}");
-            if id == "b" {
-                assert_eq!(hit["matched_queries"], json!(["group", "id", "rank"]));
-            }
-        }
-    }
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn dis_max_rejects_invalid_options_and_children() {
-    let (_dir, app, engine) = query_options_fixture().await;
-    for (clause, reason) in [
-        (json!([]), "object"),
-        (json!({}), "queries"),
-        (json!({"queries":{}}), "queries"),
-        (json!({"queries":[]}), "queries"),
-        (json!({"queries":[{}]}), "queries"),
-        (json!({"queries":[null]}), "object"),
-        (json!({"queries":[{"match_all":{}},{"bogus":{}}]}), "bogus"),
-        (
-            json!({"queries":[{"match_all":{}}],"unknown":true}),
-            "unknown",
-        ),
-        (json!({"queries":[{"match_all":{}}],"_name":2}), "_name"),
-    ] {
-        assert_query_error(&app, json!({"dis_max":clause}), reason).await;
-    }
-    for (key, value) in [
-        ("boost", json!(-1)),
-        ("boost", json!(1e50)),
-        ("tie_breaker", json!(-0.01)),
-        ("tie_breaker", json!(1.01)),
-        ("tie_breaker", json!("0.25")),
-    ] {
-        let query = json!({"dis_max":{"queries":[{"match_all":{}}],(key):value}});
-        assert_query_error(&app, query, key).await;
-    }
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn multi_match_rejects_invalid_boosts_in_all_modes() {
-    let (_dir, app, engine) = query_options_fixture().await;
-    for kind in ["best_fields", "most_fields", "phrase", "phrase_prefix"] {
-        for field in ["body^-2", "body^1e50", "body^NaN", "body^oops", "body^"] {
-            assert_query_error(
-                &app,
-                json!({"multi_match":{
-                    "query":"Acme", "fields":[field], "type":kind
-                }}),
-                "boost",
-            )
-            .await;
-        }
-        for boost in [json!(-1), json!(1e50), json!("invalid")] {
-            assert_query_error(
-                &app,
-                json!({"multi_match":{
-                    "query":"Acme", "fields":["body"], "type":kind, "boost":boost
-                }}),
-                "boost",
-            )
-            .await;
-        }
-        assert_query_error(
-            &app,
-            json!({"multi_match":{
-                "query":"Acme", "fields":["body^1e30"], "type":kind, "boost":1e30
-            }}),
-            "boost",
-        )
-        .await;
-    }
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn phrase_terms_and_intervals_validate_boosts_before_scoring() {
-    let (_dir, app, engine) = query_options_fixture().await;
-    for boost in [json!(-1), json!(1e50), json!("invalid")] {
-        for query in [
-            json!({"match_phrase":{"body":{"query":"Acme", "boost":boost}}}),
-            json!({"match_phrase_prefix":{"body":{"query":"Acme", "boost":boost}}}),
-            json!({"terms":{"rank":[1], "boost":boost}}),
-            json!({"intervals":{"body":{"match":{"query":"Acme"}}, "boost":boost}}),
-            json!({"intervals":{"body":{"match":{"query":"Acme"}, "boost":boost}}}),
-        ] {
-            assert_query_error(&app, query, "boost").await;
-        }
-    }
-    assert_query_error(
-        &app,
-        json!({"intervals":{
-            "body":{"match":{"query":"Acme"}, "boost":1e30}, "boost":1e30
-        }}),
-        "boost",
-    )
-    .await;
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn multi_match_phrase_limits_do_not_wrap() {
-    let (_dir, app, engine) = query_options_fixture().await;
-    for (kind, field) in [
-        ("phrase", "slop"),
-        ("phrase_prefix", "slop"),
-        ("phrase_prefix", "max_expansions"),
-    ] {
-        for value in [u64::from(u32::MAX) + 1, u64::MAX] {
-            assert_query_error(
-                &app,
-                json!({"multi_match":{
-                    "query":"Acme new", "fields":["body"], "type":kind, (field):value
-                }}),
-                field,
-            )
-            .await;
-        }
-    }
-    assert_report_ids(
-        &app,
-        json!({"multi_match":{
-            "query":"Acme cap", "fields":["body"], "type":"phrase_prefix",
-            "slop":1, "max_expansions":u32::MAX
-        }}),
-        &["a", "d"],
-    )
-    .await;
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn unsupported_query_options_are_actionable_bad_requests() {
-    let (_dir, app, engine) = query_options_fixture().await;
-    for (query, reason) in [
-        (
-            json!({"match":{"body":{"query":"Acme","operator":"xor"}}}),
-            "operator",
-        ),
-        (
-            json!({"match":{"body":{"query":"Acme","operator":1}}}),
-            "operator",
-        ),
-        (
-            json!({"match":{"body":{"query":"test","analyzer":"unknown"}}}),
-            "analyzer",
-        ),
-        (
-            json!({"match":{"rank":{"query":1,"fuzziness":1}}}),
-            "fuzziness",
-        ),
-        (
-            json!({"match":{"body":{"query":"test","fuzziness":1,"prefix_length":4}}}),
-            "prefix_length",
-        ),
-        (
-            json!({"match":{"body":{"query":"test","fuzziness":1,"max_expansions":1}}}),
-            "max_expansions",
-        ),
-        (
-            json!({"match":{"body":{"query":"test","fuzziness":1,"fuzzy_transpositions":false}}}),
-            "fuzzy_transpositions",
-        ),
-        (
-            json!({"match":{"body":{"query":"test","unknown_option":true}}}),
-            "unknown_option",
-        ),
-        (
-            json!({"term":{"body":{"value":"test","case_insensitive":"true"}}}),
-            "case_insensitive",
-        ),
-        (
-            json!({"term":{"rank":{"value":1,"case_insensitive":true}}}),
-            "case_insensitive",
-        ),
-        (
-            json!({"term":{"body":{"value":"test","analyzer":"standard"}}}),
-            "analyzer",
-        ),
-    ] {
-        assert_query_error(&app, query, reason).await;
-    }
-    for (options, reason) in [
-        (json!({"fields":"body"}), "fields"),
-        (json!({"fields":[]}), "fields"),
-        (json!({"fields":["body",null]}), "fields"),
-        (json!({"fields":[""]}), "field"),
-        (json!({"fields":["body^-1"]}), "boost"),
-        (json!({"fields":["body^abc"]}), "boost"),
-        (json!({"fields":["body^1e50"]}), "boost"),
-        (
-            json!({"fields":["body"],"default_field":"category"}),
-            "default_field",
-        ),
-        (json!({"default_field":false}), "default_field"),
-        (json!({"phrase_slop":-1}), "phrase_slop"),
-        (json!({"phrase_slop":4294967296_u64}), "phrase_slop"),
-        (
-            json!({"query":"*:*","minimum_should_match":false}),
-            "minimum_should_match",
-        ),
-        (
-            json!({"minimum_should_match":"bad"}),
-            "minimum_should_match",
-        ),
-        (json!({"analyzer":"unknown"}), "analyzer"),
-        (json!({"fuzzy_prefix_length":7}), "fuzzy_prefix_length"),
-        (json!({"fuzzy_max_expansions":1}), "fuzzy_max_expansions"),
-        (json!({"query":"category:\"two words\""}), "positions"),
-        (json!({"query":"/acme|other/"}), "regex"),
-        (json!({"query":"body:/acme.*/^2"}), "regex"),
-        (json!({"query":"(body:/acm[e]/ OR Acme)"}), "regex"),
-        (json!({"query":"/acme/"}), "regex"),
-    ] {
-        let mut clause = json!({"query":"Acme"});
-        clause
-            .as_object_mut()
-            .unwrap()
-            .extend(options.as_object().unwrap().clone());
-        assert_query_error(&app, json!({"query_string":clause}), reason).await;
-    }
-    engine.shutdown().await;
-}
-
-async fn assert_query_error(app: &axum::Router, query: Value, reason: &str) {
-    let (status, res, _) = send_json(
-        app,
-        Method::POST,
-        "/reports/_search",
-        Some(json!({"query":query})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {res}");
-    assert_eq!(res["error"]["type"], "parsing_exception");
-    assert!(
-        res["error"]["reason"].as_str().unwrap().contains(reason),
-        "{query}: {res}"
-    );
 }
 
 #[tokio::test]
@@ -1215,5 +484,299 @@ async fn invalid_bool_boosts_are_rejected_with_and_without_pruning() {
                 .contains("bool.boost"));
         }
     }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn search_and_scroll_preserve_null_scores_omitted_fields_and_sort_keys() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    let mapping = json!({"mappings": {"properties": {"rank": {"type": "long"}}}});
+    let (status, _, _) = send_json(&app, Method::PUT, "/docs", Some(mapping)).await;
+    assert_eq!(status, StatusCode::OK);
+    let bulk = r#"{"index":{"_id":"a"}}
+{"rank":9007199254740993}
+{"index":{"_id":"b"}}
+{}
+"#;
+    let (status, _) = send_raw(&app, Method::POST, "/docs/_bulk", bulk).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let query = json!({"sort":["_id","rank"], "_source":false, "track_total_hits":false});
+    let hits = json!([
+        {"_index":"docs", "_id":"a", "_score":null, "sort":["a", 9007199254740993_i64]},
+        {"_index":"docs", "_id":"b", "_score":null, "sort":["b", null]}
+    ]);
+    for path in ["/_search", "/docs/_search"] {
+        let (status, page, _) = send_json(&app, Method::POST, path, Some(query.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page["took"].is_u64());
+        assert_eq!(
+            page,
+            json!({
+                "took": page["took"], "timed_out": false,
+                "_shards": {"total":1, "successful":1, "skipped":0, "failed":0},
+                "hits": {"max_score":null, "hits":hits}
+            })
+        );
+    }
+
+    let start = json!({"size":1, "sort":["_id","rank"], "_source":false});
+    let (status, first, _) =
+        send_json(&app, Method::POST, "/docs/_search?scroll=1m", Some(start)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let id = first["_scroll_id"].as_str().unwrap();
+    let next = json!({"scroll_id":id});
+    let (status, second, _) = send_json(&app, Method::POST, "/_search/scroll", Some(next)).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["_scroll_id"], id);
+    for (i, page) in [&first, &second].into_iter().enumerate() {
+        assert_eq!(
+            page["hits"],
+            json!({"total":{"value":2, "relation":"eq"}, "max_score":null, "hits":[hits[i]]})
+        );
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn es_compat_collapse_inner_hits_sort_missing_and_track_scores() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+
+    let mapping = json!({
+        "mappings": {
+            "properties": {
+                "company": { "type": "keyword" },
+                "rank": { "type": "long" },
+                "text": { "type": "text", "analyzer": "verbatim" }
+            }
+        }
+    });
+    let (status, _, _) = send_json(&app, Method::PUT, "/chunks", Some(mapping)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let bulk = concat!(
+        r#"{"index":{"_id":"a1"}}"#,
+        "\n",
+        r#"{"company":"ACME","rank":10,"text":"supply chain disruption"}"#,
+        "\n",
+        r#"{"index":{"_id":"a2"}}"#,
+        "\n",
+        r#"{"company":"ACME","rank":20,"text":"supply chain resilience plan"}"#,
+        "\n",
+        r#"{"index":{"_id":"b1"}}"#,
+        "\n",
+        r#"{"company":"BETA","rank":5,"text":"supply chain costs"}"#,
+        "\n",
+        r#"{"index":{"_id":"c_missing_rank"}}"#,
+        "\n",
+        r#"{"company":"GAMMA","text":"supply chain overview"}"#,
+        "\n"
+    );
+    let (status, _) = send_raw(&app, Method::POST, "/chunks/_bulk?refresh=wait_for", bulk).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 1. sort.missing: _first vs _last, track_scores: false vs true, and "-field" shorthand
+    let sort_first = json!({
+        "query": { "match": { "text": "supply" } },
+        "sort": [{ "rank": { "order": "asc", "missing": "_first" } }],
+        "track_scores": false
+    });
+    let (status, res, _) = send_json(&app, Method::POST, "/chunks/_search", Some(sort_first)).await;
+    assert_eq!(status, StatusCode::OK, "res={res}");
+    assert_eq!(res["hits"]["hits"][0]["_id"], "c_missing_rank");
+    assert!(res["hits"]["max_score"].is_null());
+    assert!(res["hits"]["hits"][0]["_score"].is_null());
+
+    let sort_desc_tracked = json!({
+        "query": { "match": { "text": "supply" } },
+        "sort": ["-rank"],
+        "track_scores": true
+    });
+    let (status, res, _) = send_json(
+        &app,
+        Method::POST,
+        "/chunks/_search",
+        Some(sort_desc_tracked),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "res={res}");
+    assert_eq!(res["hits"]["hits"][0]["_id"], "a2");
+    assert_eq!(res["hits"]["hits"][3]["_id"], "c_missing_rank");
+    assert!(res["hits"]["max_score"].as_f64().unwrap() > 0.0);
+    assert!(res["hits"]["hits"][0]["_score"].as_f64().unwrap() > 0.0);
+
+    // 2. collapse by company with inner_hits + highlight + uncollapsed total & aggs
+    let collapse_req = json!({
+        "query": { "match": { "text": "supply" } },
+        "sort": [{ "rank": { "order": "desc", "missing": "_last" } }],
+        "collapse": {
+            "field": "company",
+            "inner_hits": {
+                "name": "top_chunks",
+                "size": 2,
+                "sort": [{ "rank": "asc" }],
+                "highlight": { "fields": { "text": {} } }
+            }
+        },
+        "aggs": {
+            "total_docs_per_company": { "terms": { "field": "company", "size": 10 } }
+        }
+    });
+    let (status, res, _) =
+        send_json(&app, Method::POST, "/chunks/_search", Some(collapse_req)).await;
+    assert_eq!(status, StatusCode::OK, "res={res}");
+    // Outer total & aggs remain uncollapsed (4 docs total, 2 for ACME)
+    assert_eq!(res["hits"]["total"]["value"], 4);
+    assert_eq!(
+        res["aggregations"]["total_docs_per_company"]["buckets"][0]["doc_count"],
+        2
+    );
+    // Collapsed hits has 3 groups: ACME (head=a2), BETA (b1), GAMMA (c_missing_rank)
+    let hits = res["hits"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0]["_id"], "a2");
+    assert_eq!(hits[0]["fields"]["company"][0], "ACME");
+    let ih = &hits[0]["inner_hits"]["top_chunks"]["hits"];
+    assert_eq!(ih["total"]["value"], 2);
+    assert_eq!(ih["hits"][0]["_id"], "a1");
+    assert_eq!(ih["hits"][1]["_id"], "a2");
+    assert!(ih["hits"][0]["highlight"]["text"][0]
+        .as_str()
+        .unwrap()
+        .contains("<em>supply</em>"));
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn doc_scoped_fast_field_sort_and_explicit_score_sort_parity() {
+    let tmp = TempDir::new().unwrap();
+    let (app, engine) = test_app(&tmp);
+
+    let (status, _, _) = send_json(
+        &app,
+        Method::PUT,
+        "/reports_sort",
+        Some(json!({
+            "mappings": {
+                "properties": {
+                    "report_id": { "type": "long", "doc_values": false },
+                    "document_id": {
+                        "type": "text",
+                        "index": false,
+                        "fields": { "keyword": { "type": "keyword", "doc_values": false } }
+                    },
+                    "report_date": { "type": "date" },
+                    "start_idx": { "type": "long" },
+                    "title": { "type": "text", "index": false },
+                    "text_content": { "type": "text" }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Index multiple refreshed batches so Tantivy creates multiple segments.
+    for (batch_idx, report_id) in [32019325000079i64, 32019325000080i64, 32019325000081i64]
+        .iter()
+        .enumerate()
+    {
+        let mut ndjson = String::new();
+        for (i, start_idx) in [400i64, 100, 300, 200].iter().enumerate() {
+            ndjson.push_str(&format!(
+                "{{\"index\":{{\"_id\":\"b{batch_idx}_d{i}\"}}}}\n"
+            ));
+            ndjson.push_str(&format!(
+                "{{\"report_id\":{report_id},\"document_id\":\"doc-{report_id}\",\"report_date\":\"2025-10-31\",\"start_idx\":{start_idx},\"title\":\"10-X Chunk {i}\",\"text_content\":\"Apple reported strong gross margin expansion in Q4\"}}\n"
+            ));
+        }
+        let (status, resp) = send_raw(
+            &app,
+            Method::POST,
+            "/reports_sort/_bulk?refresh=wait_for",
+            &ndjson,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "bulk failed: {resp}");
+        assert_eq!(resp["errors"], false);
+    }
+
+    // 1. Exact doc_scoped shape sorted by start_idx asc
+    let doc_scoped_req = json!({
+        "size": 30,
+        "from": 0,
+        "_source": ["report_id", "document_id", "start_idx", "title"],
+        "sort": [{"start_idx": {"order": "asc"}}],
+        "query": {
+            "bool": {
+                "filter": [
+                    {"term": {"report_id": 32019325000079i64}},
+                    {"range": {"report_date": {"lte": "2099-01-02"}}}
+                ],
+                "must": [{"query_string": {"default_field": "text_content", "query": "\"gross margin\""}}]
+            }
+        }
+    });
+    let (status, res, _) = send_json(
+        &app,
+        Method::POST,
+        "/reports_sort/_search",
+        Some(doc_scoped_req.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(res["hits"]["total"]["value"], 4);
+    assert!(res["hits"]["max_score"].is_null());
+    let hits = res["hits"]["hits"].as_array().unwrap();
+    let idxs: Vec<i64> = hits
+        .iter()
+        .map(|h| h["_source"]["start_idx"].as_i64().unwrap())
+        .collect();
+    assert_eq!(idxs, vec![100, 200, 300, 400]);
+    let sort_vals: Vec<i64> = hits
+        .iter()
+        .map(|h| h["sort"][0].as_i64().unwrap())
+        .collect();
+    assert_eq!(sort_vals, vec![100, 200, 300, 400]);
+    assert!(hits[0]["_score"].is_null());
+
+    // 2. Explicit sort: [{"_score": {"order": "desc"}}] uses TopDocs fast path and still emits sort array
+    let mut score_sort_req = doc_scoped_req.clone();
+    score_sort_req["sort"] = json!([{"_score": {"order": "desc"}}]);
+    let (status, res_score, _) = send_json(
+        &app,
+        Method::POST,
+        "/reports_sort/_search",
+        Some(score_sort_req),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(res_score["hits"]["total"]["value"], 4);
+    assert!(res_score["hits"]["max_score"].as_f64().unwrap() > 0.0);
+    let score_hits = res_score["hits"]["hits"].as_array().unwrap();
+    assert_eq!(score_hits.len(), 4);
+    let s0 = score_hits[0]["_score"].as_f64().unwrap();
+    let sort0 = score_hits[0]["sort"][0].as_f64().unwrap();
+    assert!((s0 - sort0).abs() < 1e-6);
+
+    // 3. search_after with start_idx asc
+    let mut after_req = doc_scoped_req.clone();
+    after_req["size"] = json!(2);
+    after_req["search_after"] = json!([200]);
+    let (status, res_after, _) =
+        send_json(&app, Method::POST, "/reports_sort/_search", Some(after_req)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(res_after["hits"]["total"]["value"], 4);
+    let after_idxs: Vec<i64> = res_after["hits"]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["_source"]["start_idx"].as_i64().unwrap())
+        .collect();
+    assert_eq!(after_idxs, vec![300, 400]);
+
     engine.shutdown().await;
 }

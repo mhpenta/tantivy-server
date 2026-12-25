@@ -1,18 +1,15 @@
 use serde_json::json;
 use tantivy_server::{
     config::{DataConfig, WriterConfig},
-    engine::{
-        index::{BulkAction, META_FILE_NAME},
-        writer::RefreshPolicy,
-        AliasOp, CreateIndexRequest, Engine,
-    },
-    error::AppError,
+    engine::{AliasOp, BulkAction, CreateIndexRequest, Engine, RefreshPolicy, WriteOutcome},
+    error::{AppError, Result},
 };
 use tempfile::TempDir;
 
-async fn fixture() -> (TempDir, Engine) {
-    let dir = TempDir::new().unwrap();
-    let engine = Engine::open(
+const META_FILE_NAME: &str = "tantivy_server_meta.json";
+
+fn open_engine(dir: &TempDir) -> Engine {
+    Engine::open(
         DataConfig {
             dir: dir.path().to_path_buf(),
             ..Default::default()
@@ -24,7 +21,12 @@ async fn fixture() -> (TempDir, Engine) {
             ..Default::default()
         },
     )
-    .unwrap();
+    .unwrap()
+}
+
+async fn fixture() -> (TempDir, Engine) {
+    let dir = TempDir::new().unwrap();
+    let engine = open_engine(&dir);
     for name in ["one", "two"] {
         let properties = json!({
             "a": {"type": "long"},
@@ -40,6 +42,82 @@ async fn fixture() -> (TempDir, Engine) {
         engine.create_index(name, request).await.unwrap();
     }
     (dir, engine)
+}
+
+#[tokio::test]
+async fn document_helpers_report_the_actual_write_outcome() -> Result<()> {
+    use RefreshPolicy::WaitFor;
+    use WriteOutcome::{Created, Deleted, Missing, Updated};
+
+    let (_dir, engine) = fixture().await;
+    let index = engine.get_index("one").await?;
+    assert_eq!(
+        index
+            .put_document("x", json!({"a":1}), false, WaitFor)
+            .await?,
+        Created
+    );
+    assert_eq!(
+        index
+            .put_document("x", json!({"a":2}), false, WaitFor)
+            .await?,
+        Updated
+    );
+    assert_eq!(
+        index
+            .update_document("x", json!({"b":3}), true, WaitFor)
+            .await?,
+        Updated
+    );
+    assert_eq!(index.get_document("x").await?, Some(json!({"a":2,"b":3})));
+    assert_eq!(index.delete_document("x", WaitFor).await?, Deleted);
+    assert_eq!(index.delete_document("x", WaitFor).await?, Missing);
+    assert!(matches!(
+        index
+            .update_document("x", json!({"a":4}), false, WaitFor)
+            .await,
+        Err(AppError::DocumentNotFound(..))
+    ));
+    assert_eq!(
+        index
+            .update_document("x", json!({"a":4}), true, WaitFor)
+            .await?,
+        Created
+    );
+    assert_eq!(index.get_document("x").await?, Some(json!({"a":4})));
+    engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bulk_multi_keeps_flat_library_results_in_request_order() -> Result<()> {
+    let (_dir, engine) = fixture().await;
+    let create = || BulkAction::Create {
+        id: "x".into(),
+        source: json!({"a": 1}),
+    };
+    let items = engine
+        .bulk_multi(
+            vec![
+                ("two".into(), vec![create()]),
+                ("one".into(), vec![BulkAction::Delete { id: "x".into() }]),
+                ("two".into(), vec![create()]),
+            ],
+            RefreshPolicy::WaitFor,
+        )
+        .await?;
+    assert_eq!(
+        serde_json::to_value(items).unwrap(),
+        json!([
+            {"index":"two","id":"x","action":"create","status":201,"result":"created"},
+            {"index":"one","id":"x","action":"delete","status":404,"result":"not_found"},
+            {"index":"two","id":"x","action":"create","status":409,"error":{
+                "type":"version_conflict_engine_exception","reason":"document already exists"
+            }}
+        ])
+    );
+    engine.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -76,11 +154,16 @@ async fn mutations_see_previous_actions_before_refresh() {
         idx.get_document("x").await.unwrap(),
         Some(json!({"a":3,"b":4}))
     );
-    assert!(idx.delete_document("x", Buffered).await.unwrap());
-    assert!(idx
-        .put_document("x", json!({"a":5}), true, Buffered)
-        .await
-        .unwrap());
+    assert_eq!(
+        idx.delete_document("x", Buffered).await.unwrap(),
+        WriteOutcome::Deleted
+    );
+    assert_eq!(
+        idx.put_document("x", json!({"a":5}), true, Buffered)
+            .await
+            .unwrap(),
+        WriteOutcome::Created
+    );
     assert!(matches!(
         idx.put_document("x", json!({"a":6}), true, Buffered).await,
         Err(AppError::DocumentExists(..))
@@ -107,14 +190,15 @@ async fn concurrent_creates_have_one_winner_and_updates_compose() {
     let (a, b) = tokio::join!(create(), create());
     assert!(matches!(
         (a, b),
-        (Ok(true), Err(AppError::DocumentExists(..)))
-            | (Err(AppError::DocumentExists(..)), Ok(true))
+        (Ok(WriteOutcome::Created), Err(AppError::DocumentExists(..)))
+            | (Err(AppError::DocumentExists(..)), Ok(WriteOutcome::Created))
     ));
     let (a, b) = tokio::join!(
         idx.update_document("x", json!({"a":1}), false, RefreshPolicy::WaitFor),
         idx.update_document("x", json!({"b":2}), false, RefreshPolicy::WaitFor)
     );
-    assert!(!a.unwrap() && !b.unwrap());
+    assert_eq!(a.unwrap(), WriteOutcome::Updated);
+    assert_eq!(b.unwrap(), WriteOutcome::Updated);
     assert_eq!(
         idx.get_document("x").await.unwrap(),
         Some(json!({"a":1,"b":2}))
@@ -123,10 +207,69 @@ async fn concurrent_creates_have_one_winner_and_updates_compose() {
 }
 
 #[tokio::test]
+async fn alias_changes_agree_with_routing_before_and_after_restart() -> Result<()> {
+    async fn check_aliases(engine: &Engine) -> Result<()> {
+        assert_eq!(engine.get_index("one").await?.aliases().await, ["after"]);
+        assert_eq!(engine.get_index("after").await?.name(), "one");
+        assert!(matches!(
+            engine.get_index("before").await,
+            Err(AppError::IndexNotFound(_))
+        ));
+        assert_eq!(
+            engine.resolve_index_names(&["after".into()]).await?,
+            ["one"]
+        );
+        Ok(())
+    }
+
+    let (dir, engine) = fixture().await;
+    let add = |alias: &str| AliasOp::Add {
+        index: "one".into(),
+        alias: alias.into(),
+    };
+    engine.update_aliases(vec![add("before")]).await?;
+    let handle = engine.get_index("before").await?;
+    engine
+        .update_aliases(vec![
+            AliasOp::Remove {
+                index: "one".into(),
+                alias: "before".into(),
+            },
+            add("after"),
+        ])
+        .await?;
+    assert_eq!(handle.aliases().await, ["after"]);
+    check_aliases(&engine).await?;
+    engine.shutdown().await;
+    let reopened = open_engine(&dir);
+    check_aliases(&reopened).await?;
+    reopened.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_index_cannot_be_its_own_alias() {
+    let (dir, engine) = fixture().await;
+    let request = CreateIndexRequest {
+        aliases: Some([("three".into(), json!({}))].into_iter().collect()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        engine.create_index("three", request).await,
+        Err(AppError::Invalid(_))
+    ));
+    assert!(matches!(
+        engine.get_index("three").await,
+        Err(AppError::IndexNotFound(_))
+    ));
+    assert!(!dir.path().join("three").exists());
+    engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn failed_alias_batch_preserves_registry_and_disk() {
     let (dir, e) = fixture().await;
-    let second = e.get_index("two").await.unwrap();
-    std::fs::create_dir(second.dir.join(format!("{META_FILE_NAME}.tmp"))).unwrap();
+    std::fs::create_dir(dir.path().join("two").join(format!("{META_FILE_NAME}.tmp"))).unwrap();
     let ops = ["one", "two"].map(|name| AliasOp::Add {
         index: name.into(),
         alias: "bad".into(),
@@ -136,28 +279,32 @@ async fn failed_alias_batch_preserves_registry_and_disk() {
     for name in ["one", "two"] {
         let idx = e.get_index(name).await.unwrap();
         assert!(idx.aliases().await.is_empty());
-        let meta = tantivy_server::engine::index::load_metadata(&dir.path().join(name)).unwrap();
-        assert!(meta.aliases.is_empty());
+        let meta: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join(name).join(META_FILE_NAME)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta["aliases"], json!([]));
     }
     e.shutdown().await;
 }
 
 #[tokio::test]
 async fn alias_publish_failure_restores_an_already_renamed_file() {
-    let (_dir, e) = fixture().await;
+    let (dir, e) = fixture().await;
     let first = e.get_index("one").await.unwrap();
     let second = e.get_index("two").await.unwrap();
+    let second_dir = dir.path().join("two");
     let add = |index: &str, alias: &str| AliasOp::Add {
         index: index.into(),
         alias: alias.into(),
     };
     e.update_aliases(vec![add("one", "old")]).await.unwrap();
-    let path = first.dir.join(META_FILE_NAME);
+    let path = dir.path().join("one").join(META_FILE_NAME);
     let original = std::fs::read(&path).unwrap();
 
     // Both files can be staged, but the second rename must fail.
-    let blocked = second.dir.join(META_FILE_NAME);
-    let saved = second.dir.join("original.json");
+    let blocked = second_dir.join(META_FILE_NAME);
+    let saved = second_dir.join("original.json");
     std::fs::rename(&blocked, &saved).unwrap();
     std::fs::create_dir(&blocked).unwrap();
     let result = e
@@ -171,8 +318,8 @@ async fn alias_publish_failure_restores_an_already_renamed_file() {
     assert_eq!(first.aliases().await, ["old"]);
     assert!(second.aliases().await.is_empty());
     assert!(e.get_index("new").await.is_err());
-    assert_eq!(e.get_index("old").await.unwrap().name, "one");
-    assert!(!second.dir.join(format!("{META_FILE_NAME}.tmp")).exists());
+    assert_eq!(e.get_index("old").await.unwrap().name(), "one");
+    assert!(!second_dir.join(format!("{META_FILE_NAME}.tmp")).exists());
     e.shutdown().await;
 }
 
@@ -303,17 +450,24 @@ async fn buffered_query_deletes_respect_writer_order() {
             .unwrap(),
         1
     );
-    assert!(idx
-        .put_document("x", json!({"a":2}), true, WaitFor)
-        .await
-        .unwrap());
+    assert_eq!(
+        idx.put_document("x", json!({"a":2}), true, WaitFor)
+            .await
+            .unwrap(),
+        WriteOutcome::Created
+    );
     assert_eq!(idx.count(None).await.unwrap(), 1);
     assert_eq!(idx.get_document("x").await.unwrap(), Some(json!({"a":2})));
-    assert!(idx.delete_document("x", WaitFor).await.unwrap());
-    assert!(idx
-        .put_document("x", json!({"b":3}), true, WaitFor)
-        .await
-        .unwrap());
+    assert_eq!(
+        idx.delete_document("x", WaitFor).await.unwrap(),
+        WriteOutcome::Deleted
+    );
+    assert_eq!(
+        idx.put_document("x", json!({"b":3}), true, WaitFor)
+            .await
+            .unwrap(),
+        WriteOutcome::Created
+    );
     e.shutdown().await;
 }
 
@@ -332,10 +486,12 @@ async fn scored_deletes_see_pending_writes_and_preserve_later_replacements() {
         "field_value_factor":{"field":"a"}, "boost_mode":"replace", "min_score":2
     }});
     assert_eq!(idx.delete_by_query(&query, Buffered).await.unwrap(), 1);
-    assert!(idx
-        .put_document("replace", json!({"a":5}), true, WaitFor)
-        .await
-        .unwrap());
+    assert_eq!(
+        idx.put_document("replace", json!({"a":5}), true, WaitFor)
+            .await
+            .unwrap(),
+        WriteOutcome::Created
+    );
     assert_eq!(idx.count(None).await.unwrap(), 2);
     assert_eq!(
         idx.get_document("replace").await.unwrap(),

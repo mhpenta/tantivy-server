@@ -110,7 +110,7 @@ impl TimeZone {
     }
 
     /// Convert UTC epoch milliseconds to a `DateTime<FixedOffset>` with the local offset active at that instant.
-    pub fn from_utc_millis(&self, ts_ms: i64) -> Option<ChronoDateTime<FixedOffset>> {
+    pub fn at_utc_millis(&self, ts_ms: i64) -> Option<ChronoDateTime<FixedOffset>> {
         let utc = ChronoDateTime::<Utc>::from_timestamp_millis(ts_ms)?;
         let offset = self.offset_at_secs(utc.timestamp());
         Some(utc.with_timezone(&offset))
@@ -251,7 +251,7 @@ fn has_explicit_tz_offset(s: &str) -> bool {
 
 /// Format an epoch-ms timestamp using an ES/Java DateTimeFormatter pattern or built-in name.
 pub fn format_es_date(ts_ms: i64, tz: &TimeZone, format: Option<&str>) -> Result<String> {
-    let Some(dt) = tz.from_utc_millis(ts_ms) else {
+    let Some(dt) = tz.at_utc_millis(ts_ms) else {
         return Ok(ts_ms.to_string());
     };
     let raw = format.map(str::trim).unwrap_or("");

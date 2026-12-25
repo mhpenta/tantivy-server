@@ -102,9 +102,9 @@ async fn lifecycle_is_consistent_when_info_queues_or_close_is_cancelled() {
         let gate = idx.state.read().await;
         let mut change = Box::pin(async {
             if opening {
-                idx.open().await
+                engine.open_index("idx").await
             } else {
-                idx.close().await
+                engine.close_index("idx").await
             }
         });
         let mut info = Box::pin(idx.info());
@@ -127,13 +127,13 @@ async fn lifecycle_is_consistent_when_info_queues_or_close_is_cancelled() {
         assert_eq!(definitions.unwrap()[0].uuid, observed.uuid);
         assert_eq!(load_metadata(&idx.dir).unwrap().closed, !opening);
     }
-    let mut close = Box::pin(idx.close());
+    let mut close = Box::pin(idx.ensure_closed());
     // If the blocking thread already finished there's nothing left to cancel.
     let _ = poll!(&mut close);
     drop(close);
     assert!(!timeout(LIMIT, idx.is_open()).await.unwrap());
     assert!(load_metadata(&idx.dir).unwrap().closed);
-    idx.open().await.unwrap();
+    idx.ensure_open().await.unwrap();
     engine.shutdown().await;
 }
 
@@ -282,7 +282,7 @@ async fn dropped_restore_request_finishes_install_and_releases_admission() {
     ));
     drop(gate);
     assert!(matches!(
-        timeout(LIMIT, old.open()).await.unwrap(),
+        timeout(LIMIT, old.ensure_open()).await.unwrap(),
         Err(AppError::IndexNotFound(_))
     ));
     let restored = timeout(LIMIT, engine.get_index("idx"))
@@ -291,7 +291,7 @@ async fn dropped_restore_request_finishes_install_and_releases_admission() {
         .unwrap();
     assert!(!Arc::ptr_eq(&restored, &old));
     assert!(matches!(
-        old.set_aliases(vec![]).await,
+        old.writable_state().await,
         Err(AppError::IndexNotFound(_))
     ));
     assert!(restored.get_document("new").await.unwrap().is_none());
@@ -321,7 +321,7 @@ async fn failed_install_preserves_previous_index_and_cleans_staging() {
     let old = engine.get_index("idx").await.unwrap();
     for closed in [false, true] {
         if closed {
-            old.close().await.unwrap();
+            old.ensure_closed().await.unwrap();
         }
         // Force failure after staging validation so this exercises the actual
         // swap and rollback, including reopening a previously live writer.
@@ -490,7 +490,7 @@ async fn restart_preserves_fallback_for_unreadable_closed_install() {
     let fallback = root.join(format!(".deleting-rollback-idx-{}", uuid::Uuid::new_v4()));
     engine.snapshot_copy("idx", &fallback).await.unwrap();
     let idx = engine.get_index("idx").await.unwrap();
-    idx.close().await.unwrap();
+    idx.ensure_closed().await.unwrap();
     fs::remove_file(idx.dir.join("meta.json")).unwrap();
     assert!(Engine::open(engine.data_cfg.clone(), engine.catalog.writer_cfg.clone()).is_err());
     assert!(fallback.join("meta.json").is_file());
@@ -503,10 +503,10 @@ async fn closed_snapshot_requires_readable_metadata_and_segments() {
     idx.put_document("doc", json!({}), false, RefreshPolicy::WaitFor)
         .await
         .unwrap();
-    idx.close().await.unwrap();
+    idx.ensure_closed().await.unwrap();
     let src = dir.path().join("closed");
     engine.snapshot_copy("idx", &src).await.unwrap();
-    idx.open().await.unwrap();
+    idx.ensure_open().await.unwrap();
     let store = src
         .read_dir()
         .unwrap()
@@ -523,7 +523,7 @@ async fn closed_snapshot_requires_readable_metadata_and_segments() {
     engine.restore_index("idx", &src).await.unwrap();
     let restored = engine.get_index("idx").await.unwrap();
     assert!(!restored.is_open().await);
-    restored.open().await.unwrap();
+    restored.ensure_open().await.unwrap();
     assert!(restored.get_document("doc").await.unwrap().is_some());
     engine.shutdown().await;
 }
@@ -571,7 +571,7 @@ fn blocking_snapshot_owns_the_directory_even_after_cancellation() {
         .block_on(async {
             let (dir, engine, _) = setup().await;
             let idx = engine.get_index("idx").await.unwrap();
-            let old = idx.close().await.unwrap();
+            let old = engine.close_index("idx").await.unwrap();
             // Keep the file copy queued until after its caller is dropped.
             let (release, wait) = std::sync::mpsc::channel();
             let worker = tokio::task::spawn_blocking(move || wait.recv_timeout(LIMIT).unwrap());
@@ -626,13 +626,11 @@ async fn abandoned_pause_reopens_writer_and_deleted_handles_stay_retired() {
     let (_dir, engine, _) = setup().await;
     let idx = engine.get_index("idx").await.unwrap();
     let paused = idx.pause().await.unwrap();
-    let mut reopen = Box::pin(idx.open());
+    let mut reopen = Box::pin(idx.ensure_open());
     assert!(poll!(&mut reopen).is_pending());
     drop(paused);
-    assert_eq!(
-        timeout(LIMIT, reopen).await.unwrap().unwrap().state,
-        super::IndexStatus::Open
-    );
+    timeout(LIMIT, reopen).await.unwrap().unwrap();
+    assert!(idx.is_open().await);
     idx.put_document("doc", json!({}), false, RefreshPolicy::WaitFor)
         .await
         .unwrap();
@@ -641,6 +639,9 @@ async fn abandoned_pause_reopens_writer_and_deleted_handles_stay_retired() {
         .create_index("idx", Default::default())
         .await
         .unwrap();
-    assert!(matches!(idx.open().await, Err(AppError::IndexNotFound(_))));
+    assert!(matches!(
+        idx.ensure_open().await,
+        Err(AppError::IndexNotFound(_))
+    ));
     engine.shutdown().await;
 }

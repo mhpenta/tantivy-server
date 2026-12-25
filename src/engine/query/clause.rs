@@ -5,6 +5,9 @@ use serde_json::Value;
 use tantivy::query::{AllQuery, EmptyQuery, Query};
 
 use super::boolean::BoolOptions;
+use super::full_text::{
+    compile_dis_max, compile_match_field, compile_multi_match, compile_phrase_field,
+};
 use super::function_score::compile_function_score;
 use super::intervals::IntervalOptions;
 use super::named::query_name;
@@ -12,11 +15,8 @@ use super::options::{
     self, DisMaxOptions, MatchInput, MultiMatchOptions, NestedOptions, Operator, PatternKind,
     PhraseOptions, QueryStringOptions, TermOptions, TermsOptions,
 };
-use super::{
-    apply_boost, compile_dis_max, compile_exists, compile_ids, compile_match_field,
-    compile_multi_match, compile_pattern, compile_phrase_field, compile_term, compile_terms,
-    query_string, range, ClauseContext, CompileContext, HighlightSpec,
-};
+use super::term::{compile_exists, compile_ids, compile_pattern, compile_term, compile_terms};
+use super::{apply_boost, query_string, range, ClauseContext, CompileContext, HighlightSpec};
 use crate::error::{AppError, Result};
 
 // Selective inverted-index clauses anchor the intersection. Lazy range

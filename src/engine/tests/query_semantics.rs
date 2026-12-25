@@ -1,10 +1,10 @@
+use crate::engine::query::compile_es_query;
+use crate::engine::schema::{register_analyzers, CompiledSchema};
+use crate::error::Result;
 use serde_json::{json, Value};
 use tantivy::collector::TopDocs;
 use tantivy::schema::Value as _;
 use tantivy::{Index, Score, Searcher, TantivyDocument};
-use tantivy_server::engine::query::compile_es_query;
-use tantivy_server::engine::schema::{register_analyzers, CompiledSchema};
-use tantivy_server::error::Result;
 
 struct Fixture {
     schema: CompiledSchema,

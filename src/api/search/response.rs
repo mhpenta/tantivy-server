@@ -5,10 +5,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::engine::{
-    search::{InnerHits, SearchHit, SortValue},
-    SearchResponse, TotalHits,
-};
+use crate::engine::{InnerHits, SearchHit, SearchResponse, SortValue, TotalHits};
 
 #[derive(Serialize)]
 pub(in crate::api) struct EsSearchResponse {
@@ -155,8 +152,8 @@ impl From<SearchHit> for Hit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::search::render_es;
-    use crate::engine::search::{CollapseKey, CollapsedField};
+    use crate::engine::compat::render_es;
+    use crate::engine::{CollapseKey, CollapsedField};
     use serde_json::json;
 
     fn assert_same_json(page: impl Fn() -> SearchResponse) {

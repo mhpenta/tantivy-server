@@ -1,6 +1,12 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::config::{DataConfig, WriterConfig};
+use crate::engine::index::BulkAction;
+use crate::engine::query::compile_es_query_with_cache;
+use crate::engine::schema::{parse_date_at, DayBoundary};
+use crate::engine::writer::RefreshPolicy;
+use crate::engine::{CreateIndexRequest, Engine};
 use serde_json::{json, Value};
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::{
@@ -8,11 +14,6 @@ use tantivy::query::{
 };
 use tantivy::schema::IndexRecordOption;
 use tantivy::Term;
-use tantivy_server::config::{DataConfig, WriterConfig};
-use tantivy_server::engine::index::BulkAction;
-use tantivy_server::engine::query::compile_es_query_with_cache;
-use tantivy_server::engine::writer::RefreshPolicy;
-use tantivy_server::engine::{CreateIndexRequest, Engine};
 use tempfile::TempDir;
 
 const COMPANY_IDS: &[i64] = &[
@@ -278,12 +279,17 @@ fn percentile_us(sorted: &[u128], p: f64) -> f64 {
     sorted[idx] as f64 / 1_000.0
 }
 
+struct LevelStats {
+    qps: f64,
+    p95_ms: f64,
+}
+
 async fn run_concurrent_level(
     engine: &Arc<Engine>,
     queries: &Arc<Vec<GeneratedQuery>>,
     concurrency: usize,
     total_queries: usize,
-) -> (Vec<u128>, Vec<u128>, Vec<u128>, f64) {
+) -> LevelStats {
     let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let started = Instant::now();
     let mut handles = Vec::with_capacity(concurrency);
@@ -362,11 +368,17 @@ async fn run_concurrent_level(
     single_us.sort_unstable();
     allco_us.sort_unstable();
     let qps = (all_us.len() as f64) / elapsed_secs.max(1e-6);
-    (all_us, single_us, allco_us, qps)
+    let p95_ms = percentile_us(&all_us, 0.95);
+    eprintln!(
+        "c={concurrency}: all p50={:.2}ms p95={p95_ms:.2}ms | single-co p95={:.2}ms | all-co p95={:.2}ms | qps={qps:.1}",
+        percentile_us(&all_us, 0.50),
+        percentile_us(&single_us, 0.95),
+        percentile_us(&allco_us, 0.95),
+    );
+    LevelStats { qps, p95_ms }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_mixed_workload_scales_and_preserves_correctness() {
+async fn run_mixed_workload() -> [LevelStats; 3] {
     let (_dir, engine) = build_multi_segment_reports_engine(6, 4_000).await;
     let managed = engine.get_index("reports").await.unwrap();
     let (searcher, _, _) = managed.searcher_index_and_cache().await.unwrap();
@@ -447,33 +459,16 @@ async fn concurrent_mixed_workload_scales_and_preserves_correctness() {
     let (hits_before, misses_before, _) = managed.fast_field_cache_stats().await.unwrap();
     let workload = Arc::new(generate_workload(1008, 240));
 
-    let (lat_c1, s_c1, a_c1, qps_c1) = run_concurrent_level(&engine, &workload, 1, 120).await;
-    let (lat_c4, s_c4, a_c4, qps_c4) = run_concurrent_level(&engine, &workload, 4, 240).await;
-    let (lat_c8, s_c8, a_c8, qps_c8) = run_concurrent_level(&engine, &workload, 8, 320).await;
-
+    eprintln!("concurrency perf (docs=24000, segments={num_segments})");
+    let levels = [
+        run_concurrent_level(&engine, &workload, 1, 120).await,
+        run_concurrent_level(&engine, &workload, 4, 240).await,
+        run_concurrent_level(&engine, &workload, 8, 320).await,
+    ];
     let (hits_after, misses_after, _) = managed.fast_field_cache_stats().await.unwrap();
 
     eprintln!(
-        "concurrency perf (docs=24000, segments={num_segments}):\n\
-         c=1: all p50={:.2}ms p95={:.2}ms | single-co p95={:.2}ms | all-co p95={:.2}ms | qps={:.1}\n\
-         c=4: all p50={:.2}ms p95={:.2}ms | single-co p95={:.2}ms | all-co p95={:.2}ms | qps={:.1}\n\
-         c=8: all p50={:.2}ms p95={:.2}ms | single-co p95={:.2}ms | all-co p95={:.2}ms | qps={:.1}\n\
-         FastFieldCache delta: hits={} misses={}",
-        percentile_us(&lat_c1, 0.50),
-        percentile_us(&lat_c1, 0.95),
-        percentile_us(&s_c1, 0.95),
-        percentile_us(&a_c1, 0.95),
-        qps_c1,
-        percentile_us(&lat_c4, 0.50),
-        percentile_us(&lat_c4, 0.95),
-        percentile_us(&s_c4, 0.95),
-        percentile_us(&a_c4, 0.95),
-        qps_c4,
-        percentile_us(&lat_c8, 0.50),
-        percentile_us(&lat_c8, 0.95),
-        percentile_us(&s_c8, 0.95),
-        percentile_us(&a_c8, 0.95),
-        qps_c8,
+        "FastFieldCache delta: hits={} misses={}",
         hits_after - hits_before,
         misses_after - misses_before,
     );
@@ -488,21 +483,30 @@ async fn concurrent_mixed_workload_scales_and_preserves_correctness() {
         "expected FastFieldCache hits to grow with queries"
     );
 
-    // Concurrency must scale throughput (no global lock / serialization bottleneck).
-    let best_concurrent_qps = qps_c4.max(qps_c8);
-    assert!(
-        best_concurrent_qps > qps_c1 * 1.25,
-        "expected concurrent throughput ({best_concurrent_qps:.1} q/s) to scale over c=1 ({qps_c1:.1} q/s)"
-    );
-
-    // Tail latency should stay well within reasonable bounds even at concurrency 8.
-    let p95_c8_ms = percentile_us(&lat_c8, 0.95);
-    assert!(
-        p95_c8_ms < 500.0,
-        "c=8 p95 latency unexpectedly high: {p95_c8_ms:.2} ms"
-    );
-
     engine.shutdown().await;
+    levels
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_mixed_workload_preserves_correctness_and_reuses_cache() {
+    run_mixed_workload().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "throughput and latency depend on the host and competing workloads"]
+async fn benchmark_concurrent_mixed_workload() {
+    let [single, four, eight] = run_mixed_workload().await;
+    let best_concurrent_qps = four.qps.max(eight.qps);
+    assert!(
+        best_concurrent_qps > single.qps * 1.25,
+        "expected concurrent throughput ({best_concurrent_qps:.1} q/s) to scale over c=1 ({:.1} q/s)",
+        single.qps
+    );
+    assert!(
+        eight.p95_ms < 500.0,
+        "c=8 p95 latency unexpectedly high: {:.2} ms",
+        eight.p95_ms
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -520,8 +524,8 @@ async fn optimized_query_matches_native_tantivy_parity() {
         let gte_year = 2018 + rng.usize(6);
         let gte_str = format!("{gte_year:04}-01-01");
         let lte_str = "2024-06-15".to_string();
-        let gte_dt = tantivy_server::engine::schema::parse_date_str(&gte_str, false).unwrap();
-        let lte_dt = tantivy_server::engine::schema::parse_date_str(&lte_str, true).unwrap();
+        let gte_dt = parse_date_at(&json!(gte_str), DayBoundary::Start).unwrap();
+        let lte_dt = parse_date_at(&json!(lte_str), DayBoundary::End).unwrap();
 
         let single_co = i % 4 != 0;
         let company_id = COMPANY_IDS[rng.usize(COMPANY_IDS.len())];
@@ -660,7 +664,7 @@ async fn optimized_query_matches_native_tantivy_parity() {
     engine.shutdown().await;
 }
 
-// cargo test --release --test concurrency_perf benchmark_aggregations -- --ignored --nocapture
+// cargo test --release --lib concurrency_perf::benchmark_aggregations -- --ignored --nocapture
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "release benchmark for the aggregation collectors"]
 async fn benchmark_aggregations() {

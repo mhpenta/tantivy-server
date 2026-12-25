@@ -7,8 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tantivy::index::SegmentId;
-use tantivy::query::Query;
-use tantivy::{Index, IndexReader, IndexWriter, SegmentMeta, TantivyDocument, TantivyError, Term};
+use tantivy::{Index, IndexReader, IndexWriter, SegmentMeta, TantivyError};
 use tokio::sync::{mpsc, oneshot};
 
 mod mutations;
@@ -116,12 +115,6 @@ fn recheck_merge_selection(
     Ok(changed(&published).then_some(published))
 }
 
-pub enum WriteOp {
-    Upsert { id_term: Term, doc: TantivyDocument },
-    Delete { id_term: Term },
-    DeleteQuery { query: Box<dyn Query> },
-}
-
 type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 type Waiter = Box<dyn FnOnce(Result<()>) + Send>;
 
@@ -131,7 +124,7 @@ enum ActorMessage {
 }
 
 /// Only the index owner joins the worker. Requests clone just the sender.
-pub struct GroupCommitWriter {
+pub(super) struct GroupCommitWriter {
     pub(super) handle: WriterHandle,
     worker: JoinHandle<Result<()>>,
 }
@@ -150,7 +143,7 @@ struct Worker {
 }
 
 impl GroupCommitWriter {
-    pub fn spawn(index: Index, reader: IndexReader, cfg: &WriterConfig) -> Result<Self> {
+    pub(super) fn spawn(index: Index, reader: IndexReader, cfg: &WriterConfig) -> Result<Self> {
         let writer = index.writer_with_num_threads(cfg.num_threads(), cfg.heap_bytes())?;
         let (tx, rx) = mpsc::channel::<ActorMessage>(256);
         let commit_interval = cfg.commit_interval();
@@ -169,34 +162,12 @@ impl GroupCommitWriter {
         })
     }
 
-    pub async fn apply(&self, ops: Vec<WriteOp>, refresh: RefreshPolicy) -> Result<()> {
-        self.handle
-            .submit(refresh, move |worker| {
-                for op in ops {
-                    match op {
-                        WriteOp::Upsert { id_term, doc } => {
-                            worker.writer.delete_term(id_term);
-                            worker.writer.add_document(doc)?;
-                        }
-                        WriteOp::Delete { id_term } => {
-                            worker.writer.delete_term(id_term);
-                        }
-                        WriteOp::DeleteQuery { query } => {
-                            worker.writer.delete_query(query)?;
-                        }
-                    }
-                    worker.dirty = true;
-                }
-                Ok(())
-            })
-            .await
-    }
-
-    pub async fn flush(&self) -> Result<()> {
+    pub(super) async fn flush(&self) -> Result<()> {
         self.handle.flush().await
     }
 
-    pub async fn shutdown(self) -> Result<()> {
+    #[cfg(test)]
+    async fn shutdown(self) -> Result<()> {
         tokio::task::spawn_blocking(move || self.shutdown_blocking()).await?
     }
 
@@ -299,7 +270,9 @@ impl Worker {
     }
 }
 
-// Use the channel's own wakeups with the dedicated writer thread's timer.
+// Polling with sleeps used to add up to a full polling interval to a flush
+// or a new write. Park until the next commit deadline and let the channel
+// wake this thread as soon as work arrives, with no periodic idle wakeups.
 // An unpark racing with park leaves a token, so a notification cannot be lost.
 struct WriterWake(thread::Thread);
 
@@ -410,6 +383,19 @@ fn run_writer_loop(
 mod tests {
     use super::*;
     use tantivy::schema::{Schema, STRING};
+    use tantivy::TantivyDocument;
+
+    async fn buffer_document(actor: &GroupCommitWriter, doc: TantivyDocument) {
+        actor
+            .handle
+            .submit(RefreshPolicy::None, move |worker| {
+                worker.writer.add_document(doc)?;
+                worker.dirty = true;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn expunging_includes_all_dirty_segments_even_if_fewer_would_meet_the_cap() {
@@ -522,16 +508,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             for n in 1..=3 {
                 let key = n.to_string();
-                actor
-                    .apply(
-                        vec![WriteOp::Upsert {
-                            id_term: Term::from_field_text(id, &key),
-                            doc: tantivy::doc!(id => key),
-                        }],
-                        RefreshPolicy::None,
-                    )
-                    .await
-                    .unwrap();
+                buffer_document(&actor, tantivy::doc!(id => key)).await;
                 actor.flush().await.unwrap();
                 assert_eq!(reader.searcher().num_docs(), n);
             }
@@ -556,16 +533,7 @@ mod tests {
             },
         )
         .unwrap();
-        actor
-            .apply(
-                vec![WriteOp::Upsert {
-                    id_term: Term::from_field_text(id, "one"),
-                    doc: tantivy::doc!(id => "one"),
-                }],
-                RefreshPolicy::None,
-            )
-            .await
-            .unwrap();
+        buffer_document(&actor, tantivy::doc!(id => "one")).await;
         let GroupCommitWriter { handle, worker } = actor;
         drop(handle);
         tokio::task::spawn_blocking(move || worker.join().unwrap())

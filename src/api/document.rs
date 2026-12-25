@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::bulk::{parse_bulk_prepared, record_bulk_operations, EsBulkItems, EsBulkResponse};
 use super::json::{EsJson, EsQuery, QueryValue};
-use crate::api::{write_result_label, SharedState};
+use crate::api::SharedState;
 use crate::engine::writer::RefreshPolicy;
 use crate::engine::{index::BulkAction, DeleteByQueryResult, Engine, WriteOutcome, WriteResult};
 use crate::error::{AppError, Result};
@@ -41,7 +41,7 @@ impl From<WriteResult> for EsWriteResponse {
         Self {
             index: write.index,
             id: write.id,
-            result: write_result_label(write.outcome),
+            result: write.outcome.label(),
         }
     }
 }
@@ -51,7 +51,7 @@ fn created_response(write: WriteResult) -> (StatusCode, Json<EsWriteResponse>) {
     let response = EsWriteResponse {
         index: write.index,
         id: write.id,
-        result: write_result_label(WriteOutcome::Created),
+        result: WriteOutcome::Created.label(),
     };
     (StatusCode::CREATED, Json(response))
 }

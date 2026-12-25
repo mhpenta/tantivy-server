@@ -110,7 +110,7 @@ fn shift(
     } else {
         i64::from(count)
     };
-    let dt = tz.from_utc_millis(ms)?;
+    let dt = tz.at_utc_millis(ms)?;
     let local = dt.naive_local();
     let shifted = match unit {
         Year | Month => {

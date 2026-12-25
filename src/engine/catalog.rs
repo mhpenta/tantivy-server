@@ -241,7 +241,7 @@ impl Engine {
             }
             for alias in &initial_aliases {
                 validate_index_name(alias)?;
-                if indexes.contains_key(alias) {
+                if alias == name || indexes.contains_key(alias) {
                     return Err(AppError::Invalid(format!(
                         "alias '{alias}' conflicts with existing index"
                     )));
@@ -384,6 +384,8 @@ impl Engine {
         self.lookup_index(name).await?.snapshot_copy(dest_dir).await
     }
 
+    /// Change alias membership in one batch. This updates the routing registry
+    /// and the affected indexes' metadata together.
     pub async fn update_aliases(&self, ops: Vec<AliasOp>) -> Result<()> {
         // Delete and restore hold the index state before updating the registry.
         // Use that order here too, locking multiple indexes in name order.

@@ -1,23 +1,28 @@
-pub mod agg;
+//! Public search and document operations start at [`Engine`]. Use
+//! [`Engine::get_index`] for a handle to a specific physical index and
+//! [`Engine::update_aliases`] to change the names that route to it.
+
+mod agg;
 pub(crate) mod analysis;
 mod catalog;
+pub(crate) mod compat;
 mod coordinator;
 mod date_math;
 mod documents;
-pub mod fast_field_cache;
+mod fast_field_cache;
 mod field_caps;
-pub mod highlight;
+mod highlight;
 pub mod index;
-pub mod query;
+mod query;
 mod request;
 mod result;
 pub(crate) mod routing;
-pub mod schema;
-pub mod scroll;
-pub mod search;
-pub(crate) mod source_extract;
-pub mod tokenizer;
-pub mod tz;
+pub(crate) mod schema;
+pub(crate) mod scroll;
+mod search;
+mod source_extract;
+mod tokenizer;
+mod tz;
 mod validate;
 pub mod writer;
 
@@ -26,9 +31,16 @@ pub use catalog::{validate_index_name, AliasOp, CreateIndexRequest};
 pub use documents::{
     BulkItem, CountResult, DeleteByQueryResult, DocumentRead, Operation, WriteOutcome, WriteResult,
 };
+pub use highlight::{BoundaryScanner, HighlightFieldConfig, HighlightRequest};
+pub use index::{
+    BulkAction, BulkItemResult, ComponentUsage, FieldDiskUsage, IndexDiskUsage, IndexInfo,
+    IndexStatus, ManagedIndex,
+};
 pub use request::{SearchRequest, TrackTotalHits};
 pub use result::{SearchResponse, TotalHits};
 pub use routing::BulkRequest;
+pub use search::{CollapseKey, CollapsedField, InnerHits, SearchHit, SortValue, SourceFilter};
+pub use writer::{ForceMergeOptions, RefreshPolicy};
 
 use catalog::Catalog;
 use std::collections::HashSet;
@@ -112,4 +124,13 @@ impl Engine {
             open_count: open.len(),
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    mod concurrency_perf;
+    mod function_score;
+    mod query_semantics;
+    mod structural_queries;
+    mod text_queries;
 }

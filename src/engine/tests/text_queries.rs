@@ -1,12 +1,12 @@
 use std::hint::black_box;
 use std::time::Instant;
 
+use crate::engine::query::compile_es_query;
+use crate::engine::schema::{register_analyzers, CompiledSchema};
+use crate::error::{AppError, Result};
 use serde_json::{json, Value};
 use tantivy::collector::TopDocs;
 use tantivy::{DocAddress, Index, Score};
-use tantivy_server::engine::query::compile_es_query;
-use tantivy_server::engine::schema::{register_analyzers, CompiledSchema};
-use tantivy_server::error::{AppError, Result};
 
 fn fixture() -> Result<(CompiledSchema, Index)> {
     let mapping = json!({"properties": {
@@ -242,7 +242,7 @@ fn invalid_text_options_keep_error_messages_and_precedence() -> Result<()> {
     Ok(())
 }
 
-// cargo test --release --test text_queries -- --ignored --nocapture
+// cargo test --release --lib engine::tests::text_queries -- --ignored --nocapture
 #[test]
 #[ignore = "release benchmark for text query compilation"]
 fn benchmark_text_query_compilation() -> Result<()> {

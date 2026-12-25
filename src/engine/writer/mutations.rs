@@ -319,14 +319,6 @@ impl MutationResult {
         }
     }
 
-    pub(in crate::engine) fn created(self) -> Result<bool> {
-        Ok(self.outcome? == Outcome::Created)
-    }
-
-    pub(in crate::engine) fn deleted(self) -> Result<bool> {
-        Ok(self.outcome? == Outcome::Deleted)
-    }
-
     fn bulk(self, index: Arc<str>) -> BulkItem {
         BulkItem {
             action: self.kind,

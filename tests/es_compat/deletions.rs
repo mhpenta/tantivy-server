@@ -1,4 +1,3 @@
-use super::search::seed;
 use super::*;
 
 const ES: &str = "/docs/_delete_by_query";

@@ -81,6 +81,12 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
+The default suite checks concurrent search results and cache reuse. On a quiet multicore machine, run the throughput and latency checks separately.
+
+```bash
+cargo test --locked --release --lib benchmark_concurrent_mixed_workload -- --ignored --nocapture
+```
+
 ## License
 
 [Apache License 2.0](LICENSE)

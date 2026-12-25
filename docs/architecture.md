@@ -4,7 +4,7 @@
 
 ## API compatibility and limits
 
-The server supports a subset of the Elasticsearch v8 API. It sends the `X-Elastic-Product: Elasticsearch` response header and maps application errors to Elasticsearch-style JSON. The [router](../src/api/mod.rs) defines the available methods and paths. The [HTTP integration tests](../tests/es_compat.rs) show example requests and expected responses.
+The server supports a subset of the Elasticsearch v8 API. It sends the `X-Elastic-Product: Elasticsearch` response header and maps application errors to Elasticsearch-style JSON. The [router](../src/api/mod.rs) defines the available methods and paths. The [HTTP integration tests](../tests/es_compat/) show example requests and expected responses by feature.
 
 | Area | Current behavior |
 |---|---|
@@ -307,6 +307,14 @@ The first selection favors higher total weight, then more complete exact phrases
 
 The Rust constant `RARITY_EXPONENT` in `src/engine/highlight.rs` defaults to `1.0`. Setting it to `0.5` softens the preference for rare words. At `0.0`, each distinct matched word carries equal weight.
 
+## Rust library API
+
+Import the engine and its request and result types from `tantivy_server::engine`. Use `Engine::search` for typed results or `Engine::search_es` for Elasticsearch JSON. The query compiler, schema, raw Tantivy handles, metadata and writer thread are internal.
+
+`Engine::get_index` resolves a name once. Its `ManagedIndex` handle stays with that concrete index even if an alias moves. Use `handle.name()` to inspect the resolved name. Use `Engine::update_aliases` to publish alias changes and `Engine::open_index` and `Engine::close_index` for lifecycle changes.
+
+The handle's `put_document`, `update_document` and `delete_document` methods return `Result<WriteOutcome>`. Match on `Created`, `Updated`, `Deleted` or `Missing`. A delete of an absent document returns `Missing`. An update of an absent document returns an error unless upsert is enabled.
+
 ## Module layout
 
 | Module | Responsibility |
@@ -314,21 +322,29 @@ The Rust constant `RARITY_EXPONENT` in `src/engine/highlight.rs` defaults to `1.
 | `src/config.rs` | YAML configuration and supported environment overrides |
 | `src/logging.rs` | Flat structured JSON / text `tracing` initialization, panic hook, and HTTP log helpers |
 | `src/error.rs` | Typed `AppError` mapped to ES HTTP statuses and error types |
-| `src/engine/schema.rs` | Mapping compilation, analyzers, multi-fields, and document flattening |
+| `src/engine/schema.rs` and `schema/` | Compiled fields, mappings, analyzers, date parsing and document ingestion |
+| `src/engine/schema/document/stream.rs` | Validation and direct indexing of raw bulk sources |
 | `src/engine/writer.rs` | Per-index writer thread, commit deadlines, and reader reloads |
 | `src/engine/writer/mutations.rs` | Document preconditions, pending writes, partial updates, and deletions |
-| `src/engine/index.rs` | Index lifecycle, metadata, reader handles, and per-index search plans |
-| `src/engine/query/` | ES Query DSL compiler + custom `IntervalsQuery` (`Query`/`Weight`/`Scorer`) |
+| `src/engine/index.rs` | Live index handles, lifecycle transitions and document operations |
+| `src/engine/index/plan.rs` | Reader pinning, per-shard planning and execution |
+| `src/engine/index/storage.rs` | Metadata persistence, snapshot copies and disk usage |
+| `src/engine/query/` | Query compilation, including exact terms in `term.rs`, analyzed matches in `full_text.rs` and query string tokenization in `query_string/lexer.rs` |
 | `src/engine/field_caps.rs`, `analysis.rs` and `validate.rs` | Field capabilities, token positions and per-index query validation |
-| `src/engine/highlight.rs` | Boundary-aware passage fragmenter & formatter |
+| `src/engine/highlight.rs` and `highlight/boundary.rs` | Passage scoring, fragment boundaries and formatting |
 | `src/engine/agg.rs` | `terms`, `cardinality`, `range`/`date_range`, calendar histograms, `filter`, keyed `filters`, `significant_text`, `composite` and `top_hits` aggregations |
-| `src/engine/mod.rs` | Engine construction, shutdown, and readiness |
+| `src/engine/agg/fast_batch.rs` and `fast_batch/cardinality.rs` | Single-pass fast field aggregation and distinct counts across segments |
+| `src/engine/mod.rs` | Public engine types, construction, shutdown, and readiness |
+| `src/engine/compat.rs` | Library methods for Elasticsearch JSON and shared bulk response conversions |
 | `src/engine/catalog.rs` | Registry, index lifecycle, atomic publication, and persisted aliases |
 | `src/engine/routing.rs` | Single-target resolution, read fan-out, and ordered bulk results |
 | `src/engine/documents.rs` | Document reads and mutations, count, and delete by query |
 | `src/engine/request.rs` and `result.rs` | Typed search options, hits, and total hit counts |
 | `src/engine/coordinator.rs` | Reader pinning, scroll setup, multi-index ordering, and global pagination |
-| `src/engine/search.rs` | Collectors, sort keys, collapse groups, and hit retrieval |
+| `src/engine/search.rs` | Single-index hit collection and retrieval of stored documents |
+| `src/engine/search/sort.rs` and `top_k.rs` | Sort keys, cursor comparisons and bounded heaps |
+| `src/engine/search/collector.rs` and `fast_sort.rs` | General and optimized numeric sort collectors |
+| `src/engine/search/collapse.rs` | Collapse groups and inner hits across shards |
 | `src/engine/search/source.rs` | Source projection for stored JSON and highlighted hits |
 | `src/engine/scroll.rs` | Scroll cursors, pinned readers, and expiration |
 | `src/backup/` | Scheduled backups and staged restore using local storage, GCS, or S3 |

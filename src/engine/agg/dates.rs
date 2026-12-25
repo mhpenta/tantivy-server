@@ -80,7 +80,7 @@ impl CalendarInterval {
 
     /// Truncate epoch milliseconds down to the start of its calendar bucket in `tz` (DST-aware).
     pub(in crate::engine) fn bucket_start_ms(self, ts_ms: i64, tz: &TimeZone) -> Option<i64> {
-        let dt = tz.from_utc_millis(ts_ms)?;
+        let dt = tz.at_utc_millis(ts_ms)?;
         match self {
             Self::Second | Self::Minute | Self::Hour => {
                 let minute = if self == Self::Hour { 0 } else { dt.minute() };
@@ -109,7 +109,7 @@ impl CalendarInterval {
         bucket_start_ms: i64,
         tz: &TimeZone,
     ) -> Option<i64> {
-        let dt = tz.from_utc_millis(bucket_start_ms)?;
+        let dt = tz.at_utc_millis(bucket_start_ms)?;
         match self {
             Self::Second => Some(bucket_start_ms + 1_000),
             Self::Minute => Some(bucket_start_ms + 60_000),

@@ -2,13 +2,13 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::engine::fast_field_cache::FastFieldCache;
+use crate::engine::query::{compile_es_query, compile_es_query_with_cache};
+use crate::engine::schema::{register_analyzers, CompiledSchema};
+use crate::error::{AppError, Result};
 use serde_json::{json, Value};
 use tantivy::collector::TopDocs;
 use tantivy::Index;
-use tantivy_server::engine::fast_field_cache::FastFieldCache;
-use tantivy_server::engine::query::{compile_es_query, compile_es_query_with_cache};
-use tantivy_server::engine::schema::{register_analyzers, CompiledSchema};
-use tantivy_server::error::{AppError, Result};
 
 fn fixture(count: usize) -> Result<(CompiledSchema, Index)> {
     let mapping = json!({"properties": {
@@ -166,7 +166,7 @@ fn invalid_score_options_keep_their_error_paths_and_precedence() -> Result<()> {
     Ok(())
 }
 
-// cargo test --release --test function_score -- --ignored --nocapture
+// cargo test --release --lib engine::tests::function_score -- --ignored --nocapture
 #[test]
 #[ignore = "release benchmark for query compilation and scored search"]
 fn benchmark_function_score() -> Result<()> {

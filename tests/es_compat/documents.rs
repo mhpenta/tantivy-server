@@ -226,3 +226,54 @@ async fn numeric_keywords_use_the_same_json_spelling_in_bulk_and_put() {
     }
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn document_write_responses_preserve_aliases_and_status_codes() {
+    let dir = TempDir::new().unwrap();
+    let (app, engine) = test_app(&dir);
+    engine
+        .create_index("docs", Default::default())
+        .await
+        .unwrap();
+    let (status, _, _) = send_json(&app, Method::PUT, "/docs/_alias/live", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    for (path, index_field, id_field, index) in [
+        ("/live/_doc", "_index", "_id", "docs"),
+        ("/v1/indexes/live/documents", "index", "id", "live"),
+    ] {
+        let (status, body, _) = send_json(&app, Method::POST, path, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body[index_field], index);
+        assert_eq!(body["result"], "created");
+        uuid::Uuid::parse_str(body[id_field].as_str().unwrap()).unwrap();
+    }
+
+    let create = "/live/_create/x";
+    let es = "/live/_doc/x";
+    let update = "/live/_update/x";
+    let v1 = "/v1/indexes/live/documents/x";
+    let upsert = json!({"doc": {"n": 1}, "doc_as_upsert": true});
+    let patch = json!({"doc": {"n": 2}, "upsert": true});
+    for (method, path, body, status, result) in [
+        (Method::PUT, create, Some(json!({})), 201, "created"),
+        (Method::PUT, es, Some(json!({})), 200, "updated"),
+        (Method::DELETE, es, None, 200, "deleted"),
+        (Method::DELETE, es, None, 404, "not_found"),
+        (Method::POST, update, Some(upsert), 200, "created"),
+        (Method::PUT, v1, Some(json!({})), 200, "updated"),
+        (Method::DELETE, v1, None, 200, "deleted"),
+        (Method::DELETE, v1, None, 200, "not_found"),
+        (Method::PATCH, v1, Some(patch), 200, "created"),
+    ] {
+        let (actual, response, _) = send_json(&app, method, path, body).await;
+        assert_eq!(actual.as_u16(), status, "{path}: {response}");
+        let expected = if path == v1 {
+            json!({"index": "live", "id": "x", "result": result})
+        } else {
+            json!({"_index": "docs", "_id": "x", "result": result})
+        };
+        assert_eq!(response, expected, "{path}");
+    }
+    engine.shutdown().await;
+}

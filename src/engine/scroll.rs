@@ -567,7 +567,7 @@ mod tests {
         )?;
         engine.create_index("docs", Default::default()).await?;
         let index = engine.get_index("docs").await?;
-        index.close().await?;
+        engine.close_index("docs").await?;
 
         // Bypass normal JSON validation to simulate a damaged stored source.
         let raw = tantivy::Index::open_in_dir(&index.dir)?;
@@ -582,7 +582,7 @@ mod tests {
         }
         writer.commit()?;
         writer.wait_merging_threads()?;
-        index.open().await?;
+        engine.open_index("docs").await?;
 
         let first = engine
             .search_es_with_scroll(

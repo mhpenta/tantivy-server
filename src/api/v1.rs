@@ -11,11 +11,11 @@ use uuid::Uuid;
 use super::bulk::record_bulk_operations;
 use super::document::{DeleteByQuery, DeleteParams};
 use super::json::{AppJson, DefaultJson, EsQuery, SearchBody};
-use crate::api::{write_result_label, SharedState};
+use crate::api::SharedState;
 use crate::engine::index::{BulkAction, BulkItemResult, IndexInfo, IndexStatus};
 use crate::engine::writer::RefreshPolicy;
 use crate::engine::{
-    search::SearchHit, BulkRequest, CreateIndexRequest, SearchRequest, SearchResponse, TotalHits,
+    BulkRequest, CreateIndexRequest, SearchHit, SearchRequest, SearchResponse, TotalHits,
     WriteOutcome, WriteResult,
 };
 use crate::error::{AppError, Result};
@@ -92,7 +92,7 @@ impl V1WriteResponse {
         Self {
             index,
             id: write.id,
-            result: write_result_label(write.outcome),
+            result: write.outcome.label(),
         }
     }
 }
@@ -376,7 +376,7 @@ impl From<SearchHit> for V1Hit {
                 .sort
                 .map(|values| values.into_iter().map(Value::from).collect()),
             collapse_key,
-            inner_hits: hit.inner_hits.map(super::search::render_inner_hits),
+            inner_hits: hit.inner_hits.map(crate::engine::compat::render_inner_hits),
         }
     }
 }

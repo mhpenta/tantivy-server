@@ -4,15 +4,14 @@ use axum::body::Bytes;
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::{json, Value};
+use serde_json::Value;
 use uuid::Uuid;
 
-use super::write_result_label;
 use crate::engine::{
-    index::{BulkAction, BulkItemResult, ManagedIndex},
+    compat::BulkDetailRef,
     routing::{BulkResolver, PreparedBulkBuilder, PreparedBulkPlan},
-    writer::{PreparedAction, RefreshPolicy},
-    BulkItem, BulkRequest, Engine, Operation, WriteOutcome,
+    writer::PreparedAction,
+    BulkItem, Operation,
 };
 use crate::error::{AppError, Result};
 use crate::metrics::Metrics;
@@ -116,103 +115,9 @@ struct EsBulkItemRef<'a>(&'a BulkItem);
 impl Serialize for EsBulkItemRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        let key = match self.0.action {
-            Operation::Index => "index",
-            Operation::Create => "create",
-            Operation::Update => "update",
-            Operation::Delete => "delete",
-        };
         let mut map = serializer.serialize_map(Some(1))?;
-        map.serialize_entry(key, &BulkDetailRef::from(self.0))?;
+        map.serialize_entry(self.0.action.label(), &BulkDetailRef::from(self.0))?;
         map.end()
-    }
-}
-
-#[derive(Serialize)]
-struct BulkDetailRef<'a> {
-    #[serde(rename = "_index")]
-    index: &'a str,
-    #[serde(rename = "_id")]
-    id: &'a str,
-    status: u16,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<Value>,
-}
-
-fn format_item_outcome(item: &BulkItem) -> (u16, Option<&'static str>, Option<Value>) {
-    match &item.outcome {
-        Ok(outcome) => {
-            let status = match outcome {
-                WriteOutcome::Created => 201,
-                WriteOutcome::Updated | WriteOutcome::Deleted => 200,
-                WriteOutcome::Missing => 404,
-            };
-            (status, Some(write_result_label(*outcome)), None)
-        }
-        Err(err) => {
-            let info = err.info();
-            let (kind, reason) = match err.as_ref() {
-                AppError::DocumentExists(..) => (
-                    "version_conflict_engine_exception",
-                    "document already exists".to_owned(),
-                ),
-                AppError::DocumentNotFound(..) => (info.kind, "document missing".to_owned()),
-                AppError::Invalid(_)
-                    if matches!(
-                        item.action,
-                        Operation::Index | Operation::Create | Operation::Update
-                    ) =>
-                {
-                    ("mapper_parsing_exception", err.to_string())
-                }
-                _ if info.internal => {
-                    tracing::error!(index=%item.index,error=%err,"bulk operation failed");
-                    (info.kind, "internal server error".to_owned())
-                }
-                _ => (info.kind, err.to_string()),
-            };
-            (
-                info.status.as_u16(),
-                None,
-                Some(json!({"type":kind,"reason":reason})),
-            )
-        }
-    }
-}
-
-impl<'a> From<&'a BulkItem> for BulkDetailRef<'a> {
-    fn from(item: &'a BulkItem) -> Self {
-        let (status, result, error) = format_item_outcome(item);
-        Self {
-            index: &item.index,
-            id: &item.id,
-            status,
-            result,
-            error,
-        }
-    }
-}
-
-// V1 and library callers use a flat item with owned strings.
-impl From<BulkItem> for BulkItemResult {
-    fn from(item: BulkItem) -> Self {
-        let action = match item.action {
-            Operation::Index => "index",
-            Operation::Create => "create",
-            Operation::Update => "update",
-            Operation::Delete => "delete",
-        };
-        let (status, result, error) = format_item_outcome(&item);
-        Self {
-            action: action.into(),
-            index: item.index.to_string(),
-            id: item.id,
-            status,
-            result: result.map(String::from),
-            error,
-        }
     }
 }
 
@@ -603,43 +508,13 @@ pub(super) fn parse_bulk_prepared(
     Ok(builder.finish())
 }
 
-// Compatibility for existing library callers that consume ES-style items.
-impl ManagedIndex {
-    pub async fn bulk(
-        &self,
-        actions: Vec<BulkAction>,
-        refresh: RefreshPolicy,
-    ) -> Result<Vec<BulkItemResult>> {
-        let items = self.bulk_items(actions, refresh).await?;
-        crate::blocking(move || Ok(items.into_iter().map(Into::into).collect())).await
-    }
-}
-impl Engine {
-    pub async fn bulk_multi(
-        &self,
-        grouped: Vec<(String, Vec<BulkAction>)>,
-        refresh: RefreshPolicy,
-    ) -> Result<Vec<BulkItemResult>> {
-        let request = crate::blocking(move || {
-            let mut request = BulkRequest::default();
-            for (name, actions) in grouped {
-                for action in actions {
-                    request.push(&name, action);
-                }
-            }
-            Ok(request)
-        })
-        .await?;
-        let items = self.bulk(request, refresh).await?;
-        crate::blocking(move || Ok(items.into_iter().map(Into::into).collect())).await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::engine::BulkItemResult;
+    use serde_json::json;
 
     #[test]
     fn bulk_errors_preserve_mapping_failures_and_redact_internal_details() {

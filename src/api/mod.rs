@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use crate::backup::BackupManager;
 use crate::config::Config;
-use crate::engine::{Engine, WriteOutcome};
+use crate::engine::Engine;
 use crate::error::AppError;
 use crate::logging::{extract_index_name, is_quiet_path, LoggedError, RequestId};
 use crate::metrics::Metrics;
@@ -436,15 +436,6 @@ async fn auth_middleware(State(keys): State<AuthKeys>, req: Request, next: Next)
         return AppError::Unauthorized.into_response();
     }
     next.run(req).await
-}
-
-fn write_result_label(outcome: WriteOutcome) -> &'static str {
-    match outcome {
-        WriteOutcome::Created => "created",
-        WriteOutcome::Updated => "updated",
-        WriteOutcome::Deleted => "deleted",
-        WriteOutcome::Missing => "not_found",
-    }
 }
 
 pub fn split_index_names(raw: &str) -> Vec<String> {

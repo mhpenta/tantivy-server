@@ -49,7 +49,7 @@ enum CachedCol {
 /// (deletes only update the separate `.del` bitset, merges produce fresh `SegmentId`s),
 /// opened `Column<T>` / `StrColumn` handles are immutable and cheap (`Arc`-backed) to clone.
 /// Stale segments are pruned via [`FastFieldWarmer`] generational garbage collection
-/// (or [`FastFieldCache::retain_segments`] in standalone tests).
+/// (or `retain_segments` in standalone tests).
 #[derive(Default)]
 pub struct FastFieldCache {
     entries: RwLock<CacheEntries>,
@@ -217,7 +217,8 @@ impl FastFieldCache {
     }
 
     /// Evicts cached columns belonging to segments that are no longer live in `searcher`.
-    pub fn retain_segments(&self, searcher: &Searcher) {
+    #[cfg(test)]
+    pub(super) fn retain_segments(&self, searcher: &Searcher) {
         let live: HashSet<SegmentId> = searcher
             .segment_readers()
             .iter()
@@ -254,10 +255,6 @@ impl FastFieldCache {
 
     pub fn len(&self) -> usize {
         self.entries.read().map(|g| g.len).unwrap_or(0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     pub fn hit_count(&self) -> u64 {
