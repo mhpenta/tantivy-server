@@ -193,6 +193,7 @@ pub struct MatchField {
 }
 
 impl MatchField {
+    /// Select a field with no explicit boost.
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),

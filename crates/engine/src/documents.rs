@@ -5,33 +5,52 @@ use std::sync::Arc;
 use super::{BulkAction, Engine, IndexSelection, Query, RefreshPolicy, WriteOutcome};
 use crate::error::Result;
 
+/// A lookup result that retains the resolved target even for a missing document.
 #[derive(Debug)]
 pub struct DocumentRead {
+    /// Physical index searched.
     pub index: String,
+    /// Document ID requested.
     pub id: String,
+    /// Stored JSON, or `None` if no document matched.
     pub source: Option<Value>,
 }
 
+/// Receipt for a successful single-document operation.
 #[derive(Debug)]
 pub struct WriteResult {
+    /// Physical index that accepted the operation.
     pub index: String,
+    /// Affected document ID.
     pub id: String,
+    /// Change made by the writer.
     pub outcome: WriteOutcome,
 }
 
+/// Combined count over the resolved selection.
 #[derive(Debug)]
 pub struct CountResult {
+    /// Number of matching documents across all targets.
     pub count: u64,
+    /// Number of physical indexes searched.
     pub targets: usize,
 }
 
+/// Receipt for a deletion on a single resolved index.
 #[derive(Debug)]
 pub struct DeleteByQueryResult {
+    /// Physical index targeted.
     pub index: String,
+    /// Number of documents deleted.
     pub deleted: u64,
 }
 
 impl Engine {
+    /// Read a document by ID from a name or single-index alias.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if resolution or reading fails. A missing document yields an empty source.
     pub async fn get_document(&self, name: &str, id: String) -> Result<DocumentRead> {
         let index = self.get_index(name).await?;
         let source = index.get_document(&id).await?;
@@ -42,6 +61,11 @@ impl Engine {
         })
     }
 
+    /// Apply one mutation to a name or single-index alias.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid target, failed precondition, bad document or write failure.
     pub async fn write_document(
         &self,
         name: &str,
@@ -74,6 +98,10 @@ impl Engine {
     }
 
     /// Delete matching documents, stopping at `max_docs` when supplied.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the target is unavailable, the query is invalid or deletion fails.
     pub async fn delete_by_query_with_limit(
         &self,
         name: &str,

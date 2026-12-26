@@ -12,25 +12,39 @@ use serde_saphyr::{Error as YamlError, MergeKeyPolicy};
 use super::{DataConfig, WriterConfig};
 use crate::error::{AppError, Result};
 
+/// Top-level YAML configuration after applying environment overrides.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// HTTP listener and request limits.
     pub server: ServerConfig,
+    /// Transport encryption and certificate source.
     pub tls: TlsConfig,
+    /// Engine storage and readiness checks.
     pub data: DataConfig,
+    /// Per-index writer resources.
     pub writer: WriterConfig,
+    /// API key authentication settings.
     pub auth: AuthConfig,
+    /// Cross-origin browser access.
     pub cors: CorsConfig,
+    /// Snapshot destination, scheduling and retention.
     pub backup: BackupConfig,
+    /// Log filtering and output format.
     pub logging: LoggingConfig,
 }
 
+/// Listener address and HTTP request limits.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
+    /// Host or IP address to bind.
     pub host: String,
+    /// TCP port to listen on.
     pub port: u16,
+    /// Request deadline in seconds.
     pub request_timeout_secs: u64,
+    /// Maximum request body size in MiB.
     pub max_request_body_mb: usize,
     /// Global token bucket, with one second of burst capacity. Zero disables it.
     pub requests_per_second: u32,
@@ -55,23 +69,33 @@ impl Default for ServerConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
 pub enum TlsConfig {
+    /// Serve plain HTTP.
     #[default]
     Off,
+    /// Serve TLS using local PEM files.
     Manual {
+        /// Path to the certificate chain.
         #[serde(default)]
         cert_path: PathBuf,
+        /// Path to the private key.
         #[serde(default)]
         key_path: PathBuf,
+        /// Interval in seconds between certificate reload checks.
         #[serde(default = "default_reload_secs")]
         reload_interval_secs: u64,
     },
+    /// Obtain certificates through ACME.
     Acme {
+        /// Domain covered by the certificate.
         #[serde(default)]
         domain: String,
+        /// ACME account contact email.
         #[serde(default)]
         email: Option<String>,
+        /// Persistent account and certificate cache.
         #[serde(default = "default_cache_dir")]
         cache_dir: PathBuf,
+        /// Use the staging certificate authority.
         #[serde(default)]
         staging: bool,
     },
@@ -132,22 +156,27 @@ impl TlsConfig {
 }
 
 impl ServerConfig {
+    /// Return the configured HTTP request deadline.
     pub fn request_timeout(&self) -> Duration {
         Duration::from_secs(self.request_timeout_secs)
     }
 
+    /// Return the request size limit in bytes, saturating on overflow.
     pub fn max_request_body_bytes(&self) -> usize {
         self.max_request_body_mb.saturating_mul(1024 * 1024)
     }
 }
 
+/// API keys grouped by access level. Debug output excludes key values.
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AuthConfig {
+    /// Require authentication on protected routes.
     pub enabled: bool,
     /// Existing API keys retain administrative access.
     #[serde(alias = "admin_api_keys", deserialize_with = "deserialize_access_list")]
     pub api_keys: Vec<String>,
+    /// Keys restricted to read operations.
     #[serde(deserialize_with = "deserialize_access_list")]
     pub read_only_api_keys: Vec<String>,
 }
@@ -162,6 +191,7 @@ impl std::fmt::Debug for AuthConfig {
     }
 }
 
+/// Allowed origins for browser requests.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CorsConfig {
@@ -181,20 +211,30 @@ fn deserialize_access_list<'de, D: serde::Deserializer<'de>>(
         .ok_or_else(|| serde::de::Error::custom("expected a list of non-null strings"))
 }
 
+/// Backup destination and scheduling settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BackupConfig {
     /// Staging directory for snapshots and restores. Defaults to the system temp directory.
     #[serde(deserialize_with = "deserialize_temp_dir")]
     pub temp_dir: Option<PathBuf>,
+    /// Backup store location.
     pub store: String,
+    /// Override for the object store endpoint.
     pub endpoint: String,
+    /// Object store region.
     pub region: String,
+    /// Use path-style addressing for S3-compatible stores.
     pub force_path_style: bool,
+    /// Maximum runtime of a storage command in seconds.
     pub command_timeout_secs: u64,
+    /// Google Cloud Storage bucket name.
     pub gcs_bucket: String,
+    /// Object prefix within the configured bucket.
     pub gcs_prefix: String,
+    /// UTC cron expression. A blank value disables scheduled backups.
     pub schedule: String,
+    /// Number of completed snapshots to retain.
     pub retention_count: usize,
 }
 
@@ -240,15 +280,19 @@ impl BackupConfig {
         Ok(Duration::from_secs(self.command_timeout_secs))
     }
 
+    /// Check whether a store or bucket has been specified.
     pub fn enabled(&self) -> bool {
         !self.store.trim().is_empty() || !self.gcs_bucket.trim().is_empty()
     }
 }
 
+/// Encoding of server log events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", try_from = "String")]
 pub enum LogFormat {
+    /// Emit structured JSON records.
     Json,
+    /// Emit human-readable text.
     Text,
 }
 
@@ -274,10 +318,13 @@ impl TryFrom<String> for LogFormat {
     }
 }
 
+/// Log filtering and output options.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoggingConfig {
+    /// Requested tracing filter.
     pub level: String,
+    /// Encoding used for each log event.
     pub format: LogFormat,
 }
 
@@ -291,6 +338,11 @@ impl Default for LoggingConfig {
 }
 
 impl Config {
+    /// Load optional YAML, apply environment overrides and validate the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unreadable files, malformed configuration or invalid overrides.
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let mut cfg = if let Some(p) = path {
             let raw = std::fs::read_to_string(p)
@@ -335,6 +387,11 @@ impl Config {
         })
     }
 
+    /// Check configuration values and combinations before starting the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid settings, including inconsistent authentication or TLS options.
     pub fn validate(&self) -> Result<()> {
         self.backup.command_timeout()?;
         self.tls.validate()?;

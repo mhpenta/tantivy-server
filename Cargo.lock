@@ -2228,6 +2228,7 @@ version = "0.2.0"
 dependencies = [
  "bytes",
  "chrono",
+ "fastrand",
  "futures-util",
  "http",
  "parking_lot",

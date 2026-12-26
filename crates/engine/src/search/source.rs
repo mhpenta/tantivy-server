@@ -5,17 +5,28 @@ use serde_json::{Map, Value};
 use crate::error::{AppError, Result};
 use crate::OneOrMany;
 
+/// Projection of stored JSON into a search hit.
 #[derive(Debug, Clone)]
 pub enum SourceFilter {
+    /// Return the entire stored document.
     All,
+    /// Omit stored source from hits.
     None,
+    /// Select fields by path or wildcard pattern.
     Filter {
+        /// Paths to retain. An empty list selects all fields.
         includes: Vec<String>,
+        /// Paths to remove from the selection.
         excludes: Vec<String>,
     },
 }
 
 impl SourceFilter {
+    /// Decode the Elasticsearch `_source` option. An absent option selects all fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsupported shapes or non-string patterns.
     pub fn from_es(raw: Option<&Value>) -> Result<Self> {
         let Some(v) = raw else {
             return Ok(SourceFilter::All);
@@ -50,6 +61,7 @@ impl SourceFilter {
         }
     }
 
+    /// Project an owned document in place, returning `None` when source is disabled.
     pub fn apply(&self, mut source: Value) -> Option<Value> {
         match self {
             Self::None => return None,

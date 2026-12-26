@@ -10,6 +10,11 @@ use super::{
 use crate::error::{AppError, Result};
 
 impl Engine {
+    /// Check a query against the selected mappings without executing a search.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the targets cannot be inspected or the worker fails. Query validity is reported in the response.
     pub async fn validate_query(
         &self,
         selection: IndexSelection<'_>,

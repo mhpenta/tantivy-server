@@ -1,16 +1,19 @@
 //! Owned search parameters for the embedded and Elasticsearch entry points.
 
-use super::{Sort, SortValue, SourceFilter};
+use super::{collapse::CollapseInput, Collapse, Sort, SortValue, SourceFilter};
 use crate::error::{AppError, Result};
 use crate::{highlight::HighlightRequest, schema::parse_es_duration, Query};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::time::Duration;
 
+/// How much precision to report for match counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum TrackTotalHits {
+    /// Request exact totals or omit totals entirely.
     Enabled(bool),
+    /// Report a lower bound above this threshold. Zero disables totals.
     Threshold(u64),
 }
 
@@ -88,7 +91,7 @@ pub struct SearchRequest {
     pub(crate) search_after: Option<Vec<SortValue>>,
     pub(crate) source_filter: SourceFilter,
     pub(crate) highlight: Option<HighlightRequest>,
-    pub(crate) collapse: Option<Value>,
+    pub(crate) collapse: Option<CollapseInput>,
     pub(crate) aggregations: Option<Map<String, Value>>,
 }
 
@@ -201,27 +204,50 @@ impl SearchRequest {
         self
     }
 
-    /// Accept an Elasticsearch collapse clause alongside typed queries.
-    pub fn with_raw_collapse(mut self, collapse: Value) -> Self {
-        self.collapse = (!collapse.is_null()).then_some(collapse);
+    /// Return one representative per group with optional named inner hits.
+    /// Replaces any earlier typed or raw collapse definition.
+    pub fn with_collapse(mut self, collapse: Collapse) -> Self {
+        self.collapse = Some(CollapseInput::Typed(Box::new(collapse)));
         self
     }
 
-    /// Accept a map of named Elasticsearch aggregation definitions.
+    /// Accept an Elasticsearch collapse clause alongside typed queries.
+    pub fn with_raw_collapse(mut self, collapse: Value) -> Self {
+        self.collapse = (!collapse.is_null()).then_some(CollapseInput::Raw(collapse));
+        self
+    }
+
+    /// Add or replace a named aggregation alongside any existing definitions.
+    pub fn with_aggregation(
+        mut self,
+        name: impl Into<String>,
+        aggregation: impl Into<crate::Aggregation>,
+    ) -> Self {
+        self.aggregations
+            .get_or_insert_with(Map::new)
+            .insert(name.into(), aggregation.into().0);
+        self
+    }
+
+    /// Replace all aggregation definitions with a map of Elasticsearch clauses.
     pub fn with_raw_aggregations(mut self, aggregations: Map<String, Value>) -> Self {
         self.aggregations = Some(aggregations);
         self
     }
 
+    /// Return the requested page length.
     pub fn size(&self) -> usize {
         self.size
     }
+    /// Return the number of hits to skip.
     pub fn offset(&self) -> usize {
         self.from
     }
+    /// Return the current total hit reporting policy.
     pub fn track_total_hits(&self) -> TrackTotalHits {
         self.track_total_hits
     }
+    /// Borrow the projection applied to stored source.
     pub fn source_filter(&self) -> &SourceFilter {
         &self.source_filter
     }
@@ -272,7 +298,10 @@ impl SearchRequest {
                 .map(Sort::parse_es)
                 .transpose()?
                 .unwrap_or_default(),
-            collapse: obj.remove("collapse").filter(|v| !v.is_null()),
+            collapse: obj
+                .remove("collapse")
+                .filter(|v| !v.is_null())
+                .map(CollapseInput::Raw),
             source_filter: SourceFilter::from_es(obj.get("_source"))?,
             highlight: obj
                 .get("highlight")

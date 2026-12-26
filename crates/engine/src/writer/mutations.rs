@@ -22,22 +22,35 @@ use crate::fast_field_cache::decode_ordinal;
 use crate::query::CompiledQuery;
 use crate::schema::{CompiledSchema, FIELD_ID};
 
+/// An owned document mutation for a single write or a batch.
 #[derive(Debug, Clone)]
 pub enum BulkAction {
+    /// Insert a document or replace its entire source.
     Index {
+        /// Document ID.
         id: String,
+        /// Complete source document.
         source: Value,
     },
+    /// Insert only when the ID is absent.
     Create {
+        /// New document ID.
         id: String,
+        /// Complete source document.
         source: Value,
     },
+    /// Remove a document if present.
     Delete {
+        /// Document ID to remove.
         id: String,
     },
+    /// Apply a partial document to an existing source.
     Update {
+        /// Document ID to update.
         id: String,
+        /// Fields to merge into the source.
         doc: Value,
+        /// Insert the partial document when the ID is absent.
         upsert: bool,
     },
 }

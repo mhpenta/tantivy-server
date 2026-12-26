@@ -221,7 +221,9 @@ fn lazy_fast_field_open_and_cache_reuse_across_segments() {
     assert_eq!(cache.hit_count(), 5);
 
     // 6. Collapse + sort also lazily skips non-matching segments and uses cache.
-    let col_spec = CollapseSpec::from_es(&json!({"field": "company_id"}), 10, &schema).unwrap();
+    let col_spec = collapse::CollapseInput::Raw(json!({"field": "company_id"}))
+        .resolve(10, &schema)
+        .unwrap();
     let collapsed = execute_single_index_hits(
         SearchContext {
             query: &seg1_query,

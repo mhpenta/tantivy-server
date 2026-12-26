@@ -129,11 +129,19 @@ impl SearchResponse {
 // Library callers can also request the Elasticsearch wire format.
 impl Engine {
     /// Consume an Elasticsearch request body and return its JSON response.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if decoding, resolving targets or executing the search fails.
     pub async fn search_es(&self, selection: IndexSelection<'_>, body: Value) -> Result<Value> {
         self.search_es_with_scroll(selection, body, None).await
     }
 
     /// Start a scroll when a keep-alive duration such as `"1m"` is supplied.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid body or keep-alive, an unavailable scroll slot or a failed search.
     pub async fn search_es_with_scroll(
         &self,
         selection: IndexSelection<'_>,
@@ -148,6 +156,10 @@ impl Engine {
     }
 
     /// Retrieve the next scroll page as Elasticsearch JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the scroll expired, the keep-alive is invalid or the next page cannot be read.
     pub async fn continue_scroll(
         &self,
         id: &str,

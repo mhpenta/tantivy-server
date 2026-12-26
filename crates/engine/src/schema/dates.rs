@@ -230,6 +230,10 @@ fn parse_fixed_date(s: &str, boundary: DayBoundary) -> Option<DateTime> {
 
 /// Parse an Elasticsearch duration string (e.g. `5s`, `30m`, `7d`, `2w`, `100ms`, `500micros`, `1000nanos`)
 /// or numeric milliseconds into a `std::time::Duration`.
+///
+/// # Errors
+///
+/// Rejects empty, malformed or overflowing durations and unsupported units.
 pub fn parse_es_duration(raw: &str) -> Result<Duration> {
     let s = raw.trim();
     if s.is_empty() {

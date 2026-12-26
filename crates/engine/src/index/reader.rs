@@ -55,6 +55,11 @@ impl ManagedIndex {
         Ok(self.read_handle().await?.index.clone())
     }
 
+    /// Resolve a field, analyzer or normalizer using this index's settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a closed index, incompatible options or an unknown analyzer or normalizer.
     #[cfg(feature = "server-support")]
     pub async fn analysis(
         &self,

@@ -5,11 +5,16 @@ use std::str::FromStr;
 use super::HighlightFieldConfig;
 use crate::error::{AppError, Result};
 
+/// How the highlighter adjusts the edges of a fragment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundaryScanner {
+    /// Keep the requested window aligned to UTF-8 boundaries.
     None,
+    /// Look for sentence breaks.
     Sentence,
+    /// Look for word boundaries.
     Word,
+    /// Look for a delimiter in the field's configured boundary characters.
     Chars,
 }
 

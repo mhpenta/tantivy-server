@@ -347,12 +347,17 @@ async fn collapsed_pages_keep_inner_hits_with_their_group_and_preserve_sort_keys
 async fn invalid_native_requests_are_rejected_without_mutating_the_index() -> Result<()> {
     let (_dir, engine) = fixture(&["books"]).await?;
     let sorted = SearchRequest::default().with_sort(Sort::asc("slug"));
+    let conflicting = sorted
+        .clone()
+        .with_search_after([SortValue::Str("x".into())])
+        .with_scroll(std::time::Duration::from_secs(60));
+    let error = engine.search(BOOKS, conflicting).await.unwrap_err();
+    assert!(matches!(error, AppError::ScrollConflict("search_after")));
+    assert!(error.is_validation_error());
+    assert_eq!(error.status_and_type().kind, "parsing_exception");
     for request in [
         sorted.clone().with_search_after([]),
-        sorted.clone().with_search_after([SortValue::I64(1)]),
-        sorted
-            .with_search_after([SortValue::Str("x".into())])
-            .with_scroll(std::time::Duration::from_secs(60)),
+        sorted.with_search_after([SortValue::I64(1)]),
         SearchRequest::default()
             .with_sort(Sort::score())
             .with_search_after([SortValue::F64(f64::NAN)]),

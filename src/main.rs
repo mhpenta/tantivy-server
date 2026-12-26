@@ -1,3 +1,4 @@
+//! Run the HTTP server with optional TLS and scheduled backups.
 mod tls;
 
 use std::net::{AddrParseError, IpAddr, SocketAddr};

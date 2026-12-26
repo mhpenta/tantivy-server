@@ -258,3 +258,90 @@ fn phrase_highlight_does_not_leak_stray_single_words() {
         "stray margin highlighted: {frag}"
     );
 }
+
+#[test]
+fn generated_unicode_passages_preserve_text_and_escape_only_source() {
+    let mut spec = HighlightSpec::default();
+    spec.add_term("body", "needle".into());
+    let tokens = [
+        "é",
+        "e\u{301}",
+        "東京",
+        "👩‍💻",
+        "عربي",
+        "💡",
+        "<",
+        ">",
+        "&",
+        "\"",
+        "'",
+        "\n",
+        "!",
+        "ß",
+        "—",
+        "x",
+    ];
+    let scanners = [
+        BoundaryScanner::None,
+        BoundaryScanner::Word,
+        BoundaryScanner::Sentence,
+        BoundaryScanner::Chars,
+    ];
+    for seed in 0..512 {
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let mut words = Vec::new();
+        for _ in 0..rng.usize(1..=50) {
+            words.push(if rng.u8(0..5) == 0 {
+                "needle"
+            } else {
+                *rng.choice(&tokens).unwrap()
+            });
+        }
+        words.insert(rng.usize(0..=words.len()), "needle");
+        let text = words.join(" ");
+        let source = json!({"body": text});
+        let escaped = text
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&#x27;");
+        let cfg = HighlightFieldConfig {
+            html_escape: true,
+            fragment_size: 4000,
+            boundary_scanner: *rng.choice(&scanners).unwrap(),
+            boundary_chars: " é。!💡".into(),
+            boundary_max_scan: rng.usize(0..=100),
+            ..Default::default()
+        };
+        let full = HighlightRequest::default().with_field("body", cfg.clone());
+        let result = full.highlight_source(&source, &spec).unwrap();
+        assert_eq!(
+            result["body"],
+            [escaped.trim().replace("needle", "<em>needle</em>")],
+            "seed {seed}"
+        );
+
+        let limit = rng.usize(1..=5);
+        let short = HighlightRequest::default().with_field(
+            "body",
+            HighlightFieldConfig {
+                fragment_size: rng.usize(1..=90),
+                number_of_fragments: limit,
+                ..cfg
+            },
+        );
+        let snippets = short.highlight_source(&source, &spec).unwrap();
+        assert!((1..=limit).contains(&snippets["body"].len()), "seed {seed}");
+        for snippet in &snippets["body"] {
+            assert!(snippet.contains("<em>"), "seed {seed}, {snippet}");
+            assert_eq!(
+                snippet.matches("<em>").count(),
+                snippet.matches("</em>").count(),
+                "seed {seed}"
+            );
+            let plain = snippet.replace("<em>", "").replace("</em>", "");
+            assert!(escaped.contains(&plain), "seed {seed}, {snippet}");
+        }
+    }
+}

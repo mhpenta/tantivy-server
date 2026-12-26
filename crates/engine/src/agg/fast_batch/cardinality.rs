@@ -27,10 +27,7 @@ pub(super) struct HllSketch {
 impl HllSketch {
     fn new() -> Self {
         Self {
-            registers: vec![0u8; HLL_M]
-                .into_boxed_slice()
-                .try_into()
-                .expect("exact HLL register length"),
+            registers: Box::new([0; HLL_M]),
         }
     }
 

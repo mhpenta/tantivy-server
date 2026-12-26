@@ -149,7 +149,9 @@ impl ScrollContext {
 /// Use the same scope to create, advance and clear a scroll.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ScrollAccess {
+    /// Permit access to any scroll, including those owned by individual readers.
     Unrestricted,
+    /// Require a matching opaque reader identifier.
     Reader([u8; 32]),
 }
 
@@ -180,7 +182,9 @@ impl ScrollEntry {
 /// Which scroll contexts to release with [`Engine::clear_scroll`](super::Engine::clear_scroll).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollSelection<'a> {
+    /// Select all scrolls visible to the caller.
     All,
+    /// Select the listed scroll identifiers.
     Ids(&'a [String]),
 }
 

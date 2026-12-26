@@ -9,36 +9,55 @@ use crate::error::{AppError, Result};
 pub(super) const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const SNAPSHOT_FORMAT_INCREMENTAL: u32 = 2;
 
+/// Published inventory required to restore a snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotManifest {
+    /// Storage format version. Older manifests may omit this field.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub format_version: u32,
+    /// Snapshot name within the configured store.
     pub snapshot: String,
+    /// UTC timestamp recorded for this snapshot.
     pub timestamp: DateTime<Utc>,
+    /// Physical indexes included in this backup.
     pub indexes: Vec<ManifestIndex>,
 }
 
+/// Metadata and file inventory for one backed-up index.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManifestIndex {
+    /// Physical index name.
     pub name: String,
+    /// Persistent index identifier at backup time.
     pub uuid: String,
+    /// Live document count when the index was copied.
     pub document_count: u64,
+    /// Field definitions, when included in the manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mappings: Option<Value>,
+    /// Individual files tracked by incremental snapshots.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<SnapshotFile>,
+    /// Bytes newly written for this index.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub bytes_uploaded: u64,
+    /// Bytes supplied by existing stored objects.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub bytes_reused: u64,
 }
 
+/// One file required to reconstruct an index directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotFile {
+    /// Path relative to the index directory.
     pub rel_path: String,
+    /// Location of the stored object within the backup store.
     pub object_path: String,
+    /// Expected file length in bytes.
     pub size: u64,
+    /// SHA-256 digest used to verify restored contents.
     pub checksum_sha256: String,
+    /// Whether multiple snapshots can reference the same stored object.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
 }
@@ -51,6 +70,11 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+/// Check a snapshot name before using it in storage paths.
+///
+/// # Errors
+///
+/// Rejects empty or reserved names, surrounding whitespace, path separators and null bytes.
 pub fn validate_snapshot_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name == "."

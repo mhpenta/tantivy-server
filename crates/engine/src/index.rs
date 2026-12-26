@@ -36,10 +36,13 @@ use crate::schema::CompiledSchema;
 use crate::writer::PreparedAction;
 use crate::writer::{FlushPolicy, GroupCommitWriter};
 
+/// Persisted availability of a physical index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum IndexStatus {
+    /// Readers and the writer are available.
     #[serde(rename = "open")]
     Open,
+    /// Only metadata is available until the index is reopened.
     #[serde(rename = "close")]
     Closed,
 }
@@ -47,8 +50,11 @@ pub enum IndexStatus {
 /// Fast field cache counters for one open index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheStats {
+    /// Lookups served from cached columns.
     pub hits: u64,
+    /// Lookups that required loading a column.
     pub misses: u64,
+    /// Number of cached entries at observation time.
     pub entries: usize,
 }
 
@@ -56,27 +62,43 @@ pub struct CacheStats {
 #[derive(Debug)]
 #[cfg(feature = "server-support")]
 pub struct IndexDefinition {
+    /// Physical index name.
     pub name: String,
+    /// Persistent identifier assigned at creation.
     pub uuid: String,
+    /// Creation time in UTC.
     pub created_at: DateTime<Utc>,
+    /// Names that route to this index.
     pub aliases: Vec<String>,
+    /// Field definitions as supplied to the engine.
     pub mappings: Value,
 }
 
+/// Index definition, lifecycle state and storage statistics.
 #[derive(Debug, Clone, Serialize)]
 pub struct IndexInfo {
+    /// Physical index name.
     pub name: String,
+    /// Persistent identifier assigned at creation.
     pub uuid: String,
+    /// Current availability to readers and writers.
     pub state: IndexStatus,
+    /// Live documents visible to the reader.
     pub doc_count: u64,
+    /// Documents marked deleted in the current segments.
     pub deleted_docs: u64,
+    /// Number of visible segments.
     pub segment_count: usize,
     /// Size of regular files in the index directory. `ManagedIndex::info`
     /// reports zero when it cannot read the directory.
     pub disk_size_bytes: u64,
+    /// Creation time in UTC.
     pub created_at: DateTime<Utc>,
+    /// Names that route to this index.
     pub aliases: Vec<String>,
+    /// Persisted index settings.
     pub settings: Value,
+    /// Persisted field definitions.
     pub mappings: Value,
 }
 
@@ -205,6 +227,7 @@ impl ManagedIndex {
         }
     }
 
+    /// Collect metadata and statistics. Unreadable directory sizes are reported as zero.
     pub async fn info(&self) -> IndexInfo {
         let guard = Arc::clone(&self.state).read_owned().await;
         let searcher = guard.lifecycle.handle().map(|h| h.reader.searcher());
@@ -226,6 +249,7 @@ impl ManagedIndex {
         info
     }
 
+    /// Check whether this handle currently has a live reader and writer.
     pub async fn is_open(&self) -> bool {
         self.state.read().await.lifecycle.handle().is_some()
     }
@@ -252,6 +276,10 @@ impl ManagedIndex {
 
     /// Flush pending commits, pin a live `Searcher` snapshot, and copy all
     /// consistent Tantivy segment and metadata files into `dest_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this generation is unavailable or the snapshot cannot be written.
     pub async fn snapshot_copy(&self, dest_dir: &Path) -> Result<IndexInfo> {
         let state = Arc::clone(&self.state).read_owned().await;
         if matches!(state.lifecycle, Lifecycle::Retired) {

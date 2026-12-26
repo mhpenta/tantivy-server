@@ -79,10 +79,9 @@ impl Foreground {
         // A new sentence in an amendment must still contribute its own words.
         let mut repeated = vec![false; ids.len()];
         for (pos, window) in ids.windows(6).enumerate() {
-            if !self
-                .shingles
-                .insert(window.try_into().expect("six token window"))
-            {
+            let mut shingle = [0; 6];
+            shingle.copy_from_slice(window);
+            if !self.shingles.insert(shingle) {
                 repeated[pos..pos + 6].fill(true);
             }
             if self.shingles.len() > 131072 {

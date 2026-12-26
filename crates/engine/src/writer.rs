@@ -19,28 +19,43 @@ use mutations::PendingDocuments;
 #[cfg(feature = "server-support")]
 pub(super) use mutations::PreparedAction;
 
+/// Effect of a completed document mutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOutcome {
+    /// Inserted a new document.
     Created,
+    /// Replaced or modified an existing document.
     Updated,
+    /// Removed an existing document.
     Deleted,
+    /// A delete found no document with this ID.
     Missing,
 }
 
+/// Kind of write requested for an individual bulk item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Operation {
+    /// Insert or replace a document.
     Index,
+    /// Insert only if the ID is unused.
     Create,
+    /// Apply a partial document.
     Update,
+    /// Remove a document by ID.
     Delete,
 }
 
+/// Result of one bulk action in its original request position.
 #[derive(Debug)]
 pub struct BulkItem {
+    /// Operation attempted.
     pub action: Operation,
+    /// Target name for this action.
     pub index: Arc<str>,
+    /// Requested or generated document ID.
     pub id: String,
+    /// Effect of the write or the failure specific to this item.
     pub outcome: std::result::Result<WriteOutcome, Arc<AppError>>,
 }
 
@@ -53,6 +68,7 @@ pub enum FlushPolicy {
     FlushPending,
 }
 
+/// When a successful write must become visible to readers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshPolicy {
     /// Buffer writes until the next commit. Use [`crate::ManagedIndex::flush`]
@@ -97,8 +113,11 @@ impl RefreshPolicy {
 /// Force merges include buffered writes by default, matching the HTTP API.
 #[derive(Debug, Clone, Copy)]
 pub struct ForceMergeOptions {
+    /// Requested upper bound on the number of segments after merging.
     pub max_num_segments: Option<NonZeroUsize>,
+    /// Limit work to expunging deleted documents.
     pub only_expunge_deletes: bool,
+    /// Whether to publish pending changes before merging.
     pub flush: FlushPolicy,
 }
 

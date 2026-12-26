@@ -19,14 +19,23 @@ const DEFAULT_MAX_ANALYZED_OFFSET: usize = 1_000_000;
 /// Options for one highlighted field. Defaults match an empty field object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HighlightFieldConfig {
+    /// Markup inserted before each match. Defaults to `<em>`.
     pub pre_tag: String,
+    /// Markup inserted after each match. Defaults to `</em>`.
     pub post_tag: String,
+    /// Target window in bytes before adjusting boundaries.
     pub fragment_size: usize,
+    /// Maximum fragments to return, clamped to 1 through 20.
     pub number_of_fragments: usize,
+    /// Strategy for adjusting fragment edges.
     pub boundary_scanner: BoundaryScanner,
+    /// Limit on scanning for nearby delimiters.
     pub boundary_max_scan: usize,
+    /// Delimiters for [`BoundaryScanner::Chars`].
     pub boundary_chars: String,
+    /// Escape source text as HTML while preserving the supplied tags.
     pub html_escape: bool,
+    /// Maximum number of source bytes analyzed for this field.
     pub max_analyzed_offset: usize,
 }
 
@@ -46,8 +55,10 @@ impl Default for HighlightFieldConfig {
     }
 }
 
+/// Per-field highlighting instructions for a search or an inner hit.
 #[derive(Debug, Clone, Default)]
 pub struct HighlightRequest {
+    /// Options keyed by mapped field name.
     pub fields: BTreeMap<String, HighlightFieldConfig>,
 }
 
@@ -98,6 +109,11 @@ impl HighlightRequest {
         }
     }
 
+    /// Decode an Elasticsearch highlight clause, inheriting global options for each field.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed field definitions or unsupported highlighting options.
     pub fn from_es_value(raw: &Value) -> Result<Self> {
         let obj = raw
             .as_object()

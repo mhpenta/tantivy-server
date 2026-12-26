@@ -10,6 +10,11 @@ use crate::engine::Engine;
 use crate::error::{AppError, Result};
 
 impl BackupManager {
+    /// Verify and install the selected indexes. Admitted work continues if the caller disconnects.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for failed admission, missing or corrupt files, or a failed installation.
     pub async fn restore_snapshot(&self, snapshot_name: &str, req: RestoreRequest) -> Result<()> {
         let (store, layout) = self.store.clone();
         validate_snapshot_name(snapshot_name)?;

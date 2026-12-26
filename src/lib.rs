@@ -11,7 +11,7 @@
 //! use serde_json::json;
 //! use tantivy_server::config::{DataConfig, WriterConfig};
 //! use tantivy_server::engine::{
-//!     CreateIndexRequest, Engine, HighlightRequest, IndexSelection, Query, RefreshPolicy,
+//!     CreateIndexRequest, Engine, FieldMapping, HighlightRequest, IndexSelection, Mapping, Query, RefreshPolicy,
 //!     SearchRequest, Sort, SourceFilter,
 //! };
 //!
@@ -20,10 +20,8 @@
 //! let dir = tempfile::tempdir()?;
 //! let data = DataConfig { dir: dir.path().to_owned(), ..Default::default() };
 //! let engine = Engine::open(data, WriterConfig::default())?;
-//! let books = CreateIndexRequest {
-//!     mappings: Some(json!({"properties": {"title": {"type": "text"}}})),
-//!     ..Default::default()
-//! };
+//! let fields = Mapping::new().field("title", FieldMapping::text());
+//! let books = CreateIndexRequest::default().with_mapping(fields);
 //! engine.create_index("books", books).await?;
 //! let index = engine.get_index("books").await?;
 //! index.put_document("1", json!({"title": "Learning Rust"}), RefreshPolicy::WaitFor).await?;
@@ -48,14 +46,19 @@
 //! # }
 //! ```
 
+/// HTTP routes and shared server state.
 #[cfg(feature = "server")]
 pub mod api;
+/// Snapshot creation, scheduling and restoration.
 #[cfg(feature = "server")]
 pub mod backup;
+/// Engine configuration and optional server settings.
 pub mod config;
 pub use tantivy_server_engine::{self as engine, error};
+/// Server tracing and request diagnostics.
 #[cfg(feature = "server")]
 pub mod logging;
+/// Prometheus counters, histograms and exposition.
 #[cfg(feature = "server")]
 pub mod metrics;
 

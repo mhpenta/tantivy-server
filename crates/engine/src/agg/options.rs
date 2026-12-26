@@ -20,11 +20,16 @@ where
     Ok(T::deserialize(deserializer).unwrap_or_default())
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum BucketOrder {
+/// Ordering for term and date buckets. Tied counts use ascending key order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BucketOrder {
+    /// Most documents first.
     CountDesc,
+    /// Fewest documents first.
     CountAsc,
+    /// Increasing key order.
     KeyAsc,
+    /// Decreasing key order.
     KeyDesc,
 }
 

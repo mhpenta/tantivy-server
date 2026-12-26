@@ -9,9 +9,12 @@ pub(super) struct SearchResult {
     pub(super) aggs: Option<Map<String, Value>>,
 }
 
+/// Hit count with the precision requested by [`TrackTotalHits`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TotalHits {
+    /// All matches were counted.
     Exact(u64),
+    /// The reported value is a lower bound.
     AtLeast(u64),
 }
 
@@ -25,14 +28,22 @@ impl TrackTotalHits {
     }
 }
 
+/// A page of search results, including optional cursor and aggregation data.
 #[derive(Debug)]
 pub struct SearchResponse {
+    /// Elapsed search time in milliseconds.
     pub took_ms: u64,
+    /// Number of physical indexes searched.
     pub targets: usize,
+    /// Cursor for the next scroll page, when scrolling.
     pub scroll_id: Option<String>,
+    /// Match count before pagination, omitted when counting is disabled.
     pub total: Option<TotalHits>,
+    /// Highest reported score, when available.
     pub max_score: Option<f64>,
+    /// This page's hits in result order.
     pub hits: Vec<SearchHit>,
+    /// Raw named results. Use [`Self::aggregation`] for typed access.
     pub aggregations: Option<Map<String, Value>>,
 }
 

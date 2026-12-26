@@ -22,6 +22,11 @@ pub struct CronSchedule {
 }
 
 impl CronSchedule {
+    /// Parse a five-field UTC schedule or a supported shorthand such as `@daily`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid syntax, steps or out-of-range field values.
     pub fn parse(expr: &str) -> Result<Self> {
         let expanded = match expr.trim() {
             "@yearly" | "@annually" => "0 0 1 1 *",
@@ -55,6 +60,7 @@ impl CronSchedule {
         })
     }
 
+    /// Check whether the supplied UTC minute satisfies this schedule.
     pub fn matches(&self, dt: DateTime<Utc>) -> bool {
         let min = dt.minute() as usize;
         let hr = dt.hour() as usize;
@@ -144,6 +150,11 @@ pub struct BackupScheduler {
 }
 
 impl BackupScheduler {
+    /// Start periodic backups on the current Tokio runtime, returning `None` if scheduling is disabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configured schedule cannot be parsed.
     pub fn start(cfg: &BackupConfig, manager: Arc<BackupManager>) -> Result<Option<Self>> {
         if cfg.schedule.trim().is_empty() || !cfg.enabled() {
             return Ok(None);
@@ -182,6 +193,10 @@ impl BackupScheduler {
     }
 
     /// Signal the scheduler once and surface any failure of its worker task.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the scheduler task panicked or was cancelled.
     pub async fn stop(self) -> Result<()> {
         // A closed receiver means the task already exited. Join it either way.
         let _ = self.stop_tx.send(true);

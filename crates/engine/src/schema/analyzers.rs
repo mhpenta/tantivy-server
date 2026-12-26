@@ -153,6 +153,10 @@ pub(crate) fn register_analyzers(index: &Index) {
 impl Analyzer {
     pub(crate) fn build(self) -> TextAnalyzer {
         // The filter shares its word set across analyzers and highlighted hits.
+        #[expect(
+            clippy::expect_used,
+            reason = "Tantivy ships a built-in list for English"
+        )]
         static ENGLISH_STOP_WORDS: LazyLock<StopWordFilter> =
             LazyLock::new(|| StopWordFilter::new(Language::English).expect("english stop words"));
         match self {

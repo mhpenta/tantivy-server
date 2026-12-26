@@ -4,7 +4,8 @@ mod inner_hits;
 mod options;
 mod reader;
 
-pub(crate) use options::CollapseSpec;
+pub use options::{Collapse, InnerHitsRequest};
+pub(crate) use options::{CollapseInput, CollapseSpec};
 use reader::SegmentCollapseReader;
 
 use std::cmp::Ordering;
@@ -23,20 +24,28 @@ use super::{
 };
 use crate::error::{AppError, Result};
 
+/// Value identifying a collapsed group.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CollapseKey {
+    /// The collapse field has no value.
     Missing,
+    /// Keyword value.
     Str(String),
+    /// Signed integer value.
     I64(i64),
+    /// Floating-point bits, recoverable with [`f64::from_bits`].
     F64Bits(u64),
+    /// Nanoseconds since the Unix epoch.
     DateNs(i64),
 }
 
 impl CollapseKey {
+    /// Render a value for Elasticsearch, omitting a missing key.
     pub fn to_es_field_value(&self) -> Option<Value> {
         self.clone().into_es_field_value()
     }
 
+    /// Consume the key to render it, reusing owned keyword storage.
     pub fn into_es_field_value(self) -> Option<Value> {
         match self {
             CollapseKey::Missing => None,
@@ -51,16 +60,23 @@ impl CollapseKey {
     }
 }
 
+/// Identity of the group represented by a hit.
 #[derive(Debug, Clone)]
 pub struct CollapsedField {
+    /// Mapped field used for grouping.
     pub name: String,
+    /// Value shared by members of the group.
     pub key: CollapseKey,
 }
 
+/// One named page of members of a collapsed group.
 #[derive(Debug, Clone)]
 pub struct InnerHits {
+    /// Matching group members before inner pagination.
     pub total: u64,
+    /// Highest reported score, if available.
     pub max_score: Option<f64>,
+    /// Group members in the requested inner sort order.
     pub hits: Vec<SearchHit>,
 }
 

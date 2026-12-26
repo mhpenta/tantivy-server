@@ -7,12 +7,18 @@ use super::schema::{
 };
 use crate::error::{AppError, Result};
 
+/// A resolved analyzer and the position gap between input values.
 pub struct Analysis {
     kind: Analyzer,
     gap: usize,
 }
 
 impl Analysis {
+    /// Select a built-in analyzer, defaulting to `standard`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the name is unknown.
     pub fn global(name: Option<&str>) -> Result<Self> {
         Ok(Self {
             kind: named(name.unwrap_or("standard"), None)?,
@@ -74,6 +80,11 @@ impl Analysis {
         Ok(Self { kind, gap: 1 })
     }
 
+    /// Analyze the values in order and return tokens with positions and offsets.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the result exceeds 10,000 tokens.
     pub fn tokens(self, texts: &[String]) -> Result<Value> {
         let mut analyzer = self.kind.build();
         let keyword = matches!(self.kind, Analyzer::Raw | Analyzer::KeywordLowercase);

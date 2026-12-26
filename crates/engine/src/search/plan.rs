@@ -93,10 +93,11 @@ impl SearchShard {
             })
             .transpose()?;
 
-        let collapse_spec = match &request.collapse {
-            Some(c) if !c.is_null() => Some(CollapseSpec::from_es(c, request.size, schema)?),
-            _ => None,
-        };
+        let collapse_spec = request
+            .collapse
+            .as_ref()
+            .map(|clause| clause.resolve(request.size, schema))
+            .transpose()?;
 
         Ok(ShardPlan {
             shard: self,

@@ -27,6 +27,10 @@ impl Engine {
 
 impl PreparedBulkPlan {
     /// Dispatch to the original engine and preserve the input order in the results.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the engine has stopped or dispatch or result collection fails.
     pub async fn execute(self, refresh: RefreshPolicy) -> Result<Vec<BulkItem>> {
         self.engine.inner.catalog.ensure_running()?;
         match self.plan {
@@ -113,9 +117,12 @@ struct SingleTarget {
     actions: Vec<PreparedAction>,
 }
 
+/// How to handle an existing ID when preparing a full document.
 #[derive(Clone, Copy)]
 pub enum DocumentWrite {
+    /// Insert or replace the document.
     Index,
+    /// Fail this item if the ID already exists.
     Create,
 }
 
@@ -139,6 +146,7 @@ impl PreparedBulkBuilder {
         self.registry.single(requested_name)
     }
 
+    /// Queue a delete by ID against the captured catalog view.
     pub fn push_delete(&mut self, name: &str, id: String) {
         match self.resolve(name) {
             Ok(target) => self.push_open(name, target, PreparedAction::Delete { id }),
@@ -146,6 +154,7 @@ impl PreparedBulkBuilder {
         }
     }
 
+    /// Queue a partial update, optionally inserting the document if absent.
     pub fn push_update(&mut self, name: &str, id: String, doc: Value, upsert: bool) {
         match self.resolve(name) {
             Ok(target) => self.push_open(name, target, PreparedAction::Update { id, doc, upsert }),
@@ -158,6 +167,10 @@ impl PreparedBulkBuilder {
     ///
     /// # Panics
     /// Panics if `raw` is not a slice of `body`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a decoding error for malformed document JSON.
     pub fn push_document(
         &mut self,
         name: &str,
@@ -303,6 +316,7 @@ impl PreparedBulkBuilder {
         }
     }
 
+    /// Consume the builder and prepare the queued actions for dispatch.
     pub fn finish(self) -> PreparedBulkPlan {
         PreparedBulkPlan {
             engine: self.engine,

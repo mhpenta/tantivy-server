@@ -30,6 +30,7 @@ pub struct BulkRequest {
 }
 
 impl BulkRequest {
+    /// Append an action targeting a physical name or single-index alias.
     pub fn push(&mut self, name: &str, action: BulkAction) {
         let slot = match self.names.get(name) {
             Some(&slot) => slot,
@@ -167,6 +168,11 @@ impl Engine {
         .await
     }
 
+    /// Route actions by physical index and return one outcome per action in input order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if routing or collecting results fails. Inspect each item for individual failures.
     pub async fn bulk(
         &self,
         request: BulkRequest,

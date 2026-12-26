@@ -20,10 +20,13 @@ impl SearchRequest {
         if let Some(aggs) = &self.aggregations {
             super::agg::validate_screens(aggs)?;
         }
-        if self.from.saturating_add(self.size) > 10_000 {
-            return Err(AppError::Invalid(
-                "from + size must not exceed 10000".into(),
-            ));
+        const MAX_WINDOW: usize = 10_000;
+        if self.from.saturating_add(self.size) > MAX_WINDOW {
+            return Err(AppError::ResultWindow {
+                from: self.from,
+                size: self.size,
+                limit: MAX_WINDOW,
+            });
         }
         if self.min_score.is_some_and(|ms| !ms.is_finite() || ms < 0.0) {
             return Err(AppError::Invalid(
@@ -33,24 +36,16 @@ impl SearchRequest {
         if let Some(ttl) = self.scroll_ttl {
             ScrollManager::validate_ttl(ttl)?;
             if self.from > 0 {
-                return Err(AppError::Invalid(
-                    "scroll cannot be combined with from > 0".into(),
-                ));
+                return Err(AppError::ScrollConflict("from > 0"));
             }
             if self.search_after.is_some() {
-                return Err(AppError::Invalid(
-                    "scroll cannot be combined with search_after".into(),
-                ));
+                return Err(AppError::ScrollConflict("search_after"));
             }
             if self.collapse.is_some() {
-                return Err(AppError::Invalid(
-                    "scroll cannot be combined with collapse".into(),
-                ));
+                return Err(AppError::ScrollConflict("collapse"));
             }
             if self.aggregations.as_ref().is_some_and(|a| !a.is_empty()) {
-                return Err(AppError::Invalid(
-                    "scroll cannot be combined with aggregations".into(),
-                ));
+                return Err(AppError::ScrollConflict("aggregations"));
             }
         }
         Ok(())
@@ -58,14 +53,21 @@ impl SearchRequest {
 }
 
 impl Engine {
+    /// Invalidate every scroll that references this physical index.
     pub fn close_scrolls_for_index(&self, name: &str) {
         self.inner.scrolls.close_for_index(name);
     }
 
+    /// Count active scroll contexts across all readers.
     pub fn active_scroll_count(&self) -> usize {
         self.inner.scrolls.active_count()
     }
 
+    /// Read the next page with unrestricted access and optionally change the keep-alive.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown or expired scroll, invalid duration or failed read.
     pub async fn scroll_page(
         &self,
         scroll_id: &str,
@@ -76,6 +78,10 @@ impl Engine {
     }
 
     /// Advance the scroll only if the supplied scope can access it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a denied, missing or expired scroll, an invalid duration or a failed read.
     pub async fn scroll_page_as(
         &self,
         scroll_id: &str,
@@ -92,11 +98,19 @@ impl Engine {
     ///
     /// [`ScrollSelection::Ids`] returns [`AppError::ScrollNotFound`] if no IDs
     /// match. [`ScrollSelection::All`] succeeds even when there are no scrolls.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no explicitly requested ID matches.
     pub fn clear_scroll(&self, selection: ScrollSelection<'_>) -> Result<usize> {
         self.clear_scroll_as(selection, ScrollAccess::Unrestricted)
     }
 
     /// Clear scrolls subject to the same ownership checks as pagination.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for denied access or when no explicitly requested ID matches.
     pub fn clear_scroll_as(
         &self,
         selection: ScrollSelection<'_>,
@@ -122,6 +136,10 @@ impl Engine {
     }
 
     /// Run a search and assign any new scroll to the supplied scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation, execution and timeout errors as [`Self::search`].
     pub async fn search_as(
         &self,
         selection: IndexSelection<'_>,

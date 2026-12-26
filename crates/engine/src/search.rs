@@ -26,7 +26,7 @@ use tantivy::query::Query;
 use tantivy::{DocAddress, Executor, Score, Searcher};
 
 pub(super) use collapse::{execute_collapsed, CollapseSpec};
-pub use collapse::{CollapseKey, CollapsedField, InnerHits};
+pub use collapse::{Collapse, CollapseKey, CollapsedField, InnerHits, InnerHitsRequest};
 pub(super) use collector::SegmentSortReaders;
 use collector::SortedTopDocsCollector;
 pub(super) use executor::{
@@ -47,17 +47,27 @@ use crate::fast_field_cache::FastFieldCache;
 use crate::highlight::{HighlightRequest, HighlightSpec};
 use crate::schema::CompiledSchema;
 
+/// A matching document and the optional metadata requested for it.
 #[derive(Debug, Clone)]
 pub struct SearchHit {
     pub(crate) addr: DocAddress,
+    /// Names of query clauses that matched this document.
     pub matched_queries: Vec<Arc<str>>,
+    /// Physical index that produced the hit.
     pub index: String,
+    /// Document ID within that index.
     pub id: String,
+    /// Relevance score when scoring is enabled.
     pub score: Option<f64>,
+    /// Stored document after source filtering, omitted when disabled.
     pub source: Option<Value>,
+    /// Complete sort tuple to pass to [`SearchRequest::with_search_after`].
     pub sort: Option<Vec<SortValue>>,
+    /// Rendered snippets keyed by field name.
     pub highlight: Option<BTreeMap<String, Vec<String>>>,
+    /// Group identity when the hit represents a collapsed group.
     pub collapse: Option<CollapsedField>,
+    /// Requested group expansions keyed by inner hit name.
     pub inner_hits: Option<BTreeMap<String, InnerHits>>,
 }
 

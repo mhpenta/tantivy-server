@@ -75,34 +75,56 @@ pub(crate) fn copy_index_dir(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Space occupied by each component across the current segments.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ComponentUsage {
+    /// Stored documents in bytes.
     pub store_in_bytes: u64,
+    /// Inverted posting lists in bytes.
     pub postings_in_bytes: u64,
+    /// Term position data in bytes.
     pub positions_in_bytes: u64,
+    /// Term dictionaries in bytes.
     pub termdict_in_bytes: u64,
+    /// Columnar values in bytes.
     pub fast_fields_in_bytes: u64,
+    /// Field length data used for scoring, in bytes.
     pub fieldnorms_in_bytes: u64,
+    /// Deletion markers in bytes.
     pub deletes_in_bytes: u64,
 }
 
+/// Storage attributable to one field across all segments.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct FieldDiskUsage {
+    /// Combined size of the measured field components.
     pub total_in_bytes: u64,
+    /// Field term dictionary size.
     pub termdict_in_bytes: u64,
+    /// Field posting list size.
     pub postings_in_bytes: u64,
+    /// Field term position size.
     pub positions_in_bytes: u64,
+    /// Field column size.
     pub fast_fields_in_bytes: u64,
+    /// Field length data size.
     pub fieldnorms_in_bytes: u64,
 }
 
+/// Space usage measured from a single reader view.
 #[derive(Debug, Clone, Serialize)]
 pub struct IndexDiskUsage {
+    /// Total segment storage reported by Tantivy.
     pub store_size_in_bytes: u64,
+    /// Live documents in this view.
     pub num_docs: u64,
+    /// Deleted documents still present in these segments.
     pub deleted_docs: u64,
+    /// Number of segments inspected.
     pub segments: usize,
+    /// Storage broken down by component.
     pub components: ComponentUsage,
+    /// Per-field storage keyed by field name.
     pub fields: BTreeMap<String, FieldDiskUsage>,
 }
 

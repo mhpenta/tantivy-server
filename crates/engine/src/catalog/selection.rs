@@ -11,8 +11,11 @@ use std::sync::Arc;
 /// overlapping aliases and concrete names are resolved only once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexSelection<'a> {
+    /// Select every physical index in the catalog.
     All,
+    /// Resolve a single name, which may be an alias.
     One(&'a str),
+    /// Resolve a nonempty list of names and deduplicate physical targets.
     Names(&'a [String]),
 }
 
@@ -95,6 +98,10 @@ impl Registry {
 impl Engine {
     /// Metadata remains available for inspection after shutdown. Stopped
     /// handles cannot search, write or reopen an index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown name or an alias with multiple targets.
     pub async fn get_index(&self, name: &str) -> Result<Arc<ManagedIndex>> {
         self.inner.catalog.registry.read().await.single(name)
     }
@@ -118,6 +125,11 @@ impl Engine {
         }
     }
 
+    /// Resolve the selection to unique physical index names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the engine has stopped or a requested name cannot be resolved.
     pub async fn resolve_index_names(&self, selection: IndexSelection<'_>) -> Result<Vec<String>> {
         Ok(self
             .search_targets(selection)

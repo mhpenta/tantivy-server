@@ -1,3 +1,4 @@
+//! Record build information for the server.
 use std::{env, path::Path, process::Command};
 
 fn main() {

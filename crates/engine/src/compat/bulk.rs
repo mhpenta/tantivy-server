@@ -7,6 +7,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 impl WriteOutcome {
+    /// Return the Elasticsearch result string, including `not_found` for a missing delete.
     pub fn label(self) -> &'static str {
         match self {
             WriteOutcome::Created => "created",
@@ -18,6 +19,7 @@ impl WriteOutcome {
 }
 
 impl Operation {
+    /// Return the action name used as the bulk item key.
     pub fn label(self) -> &'static str {
         match self {
             Self::Index => "index",
@@ -28,6 +30,7 @@ impl Operation {
     }
 }
 
+/// Serializable item details that borrow the index name and document ID.
 #[derive(Serialize)]
 pub struct BulkDetailRef<'a> {
     #[serde(rename = "_index")]
@@ -68,7 +71,7 @@ impl<'a> From<&'a BulkItem> for BulkDetailRef<'a> {
                         "document already exists".to_owned(),
                     ),
                     AppError::DocumentNotFound(..) => (info.kind, "document missing".to_owned()),
-                    AppError::Invalid(_)
+                    AppError::Invalid(_) | AppError::InvalidJson(_)
                         if matches!(
                             item.action,
                             Operation::Index | Operation::Create | Operation::Update
@@ -94,14 +97,21 @@ impl<'a> From<&'a BulkItem> for BulkDetailRef<'a> {
     }
 }
 
+/// Owned Elasticsearch representation of an individual bulk item.
 #[derive(Debug, Clone, Serialize)]
 pub struct BulkItemResult {
+    /// Operation name from the request.
     pub action: String,
+    /// Target index name.
     pub index: String,
+    /// Requested document ID.
     pub id: String,
+    /// HTTP status for this operation alone.
     pub status: u16,
+    /// Outcome label when the operation completed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
+    /// Elasticsearch error object for a failed item.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Value>,
 }
@@ -128,6 +138,10 @@ impl From<BulkItem> for BulkItemResult {
 
 impl ManagedIndex {
     /// Apply actions to this concrete index and return flat per-item results.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the batch cannot be submitted. Check each returned item for write failures.
     pub async fn bulk(
         &self,
         actions: Vec<BulkAction>,
@@ -140,6 +154,10 @@ impl ManagedIndex {
 
 impl Engine {
     /// Resolve the groups together and return flat results in request order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the batch cannot be executed. Individual failures are recorded per item.
     pub async fn bulk_multi(
         &self,
         grouped: Vec<(String, Vec<BulkAction>)>,

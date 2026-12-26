@@ -9,9 +9,12 @@ use serde_json::Value;
 use crate::error::{AppError, Result};
 use crate::schema::{CompiledSchema, FieldKind};
 
+/// Where documents without a sort value appear, independent of direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortMissing {
+    /// Place missing values before present values.
     First,
+    /// Place missing values after present values.
     Last,
 }
 
@@ -72,12 +75,17 @@ pub(crate) enum SortSpec {
     },
 }
 
+/// One element of a hit's sort tuple or a pagination cursor.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum SortValue {
+    /// Floating-point sort value or relevance score.
     F64(f64),
+    /// Signed integer sort value.
     I64(i64),
+    /// Keyword or other string sort key.
     Str(String),
+    /// No value for this field.
     Missing,
 }
 
@@ -93,6 +101,7 @@ impl From<SortValue> for Value {
 }
 
 impl SortValue {
+    /// Convert this key to its JSON cursor representation.
     pub fn to_json(&self) -> Value {
         self.clone().into()
     }
@@ -263,6 +272,7 @@ pub struct Sort {
 }
 
 impl Sort {
+    /// Sort by increasing values of the given field.
     pub fn asc(field: impl Into<String>) -> Self {
         Self {
             field: field.into(),
@@ -271,6 +281,7 @@ impl Sort {
         }
     }
 
+    /// Sort by decreasing values of the given field.
     pub fn desc(field: impl Into<String>) -> Self {
         Self {
             field: field.into(),

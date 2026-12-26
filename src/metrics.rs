@@ -91,10 +91,12 @@ pub struct Metrics {
 }
 
 impl Metrics {
+    /// Create an empty collector.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Record a response status and latency using a route template as the label.
     pub fn observe_request(&self, method: &str, route: &str, status: u16, duration: Duration) {
         let method = normalize_method(method);
         let mut g = self.inner.lock();
@@ -115,10 +117,12 @@ impl Metrics {
             .observe(duration.as_secs_f64(), &HTTP_BUCKETS);
     }
 
+    /// Count one operation on an index.
     pub fn record_index_operation(&self, index: &str, operation: &str) {
         self.record_index_operations(index, operation, 1);
     }
 
+    /// Add a batch of operations to an index counter.
     pub fn record_index_operations(&self, index: &str, operation: &str, count: u64) {
         if count == 0 {
             return;
@@ -147,6 +151,7 @@ impl Metrics {
         }
     }
 
+    /// Count a search once per distinct requested name, or once for `_all`.
     pub fn record_search(&self, indexes: IndexSelection<'_>) {
         match indexes {
             IndexSelection::All => increment(&mut self.inner.lock().searches, "_all"),
@@ -161,6 +166,7 @@ impl Metrics {
         }
     }
 
+    /// Record the outcome and duration of a backup attempt.
     pub fn record_backup(&self, status: &str, duration: Duration) {
         let secs = duration.as_secs_f64();
         let mut g = self.inner.lock();
@@ -175,9 +181,8 @@ impl Metrics {
     pub fn render_prometheus(&self, index_infos: &[IndexInfo], active_scrolls: usize) -> String {
         let snapshot = self.inner.lock().clone();
         let mut out = String::with_capacity(2048);
-        snapshot
-            .write_prometheus(&mut out, index_infos, active_scrolls)
-            .expect("writing to a String cannot fail");
+        // String's fmt::Write implementation is infallible.
+        let _ = snapshot.write_prometheus(&mut out, index_infos, active_scrolls);
         out
     }
 }

@@ -297,3 +297,58 @@ fn presorted_index_early_termination_matches_general_sort() {
         }
     }
 }
+
+#[test]
+fn generated_numeric_top_k_matches_a_full_sort() {
+    use fastrand::Rng;
+
+    for seed in 0..512 {
+        let mut rng = Rng::with_seed(seed);
+        let desc = rng.bool();
+        let missing_first = rng.bool();
+        let missing = if missing_first {
+            SortMissing::First
+        } else {
+            SortMissing::Last
+        };
+        let len = rng.u32(0..=200);
+        let limit = rng.usize(0..=len as usize + 1);
+        let mut rows: Vec<_> = (0..len)
+            .map(|doc| {
+                let key = match rng.u8(0..8) {
+                    0 => None,
+                    1 => Some(u64::MAX),
+                    2 => Some(rng.u64(..)),
+                    _ => Some(rng.u64(0..5)),
+                };
+                (doc, key)
+            })
+            .collect();
+        rng.shuffle(&mut rows);
+        let mut heap = RawTopK::new(limit, desc, missing);
+        for &(doc, key) in &rows {
+            heap.push(match key {
+                Some(value) => RawEntry::present(value, doc),
+                None => RawEntry::missing(doc),
+            });
+        }
+        // Map descending keys to an ascending scale independently of the heap comparator.
+        rows.sort_unstable_by_key(|&(doc, value)| {
+            (
+                value.is_none() != missing_first,
+                value.map(|v| if desc { !v } else { v }),
+                doc,
+            )
+        });
+        let cutoff = limit
+            .checked_sub(1)
+            .and_then(|i| rows.get(i))
+            .and_then(|row| row.1);
+        assert_eq!(heap.full_present_worst(), cutoff, "seed {seed}");
+        let mut expected: Vec<_> = rows.iter().take(limit).map(|r| r.0).collect();
+        let mut actual: Vec<_> = heap.into_vec().into_iter().map(|r| r.doc).collect();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "seed {seed}");
+    }
+}

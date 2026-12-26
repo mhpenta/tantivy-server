@@ -20,6 +20,11 @@ use crate::engine::{IndexInfo, IndexSelection};
 use crate::error::{AppError, Result};
 
 impl BackupManager {
+    /// Reserve a snapshot name and launch a background backup. Poll [`Self::snapshot_status`] for completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid input, a busy or stopped manager, a name conflict or a failed store check.
     pub async fn start_snapshot(
         self: &Arc<Self>,
         snapshot_name: &str,

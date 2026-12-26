@@ -4,6 +4,10 @@
 //! Use [`Engine::get_index`] for a handle to a physical index or [`Engine::search`]
 //! to resolve names and aliases at query time.
 //!
+//! Define fields with [`Mapping`] and [`FieldMapping`], then build a
+//! [`SearchRequest`] with a [`Query`], [`HighlightRequest`] or [`Collapse`].
+//! See [`aggregation`] for nested metrics and typed result decoding.
+//!
 //! The default build needs no HTTP stack. The optional `server-support` feature
 //! adds diagnostics, bulk preparation and staged restore. Enable `es-compat`
 //! for flat Elasticsearch bulk results and HTTP error classification.
@@ -35,20 +39,24 @@
 //! ```
 
 mod agg;
+pub mod aggregation;
 #[cfg(feature = "server-support")]
 mod analysis;
 mod catalog;
 pub mod compat;
+/// Storage, readiness and writer options.
 pub mod config;
 mod coordinator;
 mod date_math;
 mod documents;
+/// Engine error types and result alias.
 pub mod error;
 mod fast_field_cache;
 #[cfg(feature = "server-support")]
 mod field_caps;
 mod highlight;
 mod index;
+mod mapping;
 mod query;
 mod result;
 mod routing;
@@ -63,6 +71,7 @@ mod validate;
 mod wildcard;
 mod writer;
 
+pub use aggregation::Aggregation;
 pub use catalog::{validate_index_name, AliasOp, CreateIndexRequest, IndexSelection};
 #[cfg(feature = "es-compat")]
 pub use compat::bulk::BulkItemResult;
@@ -72,13 +81,14 @@ pub use index::{
     CacheStats, ComponentUsage, FieldDiskUsage, IndexDiskUsage, IndexInfo, IndexStatus,
     ManagedIndex,
 };
+pub use mapping::{FieldMapping, Mapping};
 pub use query::input::{BoolQuery, MatchField, Query, Scalar};
 pub use result::{SearchResponse, TotalHits};
 pub use routing::BulkRequest;
 pub use scroll::{ScrollAccess, ScrollSelection};
 pub use search::{
-    CollapseKey, CollapsedField, InnerHits, SearchHit, SearchRequest, Sort, SortMissing, SortValue,
-    SourceFilter, TrackTotalHits,
+    Collapse, CollapseKey, CollapsedField, InnerHits, InnerHitsRequest, SearchHit, SearchRequest,
+    Sort, SortMissing, SortValue, SourceFilter, TrackTotalHits,
 };
 pub use writer::{
     BulkAction, BulkItem, FlushPolicy, ForceMergeOptions, Operation, RefreshPolicy, WriteOutcome,
@@ -107,9 +117,13 @@ use serde::Serialize;
 /// Readiness and index counts from a single health check.
 #[derive(Debug, Serialize)]
 pub struct HealthReport {
+    /// Readiness label, either `green` or `red`.
     pub status: &'static str,
+    /// Whether all configured readiness checks passed.
     pub ready: bool,
+    /// Number of registered indexes, including closed ones.
     pub index_count: usize,
+    /// Failed checks, empty when ready.
     pub issues: Vec<String>,
     /// Used for cluster health and omitted from the readiness JSON.
     #[serde(skip)]
@@ -180,6 +194,7 @@ impl Engine {
         result
     }
 
+    /// Check engine lifetime, the required file and expected physical indexes.
     pub async fn health(&self) -> HealthReport {
         let mut issues = Vec::new();
         if let Err(error) = self.inner.catalog.ensure_running() {

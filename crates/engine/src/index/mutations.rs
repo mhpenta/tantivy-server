@@ -44,6 +44,10 @@ impl ManagedIndex {
     }
 
     /// Apply a batch to this index and return the typed outcome of each action in input order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the writer cannot be reached. Individual write errors appear in the returned items.
     pub async fn bulk_items(
         &self,
         actions: Vec<BulkAction>,

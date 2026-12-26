@@ -69,6 +69,11 @@ fn mapped_types<'a>(props: &'a Value, prefix: &str, types: &mut BTreeMap<String,
 }
 
 impl Engine {
+    /// Report searchable and aggregatable field types matching the supplied wildcard patterns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the index selection cannot be resolved.
     pub async fn field_caps(
         &self,
         selection: IndexSelection<'_>,

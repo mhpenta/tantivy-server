@@ -7,6 +7,7 @@ mod function_score;
 pub(super) mod input;
 mod intervals;
 mod inverted_range;
+mod min_score;
 mod min_should_match;
 mod minimum;
 mod named;
@@ -24,8 +25,8 @@ mod term;
 mod tests;
 
 use crate::highlight::HighlightSpec;
-pub(super) use function_score::MinScoreQuery;
 pub(super) use input::raw_needs_scoring_for_filter;
+pub(super) use min_score::MinScoreQuery;
 use minimum::parse_min_should_match;
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, OnceLock};

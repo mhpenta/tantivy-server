@@ -37,6 +37,10 @@ impl Engine {
 impl RestoreBatch {
     /// Copy and verify a local snapshot directory. Run this on a blocking worker.
     /// An error drops the batch so a partial selection cannot be installed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the snapshot is incomplete, unreadable or inconsistent with the target.
     pub fn stage_blocking(mut self, name: String, source: &Path) -> Result<Self> {
         self.staged
             .push(self.engine.stage_restore_blocking(name, source)?);
@@ -44,6 +48,10 @@ impl RestoreBatch {
     }
 
     /// Publish all staged indexes together or roll the installation back.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation, pausing writers or publishing the restored directories fails.
     pub async fn install(self) -> Result<()> {
         self.engine.restore_staged(self.staged).await
     }
@@ -67,6 +75,11 @@ fn resume_previous(targets: Vec<Target>, cause: AppError) -> AppError {
 }
 
 impl Engine {
+    /// Verify and install a local snapshot, replacing any existing index of that name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the snapshot cannot be staged, verified or installed.
     pub async fn restore_index(&self, name: &str, source_dir: &Path) -> Result<()> {
         let staged = self.stage_restore(name, source_dir.to_path_buf()).await?;
         self.restore_staged(vec![staged]).await

@@ -32,6 +32,7 @@ bytes = "1"
 unicode-segmentation = "1"
 
 [dev-dependencies]
+fastrand = "2"
 futures-util = "0.3"
 
 [lints]

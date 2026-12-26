@@ -37,12 +37,18 @@ use crate::error::AppError;
 use crate::logging::{extract_index_name, is_quiet_path, LoggedError, RequestId};
 use crate::metrics::Metrics;
 
+/// Services and configuration shared by HTTP handlers.
 #[derive(Clone)]
 pub struct AppState {
+    /// Engine used for all index and search requests.
     pub engine: Engine,
+    /// Validated server configuration.
     pub config: Arc<Config>,
+    /// Request and operation counters.
     pub metrics: Arc<Metrics>,
+    /// Snapshot service when a backup store is configured.
     pub snapshots: Option<Arc<BackupManager>>,
+    /// Version advertised by the server.
     pub version: String,
 }
 
@@ -57,8 +63,10 @@ impl std::fmt::Debug for AppState {
     }
 }
 
+/// Reference-counted state shared across routes.
 pub type SharedState = Arc<AppState>;
 
+/// Build the HTTP routes and middleware using the supplied services.
 pub fn build_router(state: AppState) -> Router {
     let state = Arc::new(state);
     let access = Arc::new(access::Access::new(&state.config));
@@ -240,6 +248,10 @@ async fn request_observability_middleware(
 }
 
 /// Parse a path that explicitly supplies index or alias names.
+///
+/// # Errors
+///
+/// Rejects empty comma-separated components, including whitespace-only names.
 pub fn split_index_names(raw: &str) -> crate::error::Result<Vec<String>> {
     let mut out = Vec::new();
     for part in raw.split(',') {

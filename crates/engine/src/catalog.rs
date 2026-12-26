@@ -27,6 +27,7 @@ use crate::error::{AppError, Result};
 #[cfg(feature = "server-support")]
 use super::index::IndexDefinition;
 
+mod aliases;
 mod restore;
 #[cfg(feature = "server-support")]
 pub use restore::RestoreBatch;
@@ -47,27 +48,45 @@ fn validate_snapshot_files(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Initial settings, field mappings and aliases for a new index. The default is schemaless.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct CreateIndexRequest {
+    /// Index settings, including custom analyzers and physical sort order.
     #[serde(default)]
     pub settings: Option<Value>,
+    /// Elasticsearch mapping object. Use [`Self::with_mapping`] to build one in Rust.
     #[serde(default)]
     pub mappings: Option<Value>,
+    /// Alias names mapped to empty option objects.
     #[serde(default)]
     pub aliases: Option<Map<String, Value>>,
 }
 
 // The registry persists only membership. Never accept a filter (or other
 // alias option) that would silently turn into an unrestricted alias.
+/// An empty alias options object. Filters and routing options are rejected.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AliasOptions {}
 
+/// One change in a batch submitted to [`Engine::update_aliases`].
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum AliasOp {
-    Add { index: String, alias: String },
-    Remove { index: String, alias: String },
+    /// Include the physical index in the alias.
+    Add {
+        /// Physical index name.
+        index: String,
+        /// Alias to change.
+        alias: String,
+    },
+    /// Remove the physical index from the alias.
+    Remove {
+        /// Physical index name.
+        index: String,
+        /// Alias to change.
+        alias: String,
+    },
 }
 
 #[derive(Clone)]
@@ -222,12 +241,21 @@ impl Catalog {
 }
 
 impl Engine {
+    /// Create an index and collect its initial statistics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid definition, a name collision or a storage failure.
     pub async fn create_index(&self, name: &str, req: CreateIndexRequest) -> Result<IndexInfo> {
         let index = self.create_managed_index(name, req).await?;
         Ok(index.info().await)
     }
 
     /// Create an index and return its exact handle, even if another task later replaces the name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the name is unavailable, the definition is invalid or the index cannot be opened.
     pub async fn create_managed_index(
         &self,
         name: &str,
@@ -344,6 +372,11 @@ impl Engine {
         Ok(managed)
     }
 
+    /// Delete a physical index, its files and its alias memberships.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the index cannot be found, stopped or removed.
     pub async fn delete_index(&self, name: &str) -> Result<()> {
         let managed = self.lookup_index(name).await?;
         let paused = managed.pause().await?;
@@ -406,6 +439,7 @@ impl Engine {
             .ok_or_else(|| AppError::IndexNotFound(name.to_string()))
     }
 
+    /// Collect statistics for every registered index, including closed indexes.
     pub async fn list_index_infos(&self) -> Vec<IndexInfo> {
         let handles = self.inner.catalog.all().await;
         let mut out = Vec::with_capacity(handles.len());
@@ -415,12 +449,18 @@ impl Engine {
         out
     }
 
+    /// List index metadata and statistics without copying any files.
     pub async fn snapshot_indexes(&self) -> Vec<IndexInfo> {
         self.list_index_infos().await
     }
 
     // Pin physical handles from one catalog view. A concurrent replacement
     // must not silently redirect a backup to another generation of the index.
+    /// Pin physical indexes from a single catalog view for a backup.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for shutdown, an empty selection, duplicate names or unknown indexes.
     #[cfg(feature = "server-support")]
     pub async fn snapshot_targets(
         &self,
@@ -448,133 +488,20 @@ impl Engine {
         }
     }
 
+    /// Copy a physical index to a local directory and return its metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if lookup or snapshot creation fails.
     pub async fn snapshot_copy(&self, name: &str, dest_dir: &Path) -> Result<IndexInfo> {
         self.lookup_index(name).await?.snapshot_copy(dest_dir).await
     }
 
-    /// Change alias membership in one batch. This updates the routing registry
-    /// and the affected indexes' metadata together.
-    pub async fn update_aliases(&self, ops: Vec<AliasOp>) -> Result<()> {
-        // Delete and restore hold the index state before updating the registry.
-        // Use that order here too, locking multiple indexes in name order.
-        let names: BTreeSet<_> = ops
-            .iter()
-            .map(|op| match op {
-                AliasOp::Add { index, .. } | AliasOp::Remove { index, .. } => index,
-            })
-            .collect();
-        let mut locked = Vec::with_capacity(names.len());
-        for name in names {
-            let idx = self.lookup_index(name).await?;
-            let state = idx.writable_state().await?;
-            locked.push((idx, state));
-        }
-        let permit = self.inner.catalog.publication_permit().await?;
-        let engine = self.clone();
-        crate::blocking(move || {
-            let _permit = permit;
-            let registry = engine.inner.catalog.registry.blocking_read();
-            for op in &ops {
-                if let AliasOp::Add { alias, .. } = op {
-                    validate_index_name(alias)?;
-                    if registry.indexes.contains_key(alias) {
-                        return Err(AppError::Invalid(format!(
-                            "alias '{alias}' conflicts with existing index"
-                        )));
-                    }
-                }
-            }
-
-            let mut aliases_map = registry.aliases.clone();
-            drop(registry);
-            for op in ops {
-                match op {
-                    AliasOp::Add { index, alias } => {
-                        aliases_map.entry(alias).or_default().insert(index);
-                    }
-                    AliasOp::Remove { index, alias } => {
-                        if let Some(set) = aliases_map.get_mut(&alias) {
-                            set.remove(&index);
-                            if set.is_empty() {
-                                aliases_map.remove(&alias);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // No other publisher can change the registry while we prepare
-            // the files. All affected index states stay locked until publication.
-            let mut staged = Vec::with_capacity(locked.len());
-            for (idx, state) in &locked {
-                let mut meta = state.meta.clone();
-                meta.aliases = aliases_map
-                    .iter()
-                    .filter(|(_, targets)| targets.contains(&idx.name))
-                    .map(|(name, _)| name.clone())
-                    .collect();
-                let file = index::stage_metadata(&idx.dir, &meta)?;
-                staged.push((meta, file));
-            }
-            for (i, (_, file)) in staged.iter().enumerate() {
-                if let Err(error) = fs::rename(file, locked[i].0.dir.join(META_FILE_NAME)) {
-                    for (idx, state) in &locked[..i] {
-                        if let Err(rollback) = save_metadata(&idx.dir, &state.meta) {
-                            tracing::error!(index = %idx.name, %rollback, "failed to roll back aliases");
-                        }
-                    }
-                    return Err(error.into());
-                }
-            }
-            let mut registry = engine.inner.catalog.registry.blocking_write();
-            for ((_, state), (meta, _)) in locked.iter_mut().zip(staged) {
-                state.meta = meta;
-            }
-            // The replacement aliases are already staged. If a bulk request
-            // holds the old view, only the index map needs copying.
-            if let Some(current) = Arc::get_mut(&mut registry) {
-                current.aliases = aliases_map;
-            } else {
-                *registry = Arc::new(Registry {
-                    indexes: registry.indexes.clone(),
-                    aliases: aliases_map,
-                });
-            }
-            Ok(())
-        })
-        .await
-    }
-
-    pub async fn get_aliases(
-        &self,
-        selection: IndexSelection<'_>,
-        alias_filter: Option<&[String]>,
-    ) -> Result<Map<String, Value>> {
-        if matches!(alias_filter, Some([])) {
-            return Err(AppError::Invalid(
-                "alias filter requires at least one name".into(),
-            ));
-        }
-        let handles = self.search_targets(selection).await?;
-        let mut out = Map::new();
-        for h in handles {
-            let mut alias_obj = Map::new();
-            for a in h.aliases().await {
-                if alias_filter.is_none_or(|names| names.iter().any(|x| x == "*" || x == &a)) {
-                    alias_obj.insert(a, json!({}));
-                }
-            }
-            if alias_filter.is_none() || !alias_obj.is_empty() {
-                out.insert(h.name.clone(), json!({ "aliases": alias_obj }));
-            }
-        }
-
-        if alias_filter.is_some() && out.is_empty() {
-            return Err(AppError::NotFound("alias not found".into()));
-        }
-        Ok(out)
-    }
-
+    /// Flush each selected index and return the number refreshed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if resolution or any flush fails. Earlier flushes remain visible.
     pub async fn refresh(&self, selection: IndexSelection<'_>) -> Result<usize> {
         let targets = self.search_targets(selection).await?;
         for index in &targets {
@@ -583,6 +510,11 @@ impl Engine {
         Ok(targets.len())
     }
 
+    /// Merge selected indexes and return the number processed. Selecting all skips closed indexes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a target cannot be resolved or a merge fails.
     pub async fn force_merge(
         &self,
         selection: IndexSelection<'_>,
@@ -601,6 +533,10 @@ impl Engine {
     }
 
     /// Measure storage for each target index, optionally flushing pending writes first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if resolution, a requested flush or storage inspection fails.
     pub async fn disk_usage(
         &self,
         selection: IndexSelection<'_>,
@@ -617,11 +553,20 @@ impl Engine {
         Ok(out)
     }
 
+    /// Open an index and report its current statistics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if lookup or opening the index fails.
     pub async fn open_index(&self, name: &str) -> Result<IndexInfo> {
         Ok(self.open_managed_index(name).await?.info().await)
     }
 
     /// Open the named index and return its handle without collecting disk statistics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the engine is stopped or the index cannot be resolved or opened.
     pub async fn open_managed_index(&self, name: &str) -> Result<Arc<ManagedIndex>> {
         self.inner.catalog.ensure_running()?;
         let index = self.get_index(name).await?;
@@ -629,11 +574,20 @@ impl Engine {
         Ok(index)
     }
 
+    /// Close an index and report its metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if lookup or closing the index fails.
     pub async fn close_index(&self, name: &str) -> Result<IndexInfo> {
         Ok(self.close_managed_index(name).await?.info().await)
     }
 
     /// Close the named index and return its handle without collecting disk statistics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the engine is stopped or the index cannot be resolved or closed.
     pub async fn close_managed_index(&self, name: &str) -> Result<Arc<ManagedIndex>> {
         self.inner.catalog.ensure_running()?;
         let index = self.get_index(name).await?;
@@ -643,10 +597,20 @@ impl Engine {
         Ok(index)
     }
 
+    /// Read statistics for a physical name or single-index alias.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the name is unknown or ambiguous.
     pub async fn index_info(&self, name: &str) -> Result<IndexInfo> {
         Ok(self.get_index(name).await?.info().await)
     }
 
+    /// Read the selected mappings and metadata without scanning for disk usage.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the engine has stopped or selection fails.
     #[cfg(feature = "server-support")]
     pub async fn index_definitions(
         &self,
@@ -660,6 +624,11 @@ impl Engine {
         Ok(definitions)
     }
 
+    /// Collect metadata and statistics once per resolved index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the engine has stopped or selection fails.
     pub async fn index_infos(&self, selection: IndexSelection<'_>) -> Result<Vec<IndexInfo>> {
         let handles = self.search_targets(selection).await?;
         let mut infos = Vec::with_capacity(handles.len());
@@ -670,6 +639,11 @@ impl Engine {
     }
 }
 
+/// Check whether a name is safe to use as an index directory.
+///
+/// # Errors
+///
+/// Rejects reserved names, invalid characters and lengths outside 1 to 255 bytes.
 pub fn validate_index_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > 255 {
         return Err(AppError::Invalid("index name length must be 1..255".into()));

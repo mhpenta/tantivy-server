@@ -379,19 +379,48 @@ if let Some(cursor) = page.hits.into_iter().last().and_then(|hit| hit.sort) {
 
 Implicit relevance ordering omits sort keys. `Sort::score()` orders by descending score and emits a key. Choose a unique final key such as `_id` to page through tied hits within a single index. Distributed searches can append tie-breakers. Preserve the entire returned cursor, including missing values and 64-bit integers. Use a scroll when pagination must see a pinned reader across writes.
 
-Use `Query::raw` for a single Elasticsearch clause inside a typed request. Aggregation definitions and collapse options still use Elasticsearch JSON. For example, this search counts every matching genre but returns only history hits.
+### Mappings, groups and aggregations
+
+Use `Mapping` and `FieldMapping` for new indexes. A multi-field reads the same source value through different mappings. A nested object uses dotted paths. `CreateIndexRequest::with_mapping` preserves settings and aliases. You can also supply the original JSON through the request's `mappings` field.
 
 ```rust
-use tantivy_server::engine::{Query, SearchRequest};
+use tantivy_server_engine::{CreateIndexRequest, FieldMapping, Mapping};
 
-let request = SearchRequest::new(Query::raw(serde_json::json!({
-    "query_string": {"query": "title:rust"}
-})))
-.with_post_filter(Query::term("genre", "history"))
-.with_raw_aggregations(serde_json::Map::from_iter([(
-    "genres".to_owned(), serde_json::json!({"terms":{"field":"genre"}}),
-)]));
+let fields = Mapping::new()
+    .field("title", FieldMapping::text().with_subfield("raw", FieldMapping::keyword()))
+    .field("genre", FieldMapping::keyword())
+    .field("year", FieldMapping::long());
+let books = CreateIndexRequest::default().with_mapping(fields);
+engine.create_index("books", books).await?;
 ```
+
+This query counts every matching genre and returns one representative per genre. Each representative has a named page of the two most recent members. A `with_post_filter` clause can further restrict the hits while preserving the aggregation input.
+
+```rust
+use tantivy_server_engine::{
+    aggregation::{BucketOrder, Buckets}, Aggregation, Collapse, IndexSelection,
+    InnerHitsRequest, Query, SearchRequest, Sort,
+};
+
+let request = SearchRequest::new(Query::matches("title", "rust"))
+    .with_aggregation("genres", Aggregation::terms("genre", 10)
+        .with_order(BucketOrder::KeyAsc))
+    .with_collapse(Collapse::new("genre").with_inner_hits(
+        InnerHitsRequest::new("latest").with_size(2).with_sort(Sort::desc("year")),
+    ));
+let page = engine.search(IndexSelection::One("books"), request).await?;
+if let Some(genres) = page.aggregation::<Buckets<&str>>("genres")? {
+    for bucket in genres.buckets {
+        println!("{} {}", bucket.key, bucket.doc_count);
+    }
+}
+```
+
+The [typed API tests](../crates/engine/tests/typed_search.rs) demonstrate nested results, calendar histograms and inner-hit projections. `SearchResponse::aggregation` borrows the named result. A missing name yields `Ok(None)`. An empty average yields a `Metric` with `value: None`. A shape mismatch returns `AppError::AggregationResult` with the name and decoding error. Use `Metric<u64>` for integer counts.
+
+Use `Query::raw` and `Aggregation::raw` for individual Elasticsearch clauses. `with_raw_aggregations` replaces the whole aggregation map, while `with_aggregation` inserts or replaces one name. `with_raw_collapse` and `with_collapse` each replace the previous grouping request.
+
+**Error matching in embedded clients.** Request decoding, oversized pages and conflicting scroll options now have dedicated `AppError` variants (`InvalidJson`, `ResultWindow` and `ScrollConflict`). Use `is_validation_error()` to recognize invalid input, or match individual variants for more detail. Update exhaustive matches to account for the new variants. HTTP error status codes and exception names are unchanged.
 
 ### Targets and results
 
@@ -474,6 +503,7 @@ The HTTP adapter parses bulk framing. `Engine::prepare_bulk` captures one regist
 | `src/logging.rs` | Flat structured JSON / text `tracing` initialization, panic hook, and HTTP log helpers |
 | `crates/engine/src/error.rs` and `error/compat.rs` | Typed `AppError` and optional Elasticsearch error classification |
 | `src/api/error.rs` | Axum responses, internal error redaction and logging extensions |
+| `crates/engine/src/mapping.rs` and `aggregation.rs` | Embedded mapping and aggregation builders and typed result decoding |
 | `crates/engine/src/schema.rs` and `schema/` | Compiled fields, mappings, analyzers, date parsing and document ingestion |
 | `crates/engine/src/schema/document/stream.rs` | Validation and direct indexing of raw bulk sources |
 | `crates/engine/src/writer.rs` | Per-index writer thread, commit deadlines, and reader reloads |
@@ -488,10 +518,10 @@ The HTTP adapter parses bulk framing. `Engine::prepare_bulk` captures one regist
 | `crates/engine/src/highlight.rs` and `highlight/` | Field analysis, match preparation, phrases, passage ranking, boundaries and rendering |
 | `crates/engine/src/wildcard.rs` | Wildcard matching shared by field selection, queries and highlighting |
 | `crates/engine/src/agg.rs` | `terms`, `cardinality`, `range`/`date_range`, calendar histograms, `filter`, keyed `filters`, `significant_text`, `composite` and `top_hits` aggregations |
-| `crates/engine/src/agg/fast_batch.rs` and `fast_batch/cardinality.rs` | Single-pass fast field aggregation and distinct counts across segments |
+| `crates/engine/src/agg/fast_batch.rs` and `fast_batch/` | Single-pass fast field aggregation and distinct counts across segments |
 | `crates/engine/src/lib.rs` | Public engine types, construction, shutdown, and readiness |
 | `crates/engine/src/compat.rs` and `compat/bulk.rs` | Library methods for Elasticsearch JSON and shared bulk response conversions |
-| `crates/engine/src/catalog.rs` | Registry, index lifecycle, atomic publication, and persisted aliases |
+| `crates/engine/src/catalog.rs` and `catalog/aliases.rs` | Registry, index lifecycle, atomic publication, and persisted aliases |
 | `crates/engine/src/catalog/selection.rs` | Name resolution, alias expansion and de-duplication of read targets |
 | `crates/engine/src/routing.rs` and `routing/prepared.rs` | Bulk dispatch, ordered results and server-side preparation |
 | `crates/engine/src/documents.rs` | Document reads and mutations, count, and delete by query |

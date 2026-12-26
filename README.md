@@ -59,18 +59,30 @@ tantivy-server-engine = { path = "../tantivycloud/crates/engine", version = "0.2
 
 Open `tantivy_server_engine::Engine` inside a Tokio runtime. Cloning the handle is cheap. Call `shutdown().await` when the application is finished with all clones. The [adapter test](crates/engine/tests/adapter.rs) shows typed writes, highlighted results and reader-scoped scrolls.
 
-For a mapped `books` index, build a search directly in Rust.
+Create a mapped index once, then build searches directly in Rust. The [typed search tests](crates/engine/tests/typed_search.rs) also show grouping, nested aggregations and error handling.
 
 ```rust
-use tantivy_server_engine::{HighlightRequest, IndexSelection, Query, SearchRequest};
+use tantivy_server_engine::{
+    aggregation::Stats, Aggregation, CreateIndexRequest, FieldMapping, HighlightRequest,
+    IndexSelection, Mapping, Query, SearchRequest,
+};
 
+let fields = Mapping::new()
+    .field("title", FieldMapping::text())
+    .field("year", FieldMapping::long());
+let books = CreateIndexRequest::default().with_mapping(fields);
+engine.create_index("books", books).await?;
+
+// After indexing books and refreshing the reader
 let query = Query::boolean()
     .must(Query::matches("title", "rust"))
     .filter(Query::range("year", 2018..));
 let request = SearchRequest::new(query)
     .with_size(5)
+    .with_aggregation("years", Aggregation::stats("year"))
     .with_highlight(HighlightRequest::new("title"));
 let response = engine.search(IndexSelection::One("books"), request).await?;
+let years: Option<Stats> = response.aggregation("years")?;
 ```
 
 Existing applications can keep the root package, their `tantivy_server::engine` imports and the [Elasticsearch compatibility methods](docs/architecture.md#rust-library-api). Disable the root's default `server` feature to leave out the executable, Axum, TLS and backup jobs.

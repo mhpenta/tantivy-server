@@ -6,6 +6,7 @@ mod fast_batch;
 mod filters;
 mod native;
 mod options;
+pub use options::BucketOrder;
 mod significant;
 mod stored;
 mod terms;

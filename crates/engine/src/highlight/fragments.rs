@@ -112,11 +112,13 @@ fn select_fragments<'a>(
     let mut selected = Vec::with_capacity(limit);
     let mut covered = BTreeSet::new();
     while selected.len() < limit {
-        let (best, _) = candidates
+        let Some((best, _)) = candidates
             .iter()
             .enumerate()
             .max_by(|(_, a), (_, b)| a.priority(b))
-            .expect("more candidates than requested fragments");
+        else {
+            break;
+        };
         let winner = candidates.swap_remove(best);
         if selected.len() + 1 < limit {
             covered.extend(winner.terms.iter().copied());

@@ -31,15 +31,24 @@ fn bucket_filter(field: Field, from: Option<i64>, to: Option<i64>) -> Box<dyn Qu
     Box::new(RangeQuery::new(lower, upper))
 }
 
+/// Calendar unit used to group timestamps in a date histogram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CalendarInterval {
+pub enum CalendarInterval {
+    /// One calendar second.
     Second,
+    /// One calendar minute.
     Minute,
+    /// One calendar hour.
     Hour,
+    /// One calendar day.
     Day,
+    /// One calendar week.
     Week,
+    /// One calendar month.
     Month,
+    /// One calendar quarter.
     Quarter,
+    /// One calendar year.
     Year,
 }
 
@@ -64,6 +73,19 @@ impl FromStr for CalendarInterval {
 }
 
 impl CalendarInterval {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Second => "second",
+            Self::Minute => "minute",
+            Self::Hour => "hour",
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+            Self::Quarter => "quarter",
+            Self::Year => "year",
+        }
+    }
+
     // Tantivy only supports fixed intervals inside a native aggregation.
     pub(super) fn fixed_interval(self) -> &'static str {
         match self {

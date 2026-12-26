@@ -4,9 +4,13 @@ use http::StatusCode;
 /// HTTP and Elasticsearch classification of an application error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ErrorInfo<'a> {
+    /// HTTP response status.
     pub status: StatusCode,
+    /// Elasticsearch exception type.
     pub kind: &'static str,
+    /// Physical index or requested name, when applicable.
     pub index: Option<&'a str>,
+    /// Whether the adapter should withhold implementation details from the client.
     pub internal: bool,
 }
 
@@ -29,9 +33,14 @@ impl<'a> ErrorInfo<'a> {
 }
 
 impl AppError {
+    /// Classify this failure for an Elasticsearch-compatible HTTP response.
     pub fn status_and_type(&self) -> ErrorInfo<'_> {
         match self {
-            AppError::Invalid(_) | AppError::QueryShard(_) => {
+            AppError::Invalid(_)
+            | AppError::InvalidJson(_)
+            | AppError::ResultWindow { .. }
+            | AppError::ScrollConflict(_)
+            | AppError::QueryShard(_) => {
                 ErrorInfo::new(StatusCode::BAD_REQUEST, "parsing_exception")
             }
             AppError::RequestValidation(_) => ErrorInfo::new(
@@ -85,6 +94,7 @@ impl AppError {
                 ErrorInfo::new(StatusCode::PAYLOAD_TOO_LARGE, "content_too_long_exception")
             }
             AppError::IndexShutdown { .. }
+            | AppError::AggregationResult { .. }
             | AppError::InvalidStoredSource { .. }
             | AppError::SpawnWriter(_)
             | AppError::StoredJson(_)
