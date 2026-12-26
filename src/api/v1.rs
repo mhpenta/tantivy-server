@@ -11,12 +11,11 @@ use uuid::Uuid;
 use super::bulk::record_bulk_operations;
 use super::document::{DeleteByQuery, DeleteParams};
 use super::json::{AppJson, DefaultJson, EsQuery, SearchBody};
-use crate::api::SharedState;
-use crate::engine::index::{BulkAction, BulkItemResult, IndexInfo, IndexStatus};
-use crate::engine::writer::RefreshPolicy;
+use super::{ApiResult, SharedState};
 use crate::engine::{
-    BulkRequest, CreateIndexRequest, IndexSelection, SearchHit, SearchRequest, SearchResponse,
-    TotalHits, WriteOutcome, WriteResult,
+    BulkAction, BulkItemResult, BulkRequest, CreateIndexRequest, IndexInfo, IndexSelection,
+    IndexStatus, RefreshPolicy, SearchHit, SearchRequest, SearchResponse, TotalHits, WriteOutcome,
+    WriteResult,
 };
 use crate::error::{AppError, Result};
 
@@ -49,32 +48,32 @@ impl From<IndexInfo> for V1Index {
     }
 }
 
-pub async fn list_indexes(State(state): State<SharedState>) -> Json<Vec<V1Index>> {
+pub(super) async fn list_indexes(State(state): State<SharedState>) -> Json<Vec<V1Index>> {
     let infos = state.engine.list_index_infos().await;
     Json(infos.into_iter().map(V1Index::from).collect())
 }
 
-pub async fn create_index(
+pub(super) async fn create_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
     DefaultJson(req): DefaultJson<CreateIndexRequest>,
-) -> Result<(StatusCode, Json<V1Index>)> {
+) -> ApiResult<(StatusCode, Json<V1Index>)> {
     let info = state.engine.create_index(&index, req).await?;
     Ok((StatusCode::CREATED, Json(info.into())))
 }
 
-pub async fn get_index(
+pub(super) async fn get_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-) -> Result<Json<V1Index>> {
+) -> ApiResult<Json<V1Index>> {
     let info = state.engine.index_info(&index).await?;
     Ok(Json(info.into()))
 }
 
-pub async fn delete_index(
+pub(super) async fn delete_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-) -> Result<StatusCode> {
+) -> ApiResult<StatusCode> {
     state.engine.delete_index(&index).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -97,20 +96,20 @@ impl V1WriteResponse {
     }
 }
 
-pub async fn create_document(
+pub(super) async fn create_document(
     State(state): State<SharedState>,
     Path(index): Path<String>,
     AppJson(source): AppJson<Value>,
-) -> Result<(StatusCode, Json<V1WriteResponse>)> {
+) -> ApiResult<(StatusCode, Json<V1WriteResponse>)> {
     let id = Uuid::new_v4().to_string();
     write_document(state, index, id, source).await
 }
 
-pub async fn put_document(
+pub(super) async fn put_document(
     State(state): State<SharedState>,
     Path((index, id)): Path<(String, String)>,
     AppJson(source): AppJson<Value>,
-) -> Result<(StatusCode, Json<V1WriteResponse>)> {
+) -> ApiResult<(StatusCode, Json<V1WriteResponse>)> {
     write_document(state, index, id, source).await
 }
 
@@ -119,11 +118,9 @@ async fn write_document(
     index: String,
     id: String,
     source: Value,
-) -> Result<(StatusCode, Json<V1WriteResponse>)> {
+) -> ApiResult<(StatusCode, Json<V1WriteResponse>)> {
     if !source.is_object() {
-        return Err(AppError::Invalid(
-            "document body must be a JSON object".into(),
-        ));
+        return Err(AppError::Invalid("document body must be a JSON object".into()).into());
     }
     let write = state
         .engine
@@ -142,14 +139,14 @@ async fn write_document(
     Ok((status, Json(V1WriteResponse::new(index, write))))
 }
 
-pub async fn get_document(
+pub(super) async fn get_document(
     State(state): State<SharedState>,
     Path((index, id)): Path<(String, String)>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let read = state.engine.get_document(&index, id).await?;
     let id = read.id;
     let Some(doc) = read.source else {
-        return Err(AppError::DocumentNotFound(index, id));
+        return Err(AppError::DocumentNotFound(index, id).into());
     };
     let mut response = serde_json::Map::with_capacity(3);
     response.insert("index".into(), Value::String(index));
@@ -166,13 +163,13 @@ pub(super) struct V1UpdateRequest {
     upsert: bool,
 }
 
-pub async fn update_document(
+pub(super) async fn update_document(
     State(state): State<SharedState>,
     Path((index, id)): Path<(String, String)>,
     AppJson(req): AppJson<V1UpdateRequest>,
-) -> Result<Json<V1WriteResponse>> {
+) -> ApiResult<Json<V1WriteResponse>> {
     if !req.doc.is_object() {
-        return Err(AppError::Invalid("doc must be a JSON object".into()));
+        return Err(AppError::Invalid("doc must be a JSON object".into()).into());
     }
     let write = state
         .engine
@@ -190,10 +187,10 @@ pub async fn update_document(
     Ok(Json(V1WriteResponse::new(index, write)))
 }
 
-pub async fn delete_document(
+pub(super) async fn delete_document(
     State(state): State<SharedState>,
     Path((index, id)): Path<(String, String)>,
-) -> Result<Json<V1WriteResponse>> {
+) -> ApiResult<Json<V1WriteResponse>> {
     let write = state
         .engine
         .write_document(&index, BulkAction::Delete { id }, RefreshPolicy::WaitFor)
@@ -204,12 +201,12 @@ pub async fn delete_document(
     Ok(Json(V1WriteResponse::new(index, write)))
 }
 
-pub async fn delete_by_query(
+pub(super) async fn delete_by_query(
     State(state): State<SharedState>,
     Path(index): Path<String>,
     EsQuery(params): EsQuery<DeleteParams>,
     AppJson(req): AppJson<DeleteByQuery>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let started = Instant::now();
     let deleted = req.execute(&state.engine, &index, params).await?.deleted;
     if deleted > 0 {
@@ -218,7 +215,7 @@ pub async fn delete_by_query(
             .record_index_operation(&index, "delete_by_query");
     }
     Ok(Json(json!({
-        "took_ms": started.elapsed().as_millis() as u64,
+        "took_ms": crate::millis(started.elapsed()),
         "deleted": deleted,
         "total": deleted
     })))
@@ -256,9 +253,12 @@ pub(super) struct V1BulkResponse {
     items: Vec<BulkItemResult>,
 }
 
-pub async fn bulk(State(state): State<SharedState>, body: Bytes) -> Result<Json<V1BulkResponse>> {
+pub(super) async fn bulk(
+    State(state): State<SharedState>,
+    body: Bytes,
+) -> ApiResult<Json<V1BulkResponse>> {
     let started = Instant::now();
-    let grouped = crate::blocking(move || parse_bulk(body)).await?;
+    let grouped = crate::blocking(move || parse_bulk(&body)).await?;
     let results = state.engine.bulk(grouped, RefreshPolicy::WaitFor).await?;
     record_bulk_operations(&state.metrics, &results);
     crate::blocking(move || {
@@ -271,16 +271,17 @@ pub async fn bulk(State(state): State<SharedState>, body: Bytes) -> Result<Json<
         }
 
         Ok(Json(V1BulkResponse {
-            took_ms: started.elapsed().as_millis() as u64,
+            took_ms: crate::millis(started.elapsed()),
             errors,
             items,
         }))
     })
     .await
+    .map_err(Into::into)
 }
 
-fn parse_bulk(body: Bytes) -> Result<BulkRequest> {
-    let req: V1BulkRequest = serde_json::from_slice(&body).map_err(AppError::invalid_json)?;
+fn parse_bulk(body: &[u8]) -> Result<BulkRequest> {
+    let req: V1BulkRequest = serde_json::from_slice(body).map_err(AppError::invalid_json)?;
     let mut grouped = BulkRequest::default();
     for (i, op) in req.operations.into_iter().enumerate() {
         if op.index.trim().is_empty() {
@@ -402,10 +403,10 @@ impl From<SearchResponse> for V1SearchResponse {
     }
 }
 
-pub async fn search(
+pub(super) async fn search(
     State(state): State<SharedState>,
     DefaultJson(req): DefaultJson<V1Search>,
-) -> Result<Json<V1SearchResponse>> {
+) -> ApiResult<Json<V1SearchResponse>> {
     let request = SearchRequest::from_body(Value::Object(req.body.0))?;
     let selection = req
         .indexes

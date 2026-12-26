@@ -2189,10 +2189,9 @@ dependencies = [
 
 [[package]]
 name = "tantivy-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
- "bytes",
  "chrono",
  "clap",
  "futures-util",
@@ -2209,6 +2208,7 @@ dependencies = [
  "sha2",
  "subtle",
  "tantivy",
+ "tantivy-server-engine",
  "tempfile",
  "thiserror",
  "tikv-jemallocator",
@@ -2219,6 +2219,25 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "tantivy-server-engine"
+version = "0.2.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "futures-util",
+ "http",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tantivy",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
  "tz-rs",
  "tzdb",
  "unicode-segmentation",

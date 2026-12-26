@@ -4,13 +4,12 @@ use axum::response::IntoResponse;
 use axum::Json;
 use serde_json::{json, Map, Value};
 
-use crate::api::{index_selection, split_index_names, SharedState};
-use crate::engine::index::IndexStatus;
-use crate::error::Result;
+use super::{index_selection, split_index_names, ApiResult, SharedState};
+use crate::engine::IndexStatus;
 
 const BUILD_HASH: &str = env!("TANTIVY_SERVER_GIT_REVISION");
 
-pub async fn root(State(state): State<SharedState>) -> Json<Value> {
+pub(super) async fn root(State(state): State<SharedState>) -> Json<Value> {
     Json(json!({
         "name": "tantivy-server",
         "cluster_name": "tantivy-server",
@@ -25,15 +24,15 @@ pub async fn root(State(state): State<SharedState>) -> Json<Value> {
     }))
 }
 
-pub async fn head_root() -> StatusCode {
+pub(super) async fn head_root() -> StatusCode {
     StatusCode::OK
 }
 
-pub async fn live() -> Json<Value> {
+pub(super) async fn live() -> Json<Value> {
     Json(json!({ "status": "alive" }))
 }
 
-pub async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
+pub(super) async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
     let infos = state.engine.list_index_infos().await;
     let active_scrolls = state.engine.active_scroll_count();
     let out = state.metrics.render_prometheus(&infos, active_scrolls);
@@ -47,7 +46,7 @@ pub async fn metrics(State(state): State<SharedState>) -> impl IntoResponse {
     )
 }
 
-pub async fn health(State(state): State<SharedState>) -> impl IntoResponse {
+pub(super) async fn health(State(state): State<SharedState>) -> impl IntoResponse {
     let report = state.engine.health().await;
     let status = if report.ready {
         StatusCode::OK
@@ -57,7 +56,7 @@ pub async fn health(State(state): State<SharedState>) -> impl IntoResponse {
     (status, Json(report))
 }
 
-pub async fn cluster_health(State(state): State<SharedState>) -> Json<Value> {
+pub(super) async fn cluster_health(State(state): State<SharedState>) -> Json<Value> {
     let report = state.engine.health().await;
     Json(json!({
         "cluster_name": "tantivy-server",
@@ -73,10 +72,10 @@ pub async fn cluster_health(State(state): State<SharedState>) -> Json<Value> {
     }))
 }
 
-pub async fn cluster_health_index(
+pub(super) async fn cluster_health_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let names = split_index_names(&index)?;
     let resolved = state
         .engine
@@ -93,7 +92,7 @@ pub async fn cluster_health_index(
     })))
 }
 
-pub async fn nodes(State(state): State<SharedState>) -> Json<Value> {
+pub(super) async fn nodes(State(state): State<SharedState>) -> Json<Value> {
     Json(json!({
         "_nodes": { "total": 1, "successful": 1, "failed": 0 },
         "cluster_name": "tantivy-server",
@@ -107,7 +106,7 @@ pub async fn nodes(State(state): State<SharedState>) -> Json<Value> {
     }))
 }
 
-pub async fn cat_indices(State(state): State<SharedState>) -> Json<Value> {
+pub(super) async fn cat_indices(State(state): State<SharedState>) -> Json<Value> {
     let infos = state.engine.list_index_infos().await;
     let rows: Vec<Value> = infos
         .into_iter()
@@ -127,21 +126,21 @@ pub async fn cat_indices(State(state): State<SharedState>) -> Json<Value> {
     Json(Value::Array(rows))
 }
 
-pub async fn stats_all(State(state): State<SharedState>) -> Json<Value> {
+pub(super) async fn stats_all(State(state): State<SharedState>) -> Json<Value> {
     let infos = state.engine.list_index_infos().await;
     Json(format_stats(infos))
 }
 
-pub async fn stats_index(
+pub(super) async fn stats_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let names = split_index_names(&index)?;
     let infos = state.engine.index_infos(index_selection(&names)).await?;
     Ok(Json(format_stats(infos)))
 }
 
-fn format_stats(infos: Vec<crate::engine::index::IndexInfo>) -> Value {
+fn format_stats(infos: Vec<crate::engine::IndexInfo>) -> Value {
     let mut total_docs = 0u64;
     let mut total_deleted = 0u64;
     let mut total_segments = 0usize;

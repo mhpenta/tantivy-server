@@ -22,6 +22,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      # Separate invocations prevent the server from enabling features in either embedded build.
+      - name: Test the standalone engine and embedded facade
+        run: |
+          for package in tantivy-server-engine tantivy-server; do
+            cargo clippy --locked -p "$package" --no-default-features --all-targets -- -D warnings
+            cargo test --locked -p "$package" --no-default-features
+          done
+      - name: Check adapter support without Elasticsearch HTTP types
+        run: cargo test --locked -p tantivy-server-engine --no-default-features --features server-support --test adapter
+      - name: Check embedded dependencies
+        run: |
+          check_tree() {
+            local forbidden="$1"
+            shift
+            deps=$(cargo tree --locked --no-default-features --edges normal --prefix none "$@")
+            if grep -E "^($forbidden) " <<< "$deps"; then
+              echo "Unexpected server dependencies in $*"
+              exit 1
+            fi
+          }
+          server='axum|clap|hyper|rustls|rustls-acme|serde-saphyr|tokio-rustls|tower-http|tracing-subscriber'
+          check_tree "$server" -p tantivy-server
+          check_tree "$server|http" -p tantivy-server-engine
+          check_tree "$server|http" -p tantivy-server-engine --features server-support

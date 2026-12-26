@@ -3,8 +3,8 @@ use tantivy_server::{
     config::{DataConfig, WriterConfig},
     engine::{
         AliasOp, BulkAction, CreateIndexRequest, Engine, FlushPolicy, ForceMergeOptions,
-        IndexSelection, RefreshPolicy, ScrollSelection, SearchRequest, SourceFilter, TotalHits,
-        TrackTotalHits, WriteOutcome,
+        IndexSelection, Query, RefreshPolicy, ScrollSelection, SearchRequest, SourceFilter,
+        TotalHits, TrackTotalHits, WriteOutcome,
     },
     error::{AppError, Result},
 };
@@ -52,10 +52,7 @@ async fn fixture() -> (TempDir, Engine) {
 async fn typed_and_json_search_reject_zero_timeouts_before_resolution() -> Result<()> {
     let dir = TempDir::new()?;
     let engine = open_engine(&dir);
-    let request = SearchRequest {
-        timeout: Some(std::time::Duration::ZERO),
-        ..Default::default()
-    };
+    let request = SearchRequest::default().with_timeout(std::time::Duration::ZERO);
     let error = engine
         .search(IndexSelection::All, request)
         .await
@@ -114,9 +111,11 @@ async fn phrase_prefix_expansion_is_shared_by_search_count_and_delete() -> Resul
             assert_eq!(hits.len(), 1, "{name}");
             assert_eq!(hits[0]["_id"], "apple");
         }
-        assert_eq!(index.count(Some(query.clone())).await?, 1);
+        assert_eq!(index.count(Some(Query::raw(query.clone()))).await?, 1);
         assert_eq!(
-            index.delete_by_query(query, RefreshPolicy::WaitFor).await?,
+            index
+                .delete_by_query(Query::raw(query), RefreshPolicy::WaitFor)
+                .await?,
             1
         );
         assert!(index.get_document("apple").await?.is_none());
@@ -138,7 +137,7 @@ async fn owned_queries_work_across_indexes_and_for_targeted_deletes() -> Result<
             .put_document("keep", json!({"a":2}), RefreshPolicy::WaitFor)
             .await?;
     }
-    let query = || json!({"term":{"a":1}});
+    let query = || Query::term("a", 1);
     let both = engine.count(IndexSelection::All, Some(query())).await?;
     assert_eq!(both.count, 2);
     assert_eq!(both.targets, 2);
@@ -272,10 +271,10 @@ async fn typed_search_defaults_match_an_empty_body() -> Result<()> {
         SearchRequest::default(),
         SearchRequest::from_body(json!({}))?,
     ] {
-        assert_eq!(request.size, 10);
-        assert_eq!(request.from, 0);
-        assert_eq!(request.track_total_hits, TrackTotalHits::Enabled(true));
-        assert!(matches!(request.source_filter, SourceFilter::All));
+        assert_eq!(request.size(), 10);
+        assert_eq!(request.offset(), 0);
+        assert_eq!(request.track_total_hits(), TrackTotalHits::Enabled(true));
+        assert!(matches!(request.source_filter(), SourceFilter::All));
         let response = engine
             .search(IndexSelection::Names(&names), request)
             .await?;
@@ -595,10 +594,7 @@ async fn clear_scroll_distinguishes_selected_ids_from_all() -> Result<()> {
     let (_dir, engine) = fixture().await;
     let mut ids = Vec::new();
     for _ in 0..2 {
-        let request = SearchRequest {
-            scroll_ttl: Some(std::time::Duration::from_secs(60)),
-            ..Default::default()
-        };
+        let request = SearchRequest::default().with_scroll(std::time::Duration::from_secs(60));
         let page = engine.search(IndexSelection::One("one"), request).await?;
         ids.push(page.scroll_id.unwrap());
     }
@@ -828,7 +824,7 @@ async fn buffered_query_deletes_respect_writer_order() {
         .await
         .is_err());
     assert_eq!(
-        idx.delete_by_query(json!({"term":{"a":1}}), Buffered)
+        idx.delete_by_query(Query::term("a", 1), Buffered)
             .await
             .unwrap(),
         1
@@ -868,7 +864,12 @@ async fn scored_deletes_see_pending_writes_and_preserve_later_replacements() {
     let query = json!({"function_score":{
         "field_value_factor":{"field":"a"}, "boost_mode":"replace", "min_score":2
     }});
-    assert_eq!(idx.delete_by_query(query, Buffered).await.unwrap(), 1);
+    assert_eq!(
+        idx.delete_by_query(Query::raw(query), Buffered)
+            .await
+            .unwrap(),
+        1
+    );
     assert_eq!(
         idx.create_document("replace", json!({"a":5}), WaitFor)
             .await
@@ -1192,4 +1193,40 @@ async fn cursor_uses_the_insertion_point_when_an_id_is_absent_from_a_segment() {
         .await;
     assert!(matches!(old, Err(AppError::Invalid(_))));
     e.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_is_terminal_across_clones_and_does_not_persist_a_close() -> Result<()> {
+    let (dir, engine) = fixture().await;
+    let other = engine.clone();
+    let handle = other.get_index("one").await?;
+    other.close_index("two").await?;
+    engine.shutdown().await?;
+    other.shutdown().await?;
+    assert!(!other.health().await.ready);
+    assert!(matches!(
+        other.create_index("late", Default::default()).await,
+        Err(AppError::EngineShutdown)
+    ));
+    for name in ["one", "two"] {
+        assert!(matches!(
+            other.open_index(name).await,
+            Err(AppError::EngineShutdown)
+        ));
+    }
+    assert!(matches!(
+        handle.flush().await,
+        Err(AppError::EngineShutdown)
+    ));
+    assert!(matches!(
+        other
+            .search(IndexSelection::All, SearchRequest::default())
+            .await,
+        Err(AppError::EngineShutdown)
+    ));
+    let reopened = open_engine(&dir);
+    assert!(reopened.get_index("one").await?.is_open().await);
+    assert!(!reopened.get_index("two").await?.is_open().await);
+    assert!(!reopened.index_exists(IndexSelection::One("late")).await);
+    reopened.shutdown().await
 }

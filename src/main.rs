@@ -1,6 +1,6 @@
 mod tls;
 
-use std::net::SocketAddr;
+use std::net::{AddrParseError, IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -59,10 +59,17 @@ async fn main() -> ExitCode {
     }
 }
 
+fn listen_address(host: &str, port: u16) -> std::result::Result<SocketAddr, AddrParseError> {
+    // Keep bracketed IPv6, including numeric scope IDs, working for existing configs.
+    if host.starts_with('[') {
+        return format!("{host}:{port}").parse();
+    }
+    Ok(SocketAddr::new(host.parse::<IpAddr>()?, port))
+}
+
 async fn run(cfg: Config) -> Result<()> {
     // Validate and bind before starting writers or scheduling any backups.
-    let addr: SocketAddr = format!("{}:{}", cfg.server.host, cfg.server.port)
-        .parse()
+    let addr = listen_address(&cfg.server.host, cfg.server.port)
         .map_err(|e| AppError::Invalid(format!("invalid listen address: {e}")))?;
     let listener = TcpListener::bind(addr)
         .await
@@ -70,8 +77,8 @@ async fn run(cfg: Config) -> Result<()> {
     let tls = tls::Tls::prepare(&cfg.tls)
         .await
         .map_err(|e| AppError::Invalid(format!("TLS configuration failed: {e}")))?;
-    let engine = Arc::new(Engine::open(cfg.data.clone(), cfg.writer.clone())?);
-    let result = serve(cfg, listener, tls, Arc::clone(&engine)).await;
+    let engine = Engine::open(cfg.data.clone(), cfg.writer.clone())?;
+    let result = serve(cfg, listener, tls, engine.clone()).await;
     tracing::info!("shutting down search engine...");
     let result = result.and(engine.shutdown().await);
     if result.is_ok() {
@@ -84,7 +91,7 @@ async fn serve(
     cfg: Config,
     listener: TcpListener,
     tls: Option<tls::Tls>,
-    engine: Arc<Engine>,
+    engine: Engine,
 ) -> Result<()> {
     let addr = listener.local_addr()?;
     if matches!(cfg.tls, TlsConfig::Acme { .. }) && addr.port() != 443 {
@@ -96,7 +103,7 @@ async fn serve(
     // Configuring a path-style S3 profile may invoke the AWS CLI.
     let snapshots = {
         let backup = cfg.backup.clone();
-        let engine = Arc::clone(&engine);
+        let engine = engine.clone();
         let metrics = Arc::clone(&metrics);
         tokio::task::spawn_blocking(move || BackupManager::from_config(backup, engine, metrics))
             .await??
@@ -167,4 +174,24 @@ fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
             tracing::error!("shutdown signal stream closed");
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listen_address_accepts_ip_literals_and_preserves_ipv6_scopes() {
+        for (host, expected) in [
+            ("127.0.0.1", "127.0.0.1:9200"),
+            ("::1", "[::1]:9200"),
+            ("[::1]", "[::1]:9200"),
+            ("[fe80::1%3]", "[fe80::1%3]:9200"),
+        ] {
+            assert_eq!(listen_address(host, 9200).unwrap().to_string(), expected);
+        }
+        for host in ["[::1", "127.0.0.1:42", "localhost"] {
+            assert!(listen_address(host, 9200).is_err());
+        }
+    }
 }

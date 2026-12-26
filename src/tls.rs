@@ -25,14 +25,14 @@ use tantivy_server::config::TlsConfig;
 
 type CurrentConfig = Arc<RwLock<Arc<ServerConfig>>>;
 
-pub struct Tls {
+pub(super) struct Tls {
     https: CurrentConfig,
     challenge: Option<Arc<ServerConfig>>,
     maintenance: BoxFuture<'static, ()>,
 }
 
 impl Tls {
-    pub async fn prepare(cfg: &TlsConfig) -> io::Result<Option<Self>> {
+    pub(super) async fn prepare(cfg: &TlsConfig) -> io::Result<Option<Self>> {
         match cfg {
             TlsConfig::Off => Ok(None),
             TlsConfig::Manual {
@@ -44,7 +44,7 @@ impl Tls {
                 let interval = Duration::from_secs(*reload_interval_secs);
                 let (initial, mut digest) = read_pair(&cert_path, &key_path).await?;
                 let https = Arc::new(RwLock::new(initial));
-                let current = https.clone();
+                let current = Arc::clone(&https);
                 let maintenance = Box::pin(async move {
                     loop {
                         sleep(interval).await;
@@ -104,7 +104,7 @@ impl Tls {
         }
     }
 
-    pub async fn serve(
+    pub(super) async fn serve(
         self,
         tcp: TcpListener,
         router: Router,

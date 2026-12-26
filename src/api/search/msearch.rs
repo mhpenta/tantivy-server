@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::{merge_search_body, EsSearchResponse};
 use crate::api::{
     json::{EsQuery, QueryValue},
-    SharedState,
+    ApiResult, SharedState,
 };
 use crate::engine::IndexSelection;
 use crate::error::{AppError, Result};
@@ -33,17 +33,21 @@ pub(in crate::api) async fn all(
     State(state): State<SharedState>,
     EsQuery(params): EsQuery<Params>,
     body: Bytes,
-) -> Result<Response> {
-    batch(state, IndexSelection::All, params, body).await
+) -> ApiResult<Response> {
+    batch(state, IndexSelection::All, params, body)
+        .await
+        .map_err(Into::into)
 }
 pub(in crate::api) async fn indexed(
     State(state): State<SharedState>,
     Path(index): Path<String>,
     EsQuery(params): EsQuery<Params>,
     body: Bytes,
-) -> Result<Response> {
+) -> ApiResult<Response> {
     let names = targets(&Value::String(index))?;
-    batch(state, crate::api::index_selection(&names), params, body).await
+    batch(state, crate::api::index_selection(&names), params, body)
+        .await
+        .map_err(Into::into)
 }
 
 fn targets(value: &Value) -> Result<Vec<String>> {
@@ -189,7 +193,7 @@ async fn batch(
         first = false;
         match result {
             Ok(success) => serde_json::to_writer(&mut out, &success),
-            Err(err) => serde_json::to_writer(&mut out, &err.es_body()),
+            Err(err) => serde_json::to_writer(&mut out, &crate::api::error::es_body(&err)),
         }
         .map_err(|err| {
             if err.is_io() {

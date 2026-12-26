@@ -11,14 +11,15 @@ use uuid::Uuid;
 
 use super::bulk::{parse_bulk_prepared, record_bulk_operations, EsBulkItems, EsBulkResponse};
 use super::json::{EsJson, EsQuery, QueryValue};
-use crate::api::SharedState;
-use crate::engine::writer::RefreshPolicy;
-use crate::engine::{index::BulkAction, DeleteByQueryResult, Engine, WriteOutcome, WriteResult};
+use super::{ApiResult, SharedState};
+use crate::engine::{
+    BulkAction, DeleteByQueryResult, Engine, Query, RefreshPolicy, WriteOutcome, WriteResult,
+};
 use crate::error::{AppError, Result};
 
 #[derive(Debug, Deserialize, Default)]
-pub struct RefreshQuery {
-    pub refresh: Option<String>,
+pub(super) struct RefreshQuery {
+    refresh: Option<String>,
 }
 
 impl RefreshQuery {
@@ -56,12 +57,12 @@ fn created_response(write: WriteResult) -> (StatusCode, Json<EsWriteResponse>) {
     (StatusCode::CREATED, Json(response))
 }
 
-pub async fn create_auto_id(
+pub(super) async fn create_auto_id(
     State(state): State<SharedState>,
     Path(index): Path<String>,
     EsQuery(q): EsQuery<RefreshQuery>,
     Json(source): Json<Value>,
-) -> Result<(StatusCode, Json<EsWriteResponse>)> {
+) -> ApiResult<(StatusCode, Json<EsWriteResponse>)> {
     let id = Uuid::new_v4().to_string();
     let refresh = q.policy()?;
     let write = state
@@ -72,12 +73,12 @@ pub async fn create_auto_id(
     Ok(created_response(write))
 }
 
-pub async fn put_document(
+pub(super) async fn put_document(
     State(state): State<SharedState>,
     Path((index, id)): Path<(String, String)>,
     EsQuery(q): EsQuery<RefreshQuery>,
     Json(source): Json<Value>,
-) -> Result<(StatusCode, Json<EsWriteResponse>)> {
+) -> ApiResult<(StatusCode, Json<EsWriteResponse>)> {
     let refresh = q.policy()?;
     let write = state
         .engine
@@ -92,12 +93,12 @@ pub async fn put_document(
     Ok((status, Json(write.into())))
 }
 
-pub async fn create_document(
+pub(super) async fn create_document(
     State(state): State<SharedState>,
     Path((index, id)): Path<(String, String)>,
     EsQuery(q): EsQuery<RefreshQuery>,
     Json(source): Json<Value>,
-) -> Result<(StatusCode, Json<EsWriteResponse>)> {
+) -> ApiResult<(StatusCode, Json<EsWriteResponse>)> {
     let refresh = q.policy()?;
     let write = state
         .engine
@@ -107,10 +108,10 @@ pub async fn create_document(
     Ok(created_response(write))
 }
 
-pub async fn get_document(
+pub(super) async fn get_document(
     State(state): State<SharedState>,
     Path((index, id)): Path<(String, String)>,
-) -> Result<(StatusCode, Json<Value>)> {
+) -> ApiResult<(StatusCode, Json<Value>)> {
     let read = state.engine.get_document(&index, id).await?;
     let source = read.source;
     let mut response = Map::with_capacity(4);
@@ -126,11 +127,11 @@ pub async fn get_document(
     Ok((status, Json(Value::Object(response))))
 }
 
-pub async fn delete_document(
+pub(super) async fn delete_document(
     State(state): State<SharedState>,
     Path((index, id)): Path<(String, String)>,
     EsQuery(q): EsQuery<RefreshQuery>,
-) -> Result<(StatusCode, Json<EsWriteResponse>)> {
+) -> ApiResult<(StatusCode, Json<EsWriteResponse>)> {
     let refresh = q.policy()?;
     let write = state
         .engine
@@ -152,12 +153,12 @@ pub(super) struct UpdateRequest {
     pub(super) doc_as_upsert: bool,
 }
 
-pub async fn update_document(
+pub(super) async fn update_document(
     State(state): State<SharedState>,
     Path((index, id)): Path<(String, String)>,
     EsQuery(q): EsQuery<RefreshQuery>,
     EsJson(body): EsJson<UpdateRequest>,
-) -> Result<Json<EsWriteResponse>> {
+) -> ApiResult<Json<EsWriteResponse>> {
     let refresh = q.policy()?;
     let write = state
         .engine
@@ -175,20 +176,20 @@ pub async fn update_document(
     Ok(Json(write.into()))
 }
 
-pub async fn bulk_all(
+pub(super) async fn bulk_all(
     State(state): State<SharedState>,
     EsQuery(q): EsQuery<RefreshQuery>,
     body: Bytes,
-) -> Result<Json<EsBulkResponse>> {
+) -> ApiResult<Json<EsBulkResponse>> {
     execute_bulk(state, None, q.policy()?, body).await
 }
 
-pub async fn bulk_index(
+pub(super) async fn bulk_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
     EsQuery(q): EsQuery<RefreshQuery>,
     body: Bytes,
-) -> Result<Json<EsBulkResponse>> {
+) -> ApiResult<Json<EsBulkResponse>> {
     execute_bulk(state, Some(index), q.policy()?, body).await
 }
 
@@ -197,15 +198,17 @@ async fn execute_bulk(
     default_index: Option<String>,
     refresh: RefreshPolicy,
     body: Bytes,
-) -> Result<Json<EsBulkResponse>> {
+) -> ApiResult<Json<EsBulkResponse>> {
     let started = Instant::now();
-    let resolver = state.engine.bulk_resolver().await;
-    let plan = crate::blocking(move || parse_bulk_prepared(body, default_index, resolver)).await?;
-    let results = state.engine.execute_prepared_bulk(plan, refresh).await?;
+    let builder = state.engine.prepare_bulk().await;
+    let plan =
+        crate::blocking(move || parse_bulk_prepared(&body, default_index.as_deref(), builder))
+            .await?;
+    let results = plan.execute(refresh).await?;
     record_bulk_operations(&state.metrics, &results);
     let errors = results.iter().any(|item| item.outcome.is_err());
     Ok(Json(EsBulkResponse {
-        took: started.elapsed().as_millis() as u64,
+        took: crate::millis(started.elapsed()),
         errors,
         items: EsBulkItems(results),
     }))
@@ -251,7 +254,7 @@ impl DeleteByQuery {
         engine
             .delete_by_query_with_limit(
                 index,
-                self.query.0,
+                Query::raw(self.query.0),
                 params.max_docs.or(self.max_docs),
                 refresh,
             )
@@ -259,12 +262,12 @@ impl DeleteByQuery {
     }
 }
 
-pub async fn delete_by_query(
+pub(super) async fn delete_by_query(
     State(state): State<SharedState>,
     Path(index): Path<String>,
     EsQuery(params): EsQuery<DeleteParams>,
     EsJson(body): EsJson<DeleteByQuery>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let started = Instant::now();
     let write = body.execute(&state.engine, &index, params).await?;
     let deleted = write.deleted;
@@ -274,7 +277,7 @@ pub async fn delete_by_query(
             .record_index_operation(&write.index, "delete_by_query");
     }
     Ok(Json(json!({
-        "took": started.elapsed().as_millis() as u64,
+        "took": crate::millis(started.elapsed()),
         "timed_out": false,
         "total": deleted,
         "deleted": deleted,

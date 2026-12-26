@@ -4,7 +4,7 @@ use axum::Json;
 use serde::Serialize;
 
 use super::json::DefaultJson;
-use crate::api::SharedState;
+use super::{ApiResult, SharedState};
 use crate::backup::{RestoreRequest, SnapshotRequest, SnapshotStatus, SnapshotSummary};
 use crate::error::{AppError, Result};
 
@@ -28,17 +28,19 @@ pub(super) struct Accepted {
     status_url: Option<String>,
 }
 
-pub async fn list_snapshots(State(state): State<SharedState>) -> Result<Json<SnapshotList>> {
+pub(super) async fn list_snapshots(
+    State(state): State<SharedState>,
+) -> ApiResult<Json<SnapshotList>> {
     let mgr = require_snapshots(&state)?;
     let snapshots = mgr.list_snapshots().await?;
     Ok(Json(SnapshotList { snapshots }))
 }
 
-pub async fn create_snapshot(
+pub(super) async fn create_snapshot(
     State(state): State<SharedState>,
     Path(name): Path<String>,
     DefaultJson(req): DefaultJson<SnapshotRequest>,
-) -> Result<(StatusCode, Json<Accepted>)> {
+) -> ApiResult<(StatusCode, Json<Accepted>)> {
     let mgr = require_snapshots(&state)?;
     mgr.start_snapshot(&name, req).await?;
     let escaped = percent_encoding::utf8_percent_encode(&name, percent_encoding::NON_ALPHANUMERIC)
@@ -53,20 +55,20 @@ pub async fn create_snapshot(
     ))
 }
 
-pub async fn snapshot_status(
+pub(super) async fn snapshot_status(
     State(state): State<SharedState>,
     Path(name): Path<String>,
-) -> Result<Json<SnapshotStatus>> {
+) -> ApiResult<Json<SnapshotStatus>> {
     let mgr = require_snapshots(&state)?;
     let status = mgr.snapshot_status(&name).await?;
     Ok(Json(status))
 }
 
-pub async fn restore_snapshot(
+pub(super) async fn restore_snapshot(
     State(state): State<SharedState>,
     Path(name): Path<String>,
     DefaultJson(req): DefaultJson<RestoreRequest>,
-) -> Result<Json<Accepted>> {
+) -> ApiResult<Json<Accepted>> {
     let mgr = require_snapshots(&state)?;
     mgr.restore_snapshot(&name, req).await?;
     Ok(Json(Accepted {

@@ -4,7 +4,7 @@
 
 ## API compatibility and limits
 
-The server supports a subset of the Elasticsearch v8 API. It sends the `X-Elastic-Product: Elasticsearch` response header and maps application errors to Elasticsearch-style JSON. The [router](../src/api/mod.rs) defines the available methods and paths. The [HTTP integration tests](../tests/es_compat/) show example requests and expected responses by feature.
+The server supports a subset of the Elasticsearch v8 API. It sends the `X-Elastic-Product: Elasticsearch` response header and maps application errors to Elasticsearch-style JSON. The [router](../src/api/routes.rs) defines the available methods and paths. The [HTTP integration tests](../tests/es_compat/) show example requests and expected responses by feature.
 
 | Area | Current behavior |
 |---|---|
@@ -305,30 +305,95 @@ The index format is unchanged. Keyword checks work on existing segments. Older d
 
 ### Highlight selection
 
-Highlight selection is independent of BM25 document scoring. Each field defaults to at most five fragments per hit. A field's `number_of_fragments` overrides the request setting. The server clamps explicit limits to 1–20.
+Highlight selection is independent of BM25 document scoring. Each field defaults to at most five fragments per hit. A field's `number_of_fragments` overrides the request setting. JSON and typed Rust requests both clamp fragment counts to 1–20 and fragment sizes to 1–4,000.
+
+Highlighting uses the mapped field's analyzer and the byte offsets of the original source. English stems retain their original spelling in the result. Phrase matching respects the positions of removed stop words and the extra position between indexed text values. Multi-fields read their parent's source path. Dotted keys and arrays of objects follow the same path rules as stored-source extraction.
+
+The highlighter collects text up to `max_analyzed_offset` bytes per field, stopping at a UTF-8 character boundary. Keyword arrays are matched one value at a time. A field-level `encoder` overrides the request default. The HTML encoder escapes the source text while keeping the configured highlight tags intact.
 
 Each candidate passage is scored on the matches it displays, including matches shared with an overlapping passage. For a text field with multiple literal terms or phrases, each distinct matched word earns `1 / (1 + doc_freq)^RARITY_EXPONENT`. The highlighter looks up document frequencies in the same index snapshot used for the search. A single term, a single phrase, or a field with prefix or wildcard patterns skips rarity weighting.
 
 The first selection favors higher total weight, then more complete exact phrases, more matching tokens and earlier position. Subsequent selections prioritize the weight of words still missing from the chosen excerpts. Different expansions of one prefix or wildcard count as one query pattern. When new coverage ties, a passage that avoids repeating an already highlighted occurrence wins before the original ranking rules apply. The server returns the selections in reading order.
 
-The Rust constant `RARITY_EXPONENT` in `src/engine/highlight.rs` defaults to `1.0`. Setting it to `0.5` softens the preference for rare words. At `0.0`, each distinct matched word carries equal weight.
+The Rust constant `RARITY_EXPONENT` in `crates/engine/src/highlight/matcher.rs` defaults to `1.0`. Setting it to `0.5` softens the preference for rare words. At `0.0`, each distinct matched word carries equal weight.
 
 ## Rust library API
 
-Import the engine and its request and result types from `tantivy_server::engine`. Use `Engine::search` for typed results or `Engine::search_es` for Elasticsearch JSON. The query compiler, schema, raw Tantivy handles, metadata and writer thread are internal.
+The [workspace](../Cargo.toml) contains two packages. The server depends on the [engine](../crates/engine/Cargo.toml). Both share the lockfile, minimum Rust version, lints and release profile.
 
-`SearchRequest::default()` matches an empty search body. It starts at offset zero, returns up to ten hits, tracks exact totals, and includes the full source. Use struct update syntax to override individual settings. Leave `timeout` as `None` for no search deadline. Both Rust and JSON requests reject a zero timeout.
+| Consumer | Dependency | Import path |
+| --- | --- | --- |
+| New application or adapter | `tantivy-server-engine` with its empty default feature set | `tantivy_server_engine::{Engine, DataConfig, WriterConfig, AppError}` |
+| Existing embedded client | `tantivy-server` with `default-features = false` | `tantivy_server::{engine::Engine, config::{DataConfig, WriterConfig}, error::AppError}` |
+| HTTP service | `tantivy-server` with the default `server` feature | `tantivy_server::api::{AppState, build_router}` |
+
+Both library paths expose the same types. `Engine::search` returns a typed page. `Engine::search_es` and `SearchRequest::from_body` also work in the standalone engine. Use `Engine::bulk` or `ManagedIndex::bulk_items` for typed item outcomes. The root enables the engine's `es-compat` feature for flat `BulkItemResult` values, `ManagedIndex::bulk`, `Engine::bulk_multi` and `AppError::status_and_type`. This adds the `http` status type to embedded builds through the root.
+
+The root's `server` feature enables Axum, TLS, configuration, authentication, logging, metrics and backup jobs. It also enables `server-support` in the engine for diagnostics, bulk preparation and batch restore. Other adapters can enable `server-support` independently of `es-compat` and use these operations without HTTP dependencies. Axum handlers can return `tantivy_server::api::ApiResult<T>` and use `?` on engine results. The server's `ApiError` implements `IntoResponse` and redacts internal details in release builds. Custom handlers that previously called `into_response()` directly on an `AppError` should wrap it in `ApiError` first.
+
+### Adding an adapter
+
+Depend on the engine directly and translate incoming requests into `Query` and `SearchRequest` values. The [example consumer](../crates/engine/tests/adapter.rs) projects highlighted hits into its own result format. An adapter owns authentication, framing, error responses and timeouts for its transport. Keep the query compiler, schema, raw Tantivy handles, metadata and writer threads inside the engine.
+
+An `Engine` clone shares its catalog, data configuration and scrolls. Trusted callers can use `search`, `scroll_page` and `clear_scroll`. For a multi-user adapter, derive an opaque `ScrollAccess::Reader` identity from the authenticated caller. Pass it to `search_as`, `scroll_page_as` and `clear_scroll_as` so the engine checks ownership. The HTTP service passes clones of the engine to `AppState` and `BackupManager::from_config`.
+
+### Migrating embedded searches to 0.2
+
+The Rust search API changed in 0.2. The HTTP request format and persisted indexes are unchanged. Rebuild the embedding application against the new library. No reindex is needed for this change.
+
+| 0.1 | 0.2 |
+|---|---|
+| Imports through the hidden `engine::index` or `engine::writer` modules | Import the same types directly from `tantivy_server::engine`, including `ManagedIndex`, `BulkAction` and `RefreshPolicy` |
+| `SearchRequest { query: Some(value), ..Default::default() }` | `SearchRequest::new(Query::raw(value))` or use a typed clause |
+| `request.size = 5`, `request.from = 10` | `request.with_size(5).with_offset(10)` |
+| JSON `sort` array | Chain `with_sort` once per key in priority order |
+| Cursor converted to JSON values | Pass the entire `Vec<SortValue>` from the last hit to `with_search_after` |
+| `count` and `delete_by_query` accepting a JSON clause | Pass a `Query`, using `Some(query)` for a filtered count |
+| `SearchRequest::from_body` and `Engine::search_es` | Keep using them for Elasticsearch request bodies |
+
+`SearchRequest::default()` starts at offset zero, returns up to ten hits, tracks exact totals and includes the full source. Use `SearchRequest::new(query)` to apply those defaults to a query. Each builder takes ownership of the request. Omitting `with_timeout` leaves the search without a deadline. Both Rust and JSON requests reject a zero timeout.
 
 ```rust
-use tantivy_server::engine::{IndexSelection, SearchRequest};
+use tantivy_server::engine::{
+    HighlightRequest, IndexSelection, MatchField, Query, SearchRequest, Sort,
+};
 
-let request = SearchRequest { size: 5, ..Default::default() };
-let response = engine.search(IndexSelection::One("books"), request).await?;
-for hit in response.hits {
-    let json = hit.into_es_json();
-    println!("{json}");
+let books = IndexSelection::One("books");
+let query = Query::boolean()
+    .must(Query::multi_match("rust", [
+        MatchField::new("title").boost(3.0),
+        MatchField::new("summary"),
+    ]))
+    .filter(Query::range("year", 2018..));
+let request = SearchRequest::new(query)
+    .with_size(5)
+    .with_sort(Sort::score())
+    .with_sort(Sort::asc("_id"))
+    .with_highlight(HighlightRequest::new("title"));
+let page = engine.search(books, request.clone()).await?;
+if let Some(cursor) = page.hits.into_iter().last().and_then(|hit| hit.sort) {
+    let next = engine.search(books, request.with_search_after(cursor)).await?;
+    println!("{} hits on the next page", next.hits.len());
 }
 ```
+
+Implicit relevance ordering omits sort keys. `Sort::score()` orders by descending score and emits a key. Choose a unique final key such as `_id` to page through tied hits within a single index. Distributed searches can append tie-breakers. Preserve the entire returned cursor, including missing values and 64-bit integers. Use a scroll when pagination must see a pinned reader across writes.
+
+Use `Query::raw` for a single Elasticsearch clause inside a typed request. Aggregation definitions and collapse options still use Elasticsearch JSON. For example, this search counts every matching genre but returns only history hits.
+
+```rust
+use tantivy_server::engine::{Query, SearchRequest};
+
+let request = SearchRequest::new(Query::raw(serde_json::json!({
+    "query_string": {"query": "title:rust"}
+})))
+.with_post_filter(Query::term("genre", "history"))
+.with_raw_aggregations(serde_json::Map::from_iter([(
+    "genres".to_owned(), serde_json::json!({"terms":{"field":"genre"}}),
+)]));
+```
+
+### Targets and results
 
 Use `IndexSelection::One("books")` for one name or alias, `IndexSelection::Names(&names)` for a nonempty list, or `IndexSelection::All` for the whole catalog. An alias can expand to several indexes. A concrete index is searched once even if multiple names resolve to it. A lookup with no matches returns false from `index_exists`.
 
@@ -336,10 +401,10 @@ HTTP routes still accept `_all` and `*` as the sole target. An empty component i
 
 `Engine::search_es` and `Engine::search_es_with_scroll` consume a `serde_json::Value`. Pass the body directly, or clone it if you plan to reuse it. `SearchHit::into_es_json` consumes the hit and moves its stored source into the JSON value.
 
-`Engine` and `ManagedIndex` both accept an owned `Option<Value>` for `count` and an owned `Value` for `delete_by_query`. Pass just the query clause. A count with `None` matches all documents. Deletion always requires an explicit query. A multi-index count shares the query and the timestamp used for date math across indexes.
+`Engine` and `ManagedIndex` both accept an owned `Option<Query>` for `count` and an owned `Query` for `delete_by_query`. Pass just the query clause. A count with `None` matches all documents. Deletion always requires an explicit query. A multi-index count shares the query and the timestamp used for date math across indexes.
 
 ```rust
-let query = serde_json::json!({"term": {"genre": "history"}});
+let query = Query::term("genre", "history");
 let result = engine.count(IndexSelection::All, Some(query)).await?;
 println!("{} matches across {} indexes", result.count, result.targets);
 ```
@@ -376,7 +441,11 @@ Pass `RefreshPolicy::WaitFor` to wait for a commit and reader reload, or `Refres
 
 The cache statistics are available while the index is open. `ErrorInfo` borrows the optional index name from the error. `HealthReport` omits `open_count` from readiness JSON.
 
-Call `engine.shutdown().await?` to flush buffered writes and stop the writers. Shutdown attempts every index, logs each failure, and returns the first as `AppError::IndexShutdown` with the index name and underlying error. The server exits with a failure status if shutdown fails.
+Call `engine.shutdown().await?` to flush buffered writes and stop the writers. Shutdown applies to every clone. New searches, writes, index creation and reopening are rejected after shutdown. Existing index metadata remains available for inspection. Repeating shutdown is safe. Use `Engine::open` for a fresh engine after shutdown completes. Shutdown leaves the persisted open or closed state of each index unchanged.
+
+A request rejected because the engine has stopped returns `AppError::EngineShutdown`. A malformed stored document encountered when loading a search hit returns `AppError::InvalidStoredSource` with the index, document ID and underlying JSON error.
+
+Shutdown attempts every index, logs each failure, and returns the first as `AppError::IndexShutdown` with the index name and underlying error. The server exits with a failure status if shutdown fails.
 
 ### Backup API
 
@@ -388,38 +457,56 @@ Match `SnapshotStatus::progress` on `SnapshotProgress::Running`, `Completed { ma
 
 ## Module layout
 
+The engine lives under `crates/engine/src`. The server and public re-exports live under `src`.
+
+1. The catalog resolves names. Index readers pin the searcher, mapping and cache for the operation.
+2. Search planning compiles the query against that view. The query compiler records terms and phrases through the highlighter's match specification. The highlighter owns its prepared data and never calls the query compiler.
+3. The coordinator chooses how to collect hits and aggregations. Search can run independently of aggregation code. Hydration reads stored documents for selected hits and applies source filtering, highlighting and query names.
+4. A scroll retains its pinned readers. Its first page can reuse the numeric collector for an unscored sort on one integer or date field. Later pages compare the full cursor, including the shard and document address, before selecting hits. For an unscored sort on one integer field with exactly one value per document, they read sort keys in blocks. They still check deletions and break ties using the full cursor. The cursor advances only after the page is hydrated, so a failed page can be retried.
+
+The HTTP adapter parses bulk framing. `Engine::prepare_bulk` captures one registry view and builds a plan bound to that engine. Only the engine sees writer actions and compiled mappings. During a restore, the server downloads and verifies files. The engine stages them in a `RestoreBatch` and owns writer pauses, installation and rollback.
+
 | Module | Responsibility |
 |---|---|
-| `src/config.rs` | YAML configuration and supported environment overrides |
+| `src/lib.rs` and `src/config.rs` | Public re-exports of engine types, errors and configuration |
+| `crates/engine/src/config.rs` | Data directory and writer configuration |
+| `src/config/server.rs` and `server/environment.rs` | YAML, server settings, validation and environment overrides |
 | `src/logging.rs` | Flat structured JSON / text `tracing` initialization, panic hook, and HTTP log helpers |
-| `src/error.rs` | Typed `AppError` mapped to ES HTTP statuses and error types |
-| `src/engine/schema.rs` and `schema/` | Compiled fields, mappings, analyzers, date parsing and document ingestion |
-| `src/engine/schema/document/stream.rs` | Validation and direct indexing of raw bulk sources |
-| `src/engine/writer.rs` | Per-index writer thread, commit deadlines, and reader reloads |
-| `src/engine/writer/mutations.rs` | Document preconditions, pending writes, partial updates, and deletions |
-| `src/engine/index.rs` | Live index handles, lifecycle transitions and document operations |
-| `src/engine/index/plan.rs` | Reader pinning, per-shard planning and execution |
-| `src/engine/index/storage.rs` | Metadata persistence, snapshot copies and disk usage |
-| `src/engine/query/` | Query compilation, including exact terms in `term.rs`, analyzed matches in `full_text.rs` and query string tokenization in `query_string/lexer.rs` |
-| `src/engine/field_caps.rs`, `analysis.rs` and `validate.rs` | Field capabilities, token positions and per-index query validation |
-| `src/engine/highlight.rs` and `highlight/boundary.rs` | Passage scoring, fragment boundaries and formatting |
-| `src/engine/agg.rs` | `terms`, `cardinality`, `range`/`date_range`, calendar histograms, `filter`, keyed `filters`, `significant_text`, `composite` and `top_hits` aggregations |
-| `src/engine/agg/fast_batch.rs` and `fast_batch/cardinality.rs` | Single-pass fast field aggregation and distinct counts across segments |
-| `src/engine/mod.rs` | Public engine types, construction, shutdown, and readiness |
-| `src/engine/compat.rs` | Library methods for Elasticsearch JSON and shared bulk response conversions |
-| `src/engine/catalog.rs` | Registry, index lifecycle, atomic publication, and persisted aliases |
-| `src/engine/routing.rs` | Single-target resolution, read fan-out, and ordered bulk results |
-| `src/engine/documents.rs` | Document reads and mutations, count, and delete by query |
-| `src/engine/request.rs` and `result.rs` | Typed search options, hits, and total hit counts |
-| `src/engine/coordinator.rs` | Reader pinning, scroll setup, multi-index ordering, and global pagination |
-| `src/engine/search.rs` | Single-index hit collection and retrieval of stored documents |
-| `src/engine/search/sort.rs` and `top_k.rs` | Sort keys, cursor comparisons and bounded heaps |
-| `src/engine/search/collector.rs` and `fast_sort.rs` | General and optimized numeric sort collectors |
-| `src/engine/search/collapse.rs` | Collapse groups and inner hits across shards |
-| `src/engine/search/source.rs` | Source projection for stored JSON and highlighted hits |
-| `src/engine/scroll.rs` | Scroll cursors, pinned readers, and expiration |
-| `src/backup/` | Scheduled backups and staged restore using local storage, GCS, or S3 |
-| `src/api/` | Axum router, middleware, and separate Elasticsearch and V1 response formats |
+| `crates/engine/src/error.rs` and `error/compat.rs` | Typed `AppError` and optional Elasticsearch error classification |
+| `src/api/error.rs` | Axum responses, internal error redaction and logging extensions |
+| `crates/engine/src/schema.rs` and `schema/` | Compiled fields, mappings, analyzers, date parsing and document ingestion |
+| `crates/engine/src/schema/document/stream.rs` | Validation and direct indexing of raw bulk sources |
+| `crates/engine/src/writer.rs` | Per-index writer thread, commit deadlines, and reader reloads |
+| `crates/engine/src/writer/mutations.rs` | Document preconditions, pending writes, partial updates, and deletions |
+| `crates/engine/src/index.rs` and `index/lifecycle.rs` | Index handles, metadata, transitions and publication of open handles |
+| `crates/engine/src/index/reader.rs` | Pinned search and scroll readers, cache counters |
+| `crates/engine/src/index/documents.rs` and `index/mutations.rs` | Document reads, write methods and dispatch to the active writer |
+| `crates/engine/src/index/storage.rs` | Metadata persistence, snapshot copies and disk usage |
+| `crates/engine/src/query/` | Query inputs, compilation, filter scoring and Boolean thresholds |
+| `crates/engine/src/query/query_string.rs` and `query_string/` | Field resolution and groups, tokenization, atomic expressions and Boolean operands |
+| `crates/engine/src/field_caps.rs`, `analysis.rs` and `validate.rs` | Field capabilities, token positions and per-index query validation |
+| `crates/engine/src/highlight.rs` and `highlight/` | Field analysis, match preparation, phrases, passage ranking, boundaries and rendering |
+| `crates/engine/src/wildcard.rs` | Wildcard matching shared by field selection, queries and highlighting |
+| `crates/engine/src/agg.rs` | `terms`, `cardinality`, `range`/`date_range`, calendar histograms, `filter`, keyed `filters`, `significant_text`, `composite` and `top_hits` aggregations |
+| `crates/engine/src/agg/fast_batch.rs` and `fast_batch/cardinality.rs` | Single-pass fast field aggregation and distinct counts across segments |
+| `crates/engine/src/lib.rs` | Public engine types, construction, shutdown, and readiness |
+| `crates/engine/src/compat.rs` and `compat/bulk.rs` | Library methods for Elasticsearch JSON and shared bulk response conversions |
+| `crates/engine/src/catalog.rs` | Registry, index lifecycle, atomic publication, and persisted aliases |
+| `crates/engine/src/catalog/selection.rs` | Name resolution, alias expansion and de-duplication of read targets |
+| `crates/engine/src/routing.rs` and `routing/prepared.rs` | Bulk dispatch, ordered results and server-side preparation |
+| `crates/engine/src/documents.rs` | Document reads and mutations, count, and delete by query |
+| `crates/engine/src/search/request.rs` and `crates/engine/src/result.rs` | Typed search options, responses and total hit counts |
+| `crates/engine/src/coordinator.rs` and `coordinator/shard.rs` | Request validation, shard execution, aggregation coordination and global pagination |
+| `crates/engine/src/search/plan.rs` | Mapping-dependent compilation, sort resolution and cursors |
+| `crates/engine/src/search.rs`, `search/executor.rs` and `search/count.rs` | Hit collection, segment parallelism and counts |
+| `crates/engine/src/search/hydrate.rs` | Stored fields, hit assembly, highlighting and named matches |
+| `crates/engine/src/search/sort.rs` and `top_k.rs` | Sort keys, cursor comparisons and bounded heaps |
+| `crates/engine/src/search/collector.rs` and `fast_sort.rs` | General and optimized numeric sort collectors |
+| `crates/engine/src/search/collapse.rs` and `search/collapse/` | Group heads, option validation, segment keys and inner hit ranking |
+| `crates/engine/src/search/source.rs` | Source projection for stored JSON and highlighted hits |
+| `crates/engine/src/scroll.rs` and `scroll/page.rs` | Cursor ownership and expiration, candidate collection and page hydration |
+| `src/backup/` | Admission, snapshot creation, manifest checks, retention, staged restore and storage backends |
+| `src/api/mod.rs` and `api/routes.rs` | Shared middleware, route groups and timeout exemptions |
 
 ## Routing and search
 

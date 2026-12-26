@@ -48,6 +48,40 @@ curl localhost:9200/books/_search -H 'Content-Type: application/json' -d '{
 
 Define mappings for fields you want to search or aggregate by value. Unmapped fields remain in `_source` and can still be tested with `exists`.
 
+## Embed the engine
+
+This Cargo workspace builds a standalone search engine and a server that uses it. For a new adapter or embedded application, depend directly on the [engine](crates/engine). Adjust the path to this checkout.
+
+```toml
+[dependencies]
+tantivy-server-engine = { path = "../tantivycloud/crates/engine", version = "0.2" }
+```
+
+Open `tantivy_server_engine::Engine` inside a Tokio runtime. Cloning the handle is cheap. Call `shutdown().await` when the application is finished with all clones. The [adapter test](crates/engine/tests/adapter.rs) shows typed writes, highlighted results and reader-scoped scrolls.
+
+For a mapped `books` index, build a search directly in Rust.
+
+```rust
+use tantivy_server_engine::{HighlightRequest, IndexSelection, Query, SearchRequest};
+
+let query = Query::boolean()
+    .must(Query::matches("title", "rust"))
+    .filter(Query::range("year", 2018..));
+let request = SearchRequest::new(query)
+    .with_size(5)
+    .with_highlight(HighlightRequest::new("title"));
+let response = engine.search(IndexSelection::One("books"), request).await?;
+```
+
+Existing applications can keep the root package, their `tantivy_server::engine` imports and the [Elasticsearch compatibility methods](docs/architecture.md#rust-library-api). Disable the root's default `server` feature to leave out the executable, Axum, TLS and backup jobs.
+
+```toml
+[dependencies]
+tantivy-server = { path = "../tantivycloud", version = "0.2", default-features = false }
+```
+
+Version 0.2 replaces public `SearchRequest` fields with builders. See [migrating embedded searches](docs/architecture.md#migrating-embedded-searches-to-02) for cursors, counts, deletes and raw JSON clauses.
+
 ## Configuration
 
 [config.example.yaml](config.example.yaml) documents the full YAML schema and defaults. Unset environment variables leave those settings unchanged. If a text override contains invalid Unicode, startup fails with an error naming the variable. Data and TLS paths accept native filesystem paths.
@@ -129,15 +163,17 @@ Excess requests get `429` with `Retry-After: 1` immediately. A batch counts as o
 ## Development
 
 ```bash
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo test --locked -p tantivy-server-engine --no-default-features
+cargo test --locked -p tantivy-server --no-default-features
 ```
 
 The default suite checks concurrent search results and cache reuse. On a quiet multicore machine, run the throughput and latency checks separately.
 
 ```bash
-cargo test --locked --release --lib benchmark_concurrent_mixed_workload -- --ignored --nocapture
+cargo test --locked --release -p tantivy-server-engine --lib benchmark_concurrent_mixed_workload -- --ignored --nocapture
 ```
 
 ## License

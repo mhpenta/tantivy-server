@@ -152,12 +152,13 @@ impl From<SearchHit> for Hit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::compat::render_es;
-    use crate::engine::{CollapseKey, CollapsedField};
+    use crate::engine::{
+        CollapseKey, CollapsedField, Engine, IndexSelection, Query, RefreshPolicy, SearchRequest,
+    };
     use serde_json::json;
 
     fn assert_same_json(page: impl Fn() -> SearchResponse) {
-        let library = render_es(page());
+        let library = page().into_es_json();
         let http = EsSearchResponse::from(page());
         assert_eq!(
             serde_json::to_string(&http).unwrap(),
@@ -184,28 +185,53 @@ mod tests {
         }
     }
 
-    #[test]
-    fn collapsed_pages_and_inner_hits_match_library() {
-        let child = SearchHit {
-            addr: tantivy::DocAddress::new(0, 1),
-            matched_queries: vec!["child".into()],
-            index: "reports".into(),
-            id: "b".into(),
-            score: None,
-            source: None,
-            sort: Some(vec![
-                SortValue::I64(i64::MAX),
-                SortValue::F64(-0.5),
-                SortValue::Missing,
-                SortValue::Str("b".into()),
-            ]),
-            highlight: Some(BTreeMap::from([(
-                "text".into(),
-                vec!["<em>café</em>".into()],
-            )])),
-            collapse: None,
-            inner_hits: None,
-        };
+    #[tokio::test]
+    async fn collapsed_pages_and_inner_hits_match_library() -> crate::error::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine::open(
+            crate::config::DataConfig {
+                dir: dir.path().into(),
+                ..Default::default()
+            },
+            Default::default(),
+        )?;
+        let index = engine
+            .create_managed_index("reports", Default::default())
+            .await?;
+        index
+            .put_document(
+                "a",
+                json!({"form":"10-X", "sections":[{"text":"café"}]}),
+                RefreshPolicy::WaitFor,
+            )
+            .await?;
+        index
+            .put_document("b", json!({}), RefreshPolicy::WaitFor)
+            .await?;
+        let page = engine
+            .search(
+                IndexSelection::One("reports"),
+                SearchRequest::new(Query::match_all()).with_sort(crate::engine::Sort::asc("_id")),
+            )
+            .await?;
+        let mut hits = page.hits.into_iter();
+        let mut parent = hits.next().unwrap();
+        parent.score = Some(2.5);
+        parent.sort = None;
+        let mut child = hits.next().unwrap();
+        child.source = None;
+        child.score = None;
+        child.matched_queries = vec!["child".into()];
+        child.sort = Some(vec![
+            SortValue::I64(i64::MAX),
+            SortValue::F64(-0.5),
+            SortValue::Missing,
+            SortValue::Str("b".into()),
+        ]);
+        child.highlight = Some(BTreeMap::from([(
+            "text".into(),
+            vec!["<em>café</em>".into()],
+        )]));
         for key in [
             CollapseKey::Missing,
             CollapseKey::Str("10-X".into()),
@@ -219,21 +245,12 @@ mod tests {
                     max_score: None,
                     hits: vec![child.clone()],
                 };
-                let hit = SearchHit {
-                    addr: tantivy::DocAddress::new(0, 0),
-                    matched_queries: vec![],
-                    index: "reports".into(),
-                    id: "a".into(),
-                    score: Some(2.5),
-                    source: Some(json!({"form":"10-X", "sections":[{"text":"café"}]})),
-                    sort: None,
-                    highlight: None,
-                    collapse: Some(CollapsedField {
-                        name: "group".into(),
-                        key: key.clone(),
-                    }),
-                    inner_hits: Some(BTreeMap::from([("members".into(), group)])),
-                };
+                let mut hit = parent.clone();
+                hit.collapse = Some(CollapsedField {
+                    name: "group".into(),
+                    key: key.clone(),
+                });
+                hit.inner_hits = Some(BTreeMap::from([("members".into(), group)]));
                 SearchResponse {
                     took_ms: 3,
                     targets: 2,
@@ -245,5 +262,6 @@ mod tests {
                 }
             });
         }
+        engine.shutdown().await
     }
 }

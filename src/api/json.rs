@@ -7,6 +7,7 @@ use serde::de::{DeserializeOwned, Error, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{map::Entry, Map, Value};
 
+use super::ApiError;
 use crate::error::AppError;
 
 // Value normally keeps only the last occurrence of a key. A repeated bound
@@ -112,12 +113,12 @@ fn read_query_map<'de, M: MapAccess<'de>>(
 pub(super) struct EsQuery<T>(pub(super) T);
 
 impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for EsQuery<T> {
-    type Rejection = AppError;
+    type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, AppError> {
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
         Query::try_from_uri(&parts.uri)
             .map(|Query(params)| Self(params))
-            .map_err(|err| AppError::Invalid(err.body_text()))
+            .map_err(|err| ApiError(AppError::Invalid(err.body_text())))
     }
 }
 
@@ -156,7 +157,7 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for EsJson<T> {
         match Json::<AppJson<T>>::from_request(req, state).await {
             Ok(Json(AppJson(body))) => Ok(Self(body)),
             Err(e @ (JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_))) => {
-                Err(AppError::Invalid(e.body_text()).into_response())
+                Err(ApiError(AppError::Invalid(e.body_text())).into_response())
             }
             Err(e) => Err(e.into_response()),
         }
@@ -176,16 +177,16 @@ async fn read_body<S: Send + Sync, T: DeserializeOwned>(
     }
     serde_json::from_slice(&bytes)
         .map(Some)
-        .map_err(|e| AppError::invalid_json(e).into_response())
+        .map_err(|e| ApiError(AppError::invalid_json(e)).into_response())
 }
 
 impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for AppJson<T> {
     type Rejection = Response;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Response> {
-        read_body(req, state)
-            .await?
-            .ok_or_else(|| AppError::Invalid("JSON body is required".into()).into_response())
+        read_body(req, state).await?.ok_or_else(|| {
+            ApiError(AppError::Invalid("JSON body is required".into())).into_response()
+        })
     }
 }
 
@@ -198,5 +199,22 @@ impl<S: Send + Sync, T: DeserializeOwned + Default> FromRequest<S> for DefaultJs
     async fn from_request(req: Request, state: &S) -> Result<Self, Response> {
         let body = read_body(req, state).await?;
         Ok(Self(body.map(|AppJson(value)| value).unwrap_or_default()))
+    }
+}
+
+/// Request fields that accept either a single value or an array.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub(super) enum OneOrMany<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T> OneOrMany<T> {
+    pub(super) fn into_vec(self) -> Vec<T> {
+        match self {
+            Self::One(value) => vec![value],
+            Self::Many(values) => values,
+        }
     }
 }

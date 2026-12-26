@@ -247,7 +247,7 @@ mod tests {
             ..Default::default()
         };
         let engine = crate::engine::Engine::open(data, Default::default()).unwrap();
-        let mgr = BackupManager::from_config(cfg.clone(), Arc::new(engine), Default::default())
+        let mgr = BackupManager::from_config(cfg.clone(), engine, Default::default())
             .unwrap()
             .unwrap();
         let scheduler = BackupScheduler::start(&cfg, Arc::new(mgr))

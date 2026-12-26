@@ -4,27 +4,10 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::json::{DefaultJson, EsQuery, QueryValue};
-use super::{index_selection, split_index_names, SharedState};
-use crate::engine::analysis::Analysis;
-use crate::engine::IndexSelection;
-use crate::error::{AppError, Result};
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Strings {
-    One(String),
-    Many(Vec<String>),
-}
-
-impl Strings {
-    fn into_vec(self) -> Vec<String> {
-        match self {
-            Self::One(value) => vec![value],
-            Self::Many(values) => values,
-        }
-    }
-}
+use super::json::{DefaultJson, EsQuery, OneOrMany, QueryValue};
+use super::{index_selection, split_index_names, ApiResult, SharedState};
+use crate::engine::{support::Analysis, IndexSelection};
+use crate::error::AppError;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,7 +21,7 @@ pub(super) struct FieldParams {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct FieldBody {
-    fields: Option<Strings>,
+    fields: Option<OneOrMany<String>>,
 }
 
 pub(super) async fn field_caps(
@@ -46,28 +29,30 @@ pub(super) async fn field_caps(
     index: Option<Path<String>>,
     EsQuery(params): EsQuery<FieldParams>,
     DefaultJson(body): DefaultJson<FieldBody>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let metadata = match params.filters.as_deref() {
         None => true,
         Some("-metadata") => false,
         Some(filter) => {
             return Err(AppError::IllegalArgument(format!(
                 "unsupported field capabilities filter [{filter}]"
-            )))
+            ))
+            .into())
         }
     };
     let patterns = match (params.fields, body.fields) {
         (Some(_), Some(_)) => {
             return Err(AppError::IllegalArgument(
                 "specify [fields] in the URL or request body, only once".into(),
-            ))
+            )
+            .into())
         }
         (Some(csv), None) => csv.split(',').map(|s| s.trim().to_owned()).collect(),
         (None, Some(fields)) => fields.into_vec(),
         (None, None) => vec![],
     };
     if patterns.is_empty() || patterns.iter().any(String::is_empty) {
-        return Err(AppError::RequestValidation("no fields specified".into()));
+        return Err(AppError::RequestValidation("no fields specified".into()).into());
     }
     let names = index.map(|Path(i)| split_index_names(&i)).transpose()?;
     let selection = names
@@ -88,7 +73,7 @@ pub(super) struct NoParams {}
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AnalyzeBody {
-    text: Option<Strings>,
+    text: Option<OneOrMany<String>>,
     field: Option<String>,
     analyzer: Option<String>,
     normalizer: Option<String>,
@@ -101,15 +86,15 @@ pub(super) async fn analyze(
     index: Option<Path<String>>,
     EsQuery(_): EsQuery<NoParams>,
     DefaultJson(body): DefaultJson<AnalyzeBody>,
-) -> Result<Json<Value>> {
-    let text = body.text.map(Strings::into_vec).unwrap_or_default();
+) -> ApiResult<Json<Value>> {
+    let text = body.text.map(OneOrMany::into_vec).unwrap_or_default();
     if text.is_empty() {
-        return Err(AppError::RequestValidation("text is missing".into()));
+        return Err(AppError::RequestValidation("text is missing".into()).into());
     }
     if body.explain {
-        return Err(AppError::IllegalArgument(
-            "_analyze does not support explain=true".into(),
-        ));
+        return Err(
+            AppError::IllegalArgument("_analyze does not support explain=true".into()).into(),
+        );
     }
     let analysis = if let Some(Path(index)) = index {
         state
@@ -126,11 +111,14 @@ pub(super) async fn analyze(
         if body.field.is_some() || body.normalizer.is_some() {
             return Err(AppError::IllegalArgument(
                 "analysis by field or normalizer requires an index".into(),
-            ));
+            )
+            .into());
         }
         Analysis::global(body.analyzer.as_deref())?
     };
-    crate::blocking(move || analysis.tokens(&text).map(Json)).await
+    crate::blocking(move || analysis.tokens(&text).map(Json))
+        .await
+        .map_err(Into::into)
 }
 
 #[derive(Deserialize, Default)]
@@ -155,11 +143,12 @@ pub(super) async fn validate(
     index: Option<Path<String>>,
     EsQuery(params): EsQuery<ValidateParams>,
     body: Bytes,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     if params.rewrite {
         return Err(AppError::IllegalArgument(
             "query rewriting is unsupported, use explain=true".into(),
-        ));
+        )
+        .into());
     }
     let query = if body.is_empty() {
         params
@@ -168,9 +157,9 @@ pub(super) async fn validate(
             .unwrap_or_else(|| json!({"match_all":{}}))
     } else {
         if params.q.is_some() {
-            return Err(AppError::IllegalArgument(
-                "specify a query body or q, only once".into(),
-            ));
+            return Err(
+                AppError::IllegalArgument("specify a query body or q, only once".into()).into(),
+            );
         }
         // The validate API reports DSL parse failures in a successful HTTP
         // response. Use search's duplicate-key checks for the entire object.
@@ -211,6 +200,6 @@ pub(super) async fn validate(
     {
         Ok(result) => Ok(Json(result)),
         Err(AppError::Invalid(message)) => Ok(invalid_query(message, params.explain)),
-        Err(error) => Err(error),
+        Err(error) => Err(error.into()),
     }
 }

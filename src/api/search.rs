@@ -7,39 +7,39 @@ pub(super) mod msearch;
 mod response;
 use response::EsSearchResponse;
 
-use super::json::{DefaultJson, EsQuery, QueryValue, SearchBody};
-use crate::api::{index_selection, split_index_names, SharedState};
+use super::json::{DefaultJson, EsQuery, OneOrMany, QueryValue, SearchBody};
+use super::{index_selection, split_index_names, ApiResult, SharedState};
 use crate::engine::{
-    schema::parse_es_duration, IndexSelection, ScrollAccess, ScrollSelection, SearchRequest,
+    compat::parse_es_duration, IndexSelection, Query, ScrollAccess, ScrollSelection, SearchRequest,
 };
 use crate::error::{AppError, Result};
 
 #[derive(Debug, Deserialize, Default)]
-pub struct SearchQueryParams {
-    pub q: Option<String>,
-    pub include_named_queries_score: Option<String>,
-    pub from: Option<u64>,
-    pub size: Option<u64>,
-    pub track_total_hits: Option<String>,
-    pub track_scores: Option<String>,
-    pub min_score: Option<String>,
-    pub timeout: Option<String>,
-    pub scroll: Option<String>,
+pub(super) struct SearchQueryParams {
+    q: Option<String>,
+    include_named_queries_score: Option<String>,
+    from: Option<u64>,
+    size: Option<u64>,
+    track_total_hits: Option<String>,
+    track_scores: Option<String>,
+    min_score: Option<String>,
+    timeout: Option<String>,
+    scroll: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-pub struct ScrollBody {
-    pub scroll: Option<String>,
-    pub scroll_id: Option<String>,
+pub(super) struct ScrollBody {
+    scroll: Option<String>,
+    scroll_id: Option<String>,
 }
 
-pub async fn search_all(
+pub(super) async fn search_all(
     State(state): State<SharedState>,
     Extension(access): Extension<ScrollAccess>,
     EsQuery(params): EsQuery<SearchQueryParams>,
     DefaultJson(SearchBody(body)): DefaultJson<SearchBody>,
-) -> Result<Json<EsSearchResponse>> {
+) -> ApiResult<Json<EsSearchResponse>> {
     let req = merge_search_body(params, body)?;
     let resp = state
         .engine
@@ -49,13 +49,13 @@ pub async fn search_all(
     Ok(Json(resp.into()))
 }
 
-pub async fn search_index(
+pub(super) async fn search_index(
     State(state): State<SharedState>,
     Extension(access): Extension<ScrollAccess>,
     Path(index): Path<String>,
     EsQuery(params): EsQuery<SearchQueryParams>,
     DefaultJson(SearchBody(body)): DefaultJson<SearchBody>,
-) -> Result<Json<EsSearchResponse>> {
+) -> ApiResult<Json<EsSearchResponse>> {
     let names = split_index_names(&index)?;
     let req = merge_search_body(params, body)?;
     let selection = index_selection(&names);
@@ -70,12 +70,12 @@ pub(super) struct ScrollQueryParams {
     scroll_id: Option<String>,
 }
 
-pub async fn continue_scroll(
+pub(super) async fn continue_scroll(
     State(state): State<SharedState>,
     Extension(access): Extension<ScrollAccess>,
     EsQuery(params): EsQuery<ScrollQueryParams>,
     DefaultJson(body): DefaultJson<ScrollBody>,
-) -> Result<Json<EsSearchResponse>> {
+) -> ApiResult<Json<EsSearchResponse>> {
     let id = params.scroll_id.or(body.scroll_id);
     let id = id
         .as_deref()
@@ -94,33 +94,26 @@ pub async fn continue_scroll(
     Ok(Json(resp.into()))
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ScrollIds {
-    One(String),
-    Many(Vec<String>),
-}
-
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ClearScroll {
-    scroll_id: Option<ScrollIds>,
+    scroll_id: Option<OneOrMany<String>>,
 }
 
-pub async fn clear_scroll(
+pub(super) async fn clear_scroll(
     State(state): State<SharedState>,
     Extension(access): Extension<ScrollAccess>,
     DefaultJson(body): DefaultJson<ClearScroll>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     clear_scroll_inner(&state, access, None, body)
 }
 
-pub async fn clear_scroll_by_id(
+pub(super) async fn clear_scroll_by_id(
     State(state): State<SharedState>,
     Extension(access): Extension<ScrollAccess>,
     Path(scroll_id): Path<String>,
     DefaultJson(body): DefaultJson<ClearScroll>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     clear_scroll_inner(&state, access, Some(&scroll_id), body)
 }
 
@@ -129,27 +122,24 @@ fn clear_scroll_inner(
     access: ScrollAccess,
     path: Option<&str>,
     body: ClearScroll,
-) -> Result<Json<Value>> {
-    let mut ids = match body.scroll_id {
-        Some(ScrollIds::One(id)) => vec![id],
-        Some(ScrollIds::Many(ids)) if ids.is_empty() => {
-            return Err(AppError::Invalid(
-                "scroll_id array must not be empty".into(),
-            ));
+) -> ApiResult<Json<Value>> {
+    let mut ids = match body.scroll_id.map(OneOrMany::into_vec) {
+        Some(ids) if ids.is_empty() => {
+            return Err(AppError::Invalid("scroll_id array must not be empty".into()).into());
         }
-        Some(ScrollIds::Many(ids)) => ids,
+        Some(ids) => ids,
         None => Vec::new(),
     };
     if let Some(path) = path.map(str::trim).filter(|s| !s.is_empty()) {
         ids.extend(path.split(',').map(str::to_owned));
     }
     if ids.is_empty() {
-        return Err(AppError::Invalid("scroll_id is required".into()));
+        return Err(AppError::Invalid("scroll_id is required".into()).into());
     }
     for id in &mut ids {
         let trimmed = id.trim();
         if trimmed.is_empty() {
-            return Err(AppError::Invalid("scroll_id must not be empty".into()));
+            return Err(AppError::Invalid("scroll_id must not be empty".into()).into());
         }
         if trimmed.len() != id.len() {
             *id = trimmed.to_owned();
@@ -175,23 +165,24 @@ pub(super) struct CountQueryParams {
 }
 
 pub(super) fn query_string(q: String) -> Value {
-    json!({ "query_string": { "query": q } })
+    let query: Value = std::iter::once(("query", q)).collect();
+    std::iter::once(("query_string", query)).collect()
 }
 
-pub async fn count_all(
+pub(super) async fn count_all(
     State(state): State<SharedState>,
     EsQuery(params): EsQuery<CountQueryParams>,
     DefaultJson(body): DefaultJson<CountRequest>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     execute_count(state, IndexSelection::All, params, body).await
 }
 
-pub async fn count_index(
+pub(super) async fn count_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
     EsQuery(params): EsQuery<CountQueryParams>,
     DefaultJson(body): DefaultJson<CountRequest>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let names = split_index_names(&index)?;
     execute_count(state, index_selection(&names), params, body).await
 }
@@ -201,12 +192,12 @@ async fn execute_count(
     selection: IndexSelection<'_>,
     params: CountQueryParams,
     body: CountRequest,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let query = params
         .q
         .map(query_string)
         .or_else(|| body.query.map(|q| q.0));
-    let result = state.engine.count(selection, query).await?;
+    let result = state.engine.count(selection, query.map(Query::raw)).await?;
     let total = result.count;
     Ok(Json(json!({
         "count": total,
@@ -285,11 +276,9 @@ fn merge_search_body(
     if let Some(t) = params.timeout {
         obj.insert("timeout".into(), Value::String(t));
     }
-    let mut request = SearchRequest::from_body(Value::Object(obj))?;
-    request.scroll_ttl = params
-        .scroll
-        .as_deref()
-        .map(parse_es_duration)
-        .transpose()?;
-    Ok(request)
+    let request = SearchRequest::from_body(Value::Object(obj))?;
+    match params.scroll.as_deref() {
+        Some(ttl) => Ok(request.with_scroll(parse_es_duration(ttl)?)),
+        None => Ok(request),
+    }
 }

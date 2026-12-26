@@ -1,0 +1,38 @@
+[package]
+name = "tantivy-server-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Embedded search, indexing, highlighting and aggregations built on Tantivy"
+
+[features]
+default = []
+# Preserve the Elasticsearch bulk results and HTTP error classification of the facade.
+es-compat = ["dep:http"]
+# Other adapters can prepare batches and run diagnostics without HTTP types.
+server-support = []
+
+[dependencies]
+tantivy.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+http = { workspace = true, optional = true }
+tz-rs = "0.7"
+tzdb = { version = "0.7", default-features = false }
+bytes = "1"
+unicode-segmentation = "1"
+
+[dev-dependencies]
+futures-util = "0.3"
+
+[lints]
+workspace = true

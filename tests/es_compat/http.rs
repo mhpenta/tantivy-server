@@ -135,9 +135,9 @@ async fn auth_group_commit_lifecycle_and_track_total_hits_false() {
     cfg.auth.enabled = true;
     cfg.auth.api_keys = vec!["secondary".to_string(), "secret-token".to_string()];
 
-    let engine = Arc::new(Engine::open(cfg.data.clone(), cfg.writer.clone()).unwrap());
+    let engine = Engine::open(cfg.data.clone(), cfg.writer.clone()).unwrap();
     let app = build_router(AppState {
-        engine: Arc::clone(&engine),
+        engine: engine.clone(),
         config: Arc::new(cfg),
         metrics: Arc::new(Metrics::new()),
         snapshots: None,
@@ -368,9 +368,9 @@ async fn cors_allows_only_configured_origins() {
             },
             ..Default::default()
         };
-        let engine = Arc::new(Engine::open(cfg.data.clone(), cfg.writer.clone()).unwrap());
+        let engine = Engine::open(cfg.data.clone(), cfg.writer.clone()).unwrap();
         let app = build_router(AppState {
-            engine: Arc::clone(&engine),
+            engine: engine.clone(),
             config: Arc::new(cfg),
             metrics: Arc::new(Metrics::new()),
             snapshots: None,

@@ -19,7 +19,7 @@ async fn remaining(app: &axum::Router) -> Vec<String> {
     ids(app, json!({"match_all":{}})).await
 }
 
-async fn tag_fixture() -> (TempDir, axum::Router, Arc<Engine>) {
+async fn tag_fixture() -> (TempDir, axum::Router, Engine) {
     let dir = TempDir::new().unwrap();
     let (app, engine) = test_app(&dir);
     request_ok(

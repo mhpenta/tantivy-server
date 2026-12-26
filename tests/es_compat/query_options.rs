@@ -1,6 +1,6 @@
 use super::*;
 
-async fn query_options_fixture() -> (TempDir, axum::Router, Arc<Engine>) {
+async fn query_options_fixture() -> (TempDir, axum::Router, Engine) {
     let dir = TempDir::new().unwrap();
     let (app, engine) = test_app(&dir);
     request_ok(&app, Method::PUT, "/reports", Some(json!({"mappings":{"properties":{

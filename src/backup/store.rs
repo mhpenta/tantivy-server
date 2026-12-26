@@ -22,10 +22,10 @@ const TEMP_FILE_PREFIX: &str = ".tmp-";
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct ObjectInfo {
-    pub key: String,
-    pub size: u64,
+    pub(super) key: String,
+    pub(super) size: u64,
     #[serde(rename = "LastModified")]
-    pub updated: DateTime<Utc>,
+    pub(super) updated: DateTime<Utc>,
 }
 
 /// Canonical forward-slash key layout for snapshot format v2 object stores.
@@ -35,13 +35,13 @@ pub(super) struct StoreLayout {
 }
 
 impl StoreLayout {
-    pub fn new(prefix: &str) -> Self {
+    pub(super) fn new(prefix: &str) -> Self {
         Self {
             prefix: normalize_prefix(prefix),
         }
     }
 
-    pub fn root_prefix(&self) -> String {
+    pub(super) fn root_prefix(&self) -> String {
         if self.prefix.is_empty() {
             String::new()
         } else {
@@ -63,15 +63,15 @@ impl StoreLayout {
         parts.join("/")
     }
 
-    pub fn snapshot_prefix(&self, snapshot_name: &str) -> String {
+    pub(super) fn snapshot_prefix(&self, snapshot_name: &str) -> String {
         format!("{}/", self.join(&[snapshot_name]))
     }
 
-    pub fn manifest_path(&self, snapshot_name: &str) -> String {
+    pub(super) fn manifest_path(&self, snapshot_name: &str) -> String {
         self.join(&[snapshot_name, "manifest.json"])
     }
 
-    pub fn snapshot_file_path(
+    pub(super) fn snapshot_file_path(
         &self,
         snapshot_name: &str,
         index_name: &str,
@@ -80,11 +80,11 @@ impl StoreLayout {
         self.join(&[snapshot_name, index_name, rel_path])
     }
 
-    pub fn blobs_prefix(&self) -> String {
+    pub(super) fn blobs_prefix(&self) -> String {
         format!("{}/", self.join(&["blobs"]))
     }
 
-    pub fn blob_path(&self, index_name: &str, generation: &str, filename: &str) -> String {
+    pub(super) fn blob_path(&self, index_name: &str, generation: &str, filename: &str) -> String {
         let base = filename.rsplit('/').next().unwrap_or(filename);
         self.join(&["blobs", index_name, generation, base])
     }
@@ -104,7 +104,7 @@ pub(super) enum BackupStore {
 }
 
 impl BackupStore {
-    pub fn open(cfg: &BackupConfig) -> Result<Option<(Self, StoreLayout)>> {
+    pub(super) fn open(cfg: &BackupConfig) -> Result<Option<(Self, StoreLayout)>> {
         let timeout = cfg.command_timeout()?;
         let raw = cfg.store.trim();
         if raw.is_empty() {
@@ -161,7 +161,12 @@ impl BackupStore {
         }
     }
 
-    pub fn put_bytes_if_absent(&self, key: &str, data: &[u8], content_type: &str) -> Result<()> {
+    pub(super) fn put_bytes_if_absent(
+        &self,
+        key: &str,
+        data: &[u8],
+        content_type: &str,
+    ) -> Result<()> {
         match self {
             Self::Local(s) => s.put_if_absent(key, |path| fs::write(path, data)),
             Self::Gcs(_) | Self::S3(_) => {
@@ -172,7 +177,12 @@ impl BackupStore {
         }
     }
 
-    pub fn put_file_if_absent(&self, key: &str, src: &Path, content_type: &str) -> Result<()> {
+    pub(super) fn put_file_if_absent(
+        &self,
+        key: &str,
+        src: &Path,
+        content_type: &str,
+    ) -> Result<()> {
         match self {
             BackupStore::Local(s) => s.put_if_absent(key, |path| fs::copy(src, path).map(|_| ())),
             BackupStore::Gcs(s) => s.put_file_if_absent(key, src, content_type),
@@ -180,7 +190,7 @@ impl BackupStore {
         }
     }
 
-    pub fn exists(&self, key: &str) -> Result<bool> {
+    pub(super) fn exists(&self, key: &str) -> Result<bool> {
         match self {
             Self::Local(s) => Ok(s.key_path(key)?.try_exists()?),
             Self::Gcs(s) => s.exists(key),
@@ -188,7 +198,7 @@ impl BackupStore {
         }
     }
 
-    pub fn read_bytes(&self, key: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    pub(super) fn read_bytes(&self, key: &str, max_bytes: usize) -> Result<Vec<u8>> {
         match self {
             BackupStore::Local(s) => s.read_bytes(key, max_bytes),
             BackupStore::Gcs(s) => s.read_bytes(key, max_bytes),
@@ -196,7 +206,7 @@ impl BackupStore {
         }
     }
 
-    pub fn copy_to_file(&self, key: &str, dst: &Path) -> Result<()> {
+    pub(super) fn copy_to_file(&self, key: &str, dst: &Path) -> Result<()> {
         match self {
             BackupStore::Local(s) => s.copy_to_file(key, dst),
             BackupStore::Gcs(s) => s.copy_to_file(key, dst),
@@ -204,7 +214,7 @@ impl BackupStore {
         }
     }
 
-    pub fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>> {
+    pub(super) fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>> {
         let mut objs = match self {
             BackupStore::Local(s) => s.list(prefix)?,
             BackupStore::Gcs(s) => s.list(prefix)?,
@@ -214,7 +224,7 @@ impl BackupStore {
         Ok(objs)
     }
 
-    pub fn delete(&self, key: &str) -> Result<()> {
+    pub(super) fn delete(&self, key: &str) -> Result<()> {
         match self {
             BackupStore::Local(s) => s.delete(key),
             BackupStore::Gcs(s) => s.delete(key),
@@ -222,7 +232,7 @@ impl BackupStore {
         }
     }
 
-    pub fn delete_prefix(&self, prefix: &str) -> Result<()> {
+    pub(super) fn delete_prefix(&self, prefix: &str) -> Result<()> {
         for obj in self.list(prefix)? {
             self.delete(&obj.key)?;
         }

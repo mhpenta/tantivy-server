@@ -2,7 +2,7 @@ use super::*;
 use axum::response::Response;
 use axum::Router;
 
-fn secured(dir: &TempDir, rps: u32, max: usize) -> (Router, Arc<Engine>) {
+fn secured(dir: &TempDir, rps: u32, max: usize) -> (Router, Engine) {
     let mut cfg = Config::default();
     cfg.data.dir = dir.path().to_owned();
     cfg.auth.enabled = true;
@@ -11,7 +11,7 @@ fn secured(dir: &TempDir, rps: u32, max: usize) -> (Router, Arc<Engine>) {
     cfg.server.requests_per_second = rps;
     cfg.server.max_concurrent_requests = max;
     cfg.validate().unwrap();
-    let engine = Arc::new(Engine::open(cfg.data.clone(), cfg.writer.clone()).unwrap());
+    let engine = Engine::open(cfg.data.clone(), cfg.writer.clone()).unwrap();
     let app = build_router(AppState {
         engine: engine.clone(),
         config: Arc::new(cfg),
@@ -194,7 +194,7 @@ async fn shared_rate_budget_counts_authorized_requests_only() {
 async fn in_flight_limit_releases_on_cancellation_and_includes_untimed_routes() {
     let dir = TempDir::new().unwrap();
     let (app, engine) = secured(&dir, 0, 1);
-    let stream = futures_util::stream::pending::<std::io::Result<bytes::Bytes>>();
+    let stream = futures_util::stream::pending::<std::io::Result<axum::body::Bytes>>();
     let req = Request::post("/_search")
         .header("authorization", "Bearer reader")
         .header("content-type", "application/json")

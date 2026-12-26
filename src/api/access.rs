@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use subtle::{Choice, ConstantTimeEq};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use super::ApiError;
 use crate::config::Config;
 use crate::engine::ScrollAccess;
 use crate::error::{AppError, Result};
@@ -70,13 +71,13 @@ pub(super) async fn admit(
     let _permit = match access.check(&mut req) {
         Ok(permit) => permit,
         Err(err @ AppError::RequestLimit(_)) => {
-            let mut response = err.into_response();
+            let mut response = ApiError(err).into_response();
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
             return response;
         }
-        Err(err) => return err.into_response(),
+        Err(err) => return ApiError(err).into_response(),
     };
     next.run(req).await
 }

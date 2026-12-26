@@ -122,7 +122,7 @@ async fn multi_index_restore_validates_the_last_index_before_replacing_the_first
     let downloads = TempDir::new().unwrap();
     let cfg = BackupConfig {
         store: backup.path().display().to_string(),
-        temp_dir: downloads.path().display().to_string(),
+        temp_dir: Some(downloads.path().to_path_buf()),
         ..Default::default()
     };
     let (app, engine) = test_app_with_backup(&data, Some(cfg));

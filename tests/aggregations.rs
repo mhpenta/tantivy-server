@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 use tantivy_server::engine::IndexSelection;
 use tantivy_server::{
     config::{DataConfig, WriterConfig},
-    engine::{index::BulkAction, writer::RefreshPolicy, CreateIndexRequest, Engine},
+    engine::{BulkAction, CreateIndexRequest, Engine, RefreshPolicy},
 };
 use tempfile::TempDir;
 

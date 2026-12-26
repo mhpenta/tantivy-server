@@ -2,14 +2,12 @@ use axum::body::Bytes;
 use serde::de::{self, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize, Serializer};
-use uuid::Uuid;
 
 use super::document::UpdateRequest;
 use super::json::AppJson;
 use crate::engine::{
     compat::BulkDetailRef,
-    routing::{BulkResolver, PreparedBulkBuilder, PreparedBulkPlan},
-    writer::PreparedAction,
+    support::{DocumentWrite, PreparedBulkBuilder, PreparedBulkPlan},
     BulkItem, Operation,
 };
 use crate::error::{AppError, Result};
@@ -371,11 +369,12 @@ impl<'de> Deserialize<'de> for SpecOrOther {
 }
 
 pub(super) fn parse_bulk_prepared(
-    body: Bytes,
-    default_index: Option<String>,
-    resolver: BulkResolver,
+    // Retain each document with Bytes::slice_ref without copying its source.
+    body: &Bytes,
+    default_index: Option<&str>,
+    mut builder: PreparedBulkBuilder,
 ) -> Result<PreparedBulkPlan> {
-    let text = std::str::from_utf8(&body)
+    let text = std::str::from_utf8(body)
         .map_err(|_| AppError::Invalid("bulk payload must be valid UTF-8".into()))?;
     let mut lines = text
         .lines()
@@ -386,7 +385,6 @@ pub(super) fn parse_bulk_prepared(
         return Err(AppError::Invalid("bulk payload is empty".into()));
     }
 
-    let mut builder = PreparedBulkBuilder::new(resolver);
     while let Some((i, line)) = lines.next() {
         let meta = match serde_json::from_str::<MetaLineOutcome>(line)
             .map_err(|e| AppError::Invalid(format!("bulk action line {}: {e}", i + 1)))?
@@ -418,38 +416,37 @@ pub(super) fn parse_bulk_prepared(
         };
 
         let op = meta.action;
-        let (id, auto_id) = match meta.spec.id {
-            Some(ParsedId::Valid(id)) => (id, false),
+        let id = match meta.spec.id {
+            Some(ParsedId::Valid(id)) => Some(id),
             Some(ParsedId::Invalid) => {
                 return Err(AppError::Invalid(format!(
                     "bulk action line {}: _id must be a nonempty string or integer",
                     i + 1
                 )));
             }
-            None if matches!(op, Operation::Update | Operation::Delete) => {
-                return Err(AppError::Invalid(format!(
+            None => None,
+        };
+        let required_id = |id: Option<String>| {
+            id.ok_or_else(|| {
+                AppError::Invalid(format!(
                     "bulk action line {}: {} requires _id",
                     i + 1,
                     op.label()
-                )));
-            }
-            None => (Uuid::new_v4().to_string(), true),
+                ))
+            })
         };
 
         let idx_name = meta
             .spec
             .index
             .as_deref()
-            .or(default_index.as_deref())
+            .or(default_index)
             .ok_or_else(|| {
                 AppError::Invalid(format!("bulk action line {} missing _index", i + 1))
             })?;
 
         match op {
-            Operation::Delete => match builder.resolve_target(idx_name) {
-                Ok(target) => builder.push_open(idx_name, target, PreparedAction::Delete { id }),
-                Err(err) => builder.push_unresolved(idx_name, err, Operation::Delete, id),
-            },
+            Operation::Delete => builder.push_delete(idx_name, required_id(id)?),
             Operation::Index | Operation::Create => {
                 let Some((doc_i, doc_line)) = lines.next() else {
                     return Err(AppError::Invalid(format!(
@@ -458,31 +455,17 @@ pub(super) fn parse_bulk_prepared(
                     )));
                 };
                 let trimmed = doc_line.trim();
-                match builder.resolve_target(idx_name) {
-                    Ok(target) => {
-                        let built = target
-                            .schema
-                            .build_document_from_json_str(&id, trimmed)
-                            .map_err(|e| {
-                                AppError::Invalid(format!("bulk doc line {}: {e}", doc_i + 1))
-                            })?
-                            .map(|doc| (doc, body.slice_ref(trimmed.as_bytes())));
-                        let prepared = if op == Operation::Create {
-                            PreparedAction::Create { id, auto_id, built }
-                        } else {
-                            PreparedAction::Index { id, auto_id, built }
-                        };
-                        builder.push_open(idx_name, target, prepared);
-                    }
-                    Err(err) => {
-                        crate::engine::schema::validate_document_json(trimmed).map_err(|e| {
-                            AppError::Invalid(format!("bulk doc line {}: {e}", doc_i + 1))
-                        })?;
-                        builder.push_unresolved(idx_name, err, op, id);
-                    }
-                }
+                let write = if op == Operation::Create {
+                    DocumentWrite::Create
+                } else {
+                    DocumentWrite::Index
+                };
+                builder
+                    .push_document(idx_name, write, id, trimmed, body)
+                    .map_err(|e| AppError::Invalid(format!("bulk doc line {}: {e}", doc_i + 1)))?;
             }
             Operation::Update => {
+                let id = required_id(id)?;
                 let Some((doc_i, doc_line)) = lines.next() else {
                     return Err(AppError::Invalid(
                         "bulk update missing document body".into(),
@@ -494,14 +477,7 @@ pub(super) fn parse_bulk_prepared(
                 }) = serde_json::from_str(doc_line).map_err(|e| {
                     AppError::Invalid(format!("bulk update line {}: {e}", doc_i + 1))
                 })?;
-                match builder.resolve_target(idx_name) {
-                    Ok(target) => builder.push_open(
-                        idx_name,
-                        target,
-                        PreparedAction::Update { id, doc, upsert },
-                    ),
-                    Err(err) => builder.push_unresolved(idx_name, err, Operation::Update, id),
-                }
+                builder.push_update(idx_name, id, doc, upsert);
             }
         }
     }

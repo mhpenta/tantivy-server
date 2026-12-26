@@ -32,14 +32,11 @@ mod snapshots;
 mod storage;
 mod v1;
 
-fn test_app(dir: &TempDir) -> (axum::Router, Arc<Engine>) {
+fn test_app(dir: &TempDir) -> (axum::Router, Engine) {
     test_app_with_backup(dir, None)
 }
 
-fn test_app_with_backup(
-    dir: &TempDir,
-    backup_cfg: Option<BackupConfig>,
-) -> (axum::Router, Arc<Engine>) {
+fn test_app_with_backup(dir: &TempDir, backup_cfg: Option<BackupConfig>) -> (axum::Router, Engine) {
     test_app_with_data(
         DataConfig {
             dir: dir.path().to_path_buf(),
@@ -52,7 +49,7 @@ fn test_app_with_backup(
 fn test_app_with_data(
     data: DataConfig,
     backup_cfg: Option<BackupConfig>,
-) -> (axum::Router, Arc<Engine>) {
+) -> (axum::Router, Engine) {
     let mut cfg = Config {
         data,
         writer: WriterConfig {
@@ -67,16 +64,13 @@ fn test_app_with_data(
         cfg.backup = b;
     }
     let metrics = Arc::new(Metrics::new());
-    let engine = Arc::new(Engine::open(cfg.data.clone(), cfg.writer.clone()).expect("open engine"));
-    let snapshots = BackupManager::from_config(
-        cfg.backup.clone(),
-        Arc::clone(&engine),
-        Arc::clone(&metrics),
-    )
-    .expect("init backup manager")
-    .map(Arc::new);
+    let engine = Engine::open(cfg.data.clone(), cfg.writer.clone()).expect("open engine");
+    let snapshots =
+        BackupManager::from_config(cfg.backup.clone(), engine.clone(), Arc::clone(&metrics))
+            .expect("init backup manager")
+            .map(Arc::new);
     let router = build_router(AppState {
-        engine: Arc::clone(&engine),
+        engine: engine.clone(),
         config: Arc::new(cfg),
         metrics,
         snapshots,

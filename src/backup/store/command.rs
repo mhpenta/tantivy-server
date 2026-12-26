@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use crate::error::{AppError, Result};
 
 pub(super) struct Output {
-    pub status: ExitStatus,
-    pub stdout: File,
-    pub stderr: String,
+    pub(super) status: ExitStatus,
+    pub(super) stdout: File,
+    pub(super) stderr: String,
 }
 
 pub(super) fn run(cmd: &mut Command, timeout: Duration) -> Result<Output> {
@@ -71,7 +71,7 @@ fn terminate(child: &mut Child) -> Result<()> {
 }
 
 impl Output {
-    pub fn checked(self, operation: &str) -> Result<File> {
+    pub(super) fn checked(self, operation: &str) -> Result<File> {
         if self.status.success() {
             Ok(self.stdout)
         } else {
@@ -82,7 +82,7 @@ impl Output {
         }
     }
 
-    pub fn created(self, operation: &str, key: &str) -> Result<()> {
+    pub(super) fn created(self, operation: &str, key: &str) -> Result<()> {
         if !self.status.success()
             && (self.stderr.contains("PreconditionFailed") || self.stderr.contains("412"))
         {
@@ -91,7 +91,7 @@ impl Output {
         self.checked(operation).map(drop)
     }
 
-    pub fn missing(&self) -> bool {
+    pub(super) fn missing(&self) -> bool {
         !self.status.success()
             && [
                 "matched no objects",
@@ -107,7 +107,7 @@ impl Output {
             .any(|s| self.stderr.contains(s))
     }
 
-    pub fn object(self, operation: &str, key: &str) -> Result<File> {
+    pub(super) fn object(self, operation: &str, key: &str) -> Result<File> {
         if self.missing() {
             return Err(AppError::NotFound(format!("object '{key}' not found")));
         }

@@ -8,17 +8,17 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::json::{DefaultJson, EsJson, EsQuery};
-use crate::api::{index_selection, split_index_names, SharedState};
-use crate::engine::index::IndexDiskUsage;
-use crate::engine::writer::ForceMergeOptions;
-use crate::engine::{AliasOp, AliasOptions, CreateIndexRequest, FlushPolicy, IndexSelection};
-use crate::error::Result;
+use super::{index_selection, split_index_names, ApiResult, SharedState};
+use crate::engine::{
+    compat::AliasOptions, AliasOp, CreateIndexRequest, FlushPolicy, ForceMergeOptions,
+    IndexDiskUsage, IndexSelection,
+};
 
-pub async fn create_index(
+pub(super) async fn create_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
     DefaultJson(req): DefaultJson<CreateIndexRequest>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let created = state.engine.create_managed_index(&index, req).await?;
     Ok(Json(json!({
         "acknowledged": true,
@@ -27,18 +27,18 @@ pub async fn create_index(
     })))
 }
 
-pub async fn delete_index(
+pub(super) async fn delete_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     state.engine.delete_index(&index).await?;
     Ok(Json(json!({ "acknowledged": true })))
 }
 
-pub async fn head_index(
+pub(super) async fn head_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-) -> Result<StatusCode> {
+) -> ApiResult<StatusCode> {
     let names = split_index_names(&index)?;
     if state.engine.index_exists(index_selection(&names)).await {
         Ok(StatusCode::OK)
@@ -47,10 +47,10 @@ pub async fn head_index(
     }
 }
 
-pub async fn get_index(
+pub(super) async fn get_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let names = split_index_names(&index)?;
     let definitions = state
         .engine
@@ -79,26 +79,26 @@ pub async fn get_index(
     Ok(Json(Value::Object(out)))
 }
 
-pub async fn open_index(
+pub(super) async fn open_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     state.engine.open_managed_index(&index).await?;
     Ok(Json(json!({ "acknowledged": true })))
 }
 
-pub async fn close_index(
+pub(super) async fn close_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     state.engine.close_managed_index(&index).await?;
     Ok(Json(json!({ "acknowledged": true })))
 }
 
-pub async fn refresh_index(
+pub(super) async fn refresh_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let names = split_index_names(&index)?;
     let refreshed = state.engine.refresh(index_selection(&names)).await?;
     Ok(Json(json!({
@@ -108,11 +108,11 @@ pub async fn refresh_index(
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ForceMergeParams {
-    pub max_num_segments: Option<NonZeroUsize>,
+pub(super) struct ForceMergeParams {
+    max_num_segments: Option<NonZeroUsize>,
     #[serde(default)]
-    pub only_expunge_deletes: bool,
-    pub flush: Option<bool>,
+    only_expunge_deletes: bool,
+    flush: Option<bool>,
 }
 
 impl ForceMergeParams {
@@ -128,10 +128,10 @@ impl ForceMergeParams {
     }
 }
 
-pub async fn forcemerge_all(
+pub(super) async fn forcemerge_all(
     State(state): State<SharedState>,
     EsQuery(params): EsQuery<ForceMergeParams>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let merged = state
         .engine
         .force_merge(IndexSelection::All, params.into_options())
@@ -141,11 +141,11 @@ pub async fn forcemerge_all(
     })))
 }
 
-pub async fn forcemerge_index(
+pub(super) async fn forcemerge_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
     EsQuery(params): EsQuery<ForceMergeParams>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let names = split_index_names(&index)?;
     let merged = state
         .engine
@@ -158,7 +158,7 @@ pub async fn forcemerge_index(
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DiskUsageParams {
+pub(super) struct DiskUsageParams {
     // Accepted for Elasticsearch compatibility. Measurement is always available.
     #[serde(rename = "run_expensive_tasks")]
     _run_expensive_tasks: Option<bool>,
@@ -174,39 +174,41 @@ fn flush_policy(flush: bool) -> FlushPolicy {
     }
 }
 
-pub async fn disk_usage_all(
+pub(super) async fn disk_usage_all(
     State(state): State<SharedState>,
     EsQuery(params): EsQuery<DiskUsageParams>,
-) -> Result<Json<BTreeMap<String, IndexDiskUsage>>> {
+) -> ApiResult<Json<BTreeMap<String, IndexDiskUsage>>> {
     state
         .engine
         .disk_usage(IndexSelection::All, flush_policy(params.flush))
         .await
         .map(Json)
+        .map_err(Into::into)
 }
 
-pub async fn disk_usage_index(
+pub(super) async fn disk_usage_index(
     State(state): State<SharedState>,
     Path(index): Path<String>,
     EsQuery(params): EsQuery<DiskUsageParams>,
-) -> Result<Json<BTreeMap<String, IndexDiskUsage>>> {
+) -> ApiResult<Json<BTreeMap<String, IndexDiskUsage>>> {
     let names = split_index_names(&index)?;
     state
         .engine
         .disk_usage(index_selection(&names), flush_policy(params.flush))
         .await
         .map(Json)
+        .map_err(Into::into)
 }
 
-pub async fn get_aliases_all(State(state): State<SharedState>) -> Result<Json<Value>> {
+pub(super) async fn get_aliases_all(State(state): State<SharedState>) -> ApiResult<Json<Value>> {
     let map = state.engine.get_aliases(IndexSelection::All, None).await?;
     Ok(Json(Value::Object(map)))
 }
 
-pub async fn get_alias_by_name(
+pub(super) async fn get_alias_by_name(
     State(state): State<SharedState>,
     Path(alias): Path<String>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let aliases = split_index_names(&alias)?;
     let map = state
         .engine
@@ -215,10 +217,10 @@ pub async fn get_alias_by_name(
     Ok(Json(Value::Object(map)))
 }
 
-pub async fn head_alias_by_name(
+pub(super) async fn head_alias_by_name(
     State(state): State<SharedState>,
     Path(alias): Path<String>,
-) -> Result<StatusCode> {
+) -> ApiResult<StatusCode> {
     let aliases = split_index_names(&alias)?;
     if state
         .engine
@@ -232,10 +234,10 @@ pub async fn head_alias_by_name(
     }
 }
 
-pub async fn get_index_aliases(
+pub(super) async fn get_index_aliases(
     State(state): State<SharedState>,
     Path(index): Path<String>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let indexes = split_index_names(&index)?;
     let map = state
         .engine
@@ -244,10 +246,10 @@ pub async fn get_index_aliases(
     Ok(Json(Value::Object(map)))
 }
 
-pub async fn get_index_alias(
+pub(super) async fn get_index_alias(
     State(state): State<SharedState>,
     Path((index, alias)): Path<(String, String)>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     let indexes = split_index_names(&index)?;
     let aliases = split_index_names(&alias)?;
     let map = state
@@ -257,10 +259,10 @@ pub async fn get_index_alias(
     Ok(Json(Value::Object(map)))
 }
 
-pub async fn head_index_alias(
+pub(super) async fn head_index_alias(
     State(state): State<SharedState>,
     Path((index, alias)): Path<(String, String)>,
-) -> Result<StatusCode> {
+) -> ApiResult<StatusCode> {
     let indexes = split_index_names(&index)?;
     let aliases = split_index_names(&alias)?;
     if state
@@ -275,12 +277,12 @@ pub async fn head_index_alias(
     }
 }
 
-pub async fn put_index_alias(
+pub(super) async fn put_index_alias(
     State(state): State<SharedState>,
     Path((index, alias)): Path<(String, String)>,
     _: EsQuery<AliasOptions>,
     _: DefaultJson<AliasOptions>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     state
         .engine
         .update_aliases(vec![AliasOp::Add { index, alias }])
@@ -288,10 +290,10 @@ pub async fn put_index_alias(
     Ok(Json(json!({ "acknowledged": true })))
 }
 
-pub async fn delete_index_alias(
+pub(super) async fn delete_index_alias(
     State(state): State<SharedState>,
     Path((index, alias)): Path<(String, String)>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     state
         .engine
         .update_aliases(vec![AliasOp::Remove { index, alias }])
@@ -305,11 +307,11 @@ pub(super) struct AliasActions {
     actions: Vec<AliasOp>,
 }
 
-pub async fn update_aliases(
+pub(super) async fn update_aliases(
     State(state): State<SharedState>,
     _: EsQuery<AliasOptions>,
     EsJson(body): EsJson<AliasActions>,
-) -> Result<Json<Value>> {
+) -> ApiResult<Json<Value>> {
     state.engine.update_aliases(body.actions).await?;
     Ok(Json(json!({ "acknowledged": true })))
 }
