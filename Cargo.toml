@@ -78,6 +78,11 @@ name = "es_compat"
 path = "tests/es_compat/main.rs"
 required-features = ["server"]
 
+[[test]]
+name = "http_logging"
+path = "tests/es_compat/logging.rs"
+required-features = ["server"]
+
 [dependencies]
 tantivy-server-engine = { path = "crates/engine", version = "0.2.0", default-features = false, features = ["es-compat"] }
 axum = { version = "0.8", features = ["macros"], optional = true }
