@@ -1,6 +1,7 @@
 //! Execute searches against pinned readers and merge hits before paging.
 mod shard;
 
+use serde::de::DeserializeOwned;
 use std::time::{Duration, Instant};
 
 use super::{
@@ -8,17 +9,20 @@ use super::{
     index::SearchShard,
     result::SearchResult,
     scroll::ScrollManager,
-    search::{self, cmp_sort_keys, SearchScope, ShardPlan, SortSpec},
+    search::{
+        self, CandidatePage, Deadline, DecodeProjected, HitPage, MergeOrder, Pagination,
+        ScrollPage, SearchScope, ShardPlan, SortSpec,
+    },
     Engine, IndexSelection, ScrollAccess, ScrollSelection, SearchRequest, SearchResponse,
 };
 use crate::error::{AppError, Result};
 
 impl SearchRequest {
     // Validate cross-subsystem constraints before resolving any indexes.
-    fn validate(&self) -> Result<()> {
+    fn prepare_pagination(&mut self) -> Result<Pagination> {
         self.validate_deadline()?;
         if let Some(aggs) = &self.aggregations {
-            super::agg::validate_screens(aggs)?;
+            super::agg::validate_screens(aggs.as_ref())?;
         }
         const MAX_WINDOW: usize = 10_000;
         if self.from.saturating_add(self.size) > MAX_WINDOW {
@@ -33,7 +37,8 @@ impl SearchRequest {
                 "min_score must be a finite nonnegative number".into(),
             ));
         }
-        if let Some(ttl) = self.scroll_ttl {
+        let deadline = Deadline::new(self.timeout);
+        if let Some(ttl) = self.scroll_ttl.take() {
             ScrollManager::validate_ttl(ttl)?;
             if self.from > 0 {
                 return Err(AppError::ScrollConflict("from > 0"));
@@ -47,8 +52,14 @@ impl SearchRequest {
             if self.aggregations.as_ref().is_some_and(|a| !a.is_empty()) {
                 return Err(AppError::ScrollConflict("aggregations"));
             }
+            return Ok(Pagination::Scroll(ScrollPage { ttl, deadline }));
         }
-        Ok(())
+        Ok(Pagination::Hits(HitPage {
+            from: self.from,
+            size: self.size,
+            after: self.search_after.take(),
+            deadline,
+        }))
     }
 }
 
@@ -90,7 +101,39 @@ impl Engine {
     ) -> Result<SearchResponse> {
         self.inner
             .scrolls
-            .continue_scroll(scroll_id, ttl, access)
+            .continue_scroll(scroll_id, ttl, access, Ok)
+            .await
+    }
+
+    /// Read the next page of a scroll, decoding returned sources into `T`.
+    /// A decoding error leaves the cursor in place so the page can be retried.
+    ///
+    /// # Errors
+    /// Returns [`AppError::DocumentDecode`] for incompatible sources or the
+    /// same errors as [`Self::scroll_page`].
+    pub async fn scroll_page_typed<T: DeserializeOwned + Send + 'static>(
+        &self,
+        scroll_id: &str,
+        ttl: Option<Duration>,
+    ) -> Result<SearchResponse<T>> {
+        self.scroll_page_typed_as(scroll_id, ttl, ScrollAccess::Unrestricted)
+            .await
+    }
+
+    /// Read a typed page subject to the supplied scroll scope.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::scroll_page_typed`] or [`AppError::Forbidden`]
+    /// if the supplied scope cannot access the scroll.
+    pub async fn scroll_page_typed_as<T: DeserializeOwned + Send + 'static>(
+        &self,
+        scroll_id: &str,
+        ttl: Option<Duration>,
+        access: ScrollAccess,
+    ) -> Result<SearchResponse<T>> {
+        self.inner
+            .scrolls
+            .continue_scroll(scroll_id, ttl, access, serde_json::from_value)
             .await
     }
 
@@ -125,7 +168,7 @@ impl Engine {
     /// # Errors
     /// Returns an error for unknown targets, invalid options or clauses,
     /// incompatible sort mappings, or a failed read. A deadline returns
-    /// [`AppError::Timeout`] and stops waiting for outstanding blocking work.
+    /// [`AppError::Timeout`]. Blocking workers stop at their next deadline check.
     pub async fn search(
         &self,
         selection: IndexSelection<'_>,
@@ -143,15 +186,71 @@ impl Engine {
     pub async fn search_as(
         &self,
         selection: IndexSelection<'_>,
-        mut request: SearchRequest,
+        request: SearchRequest,
         access: ScrollAccess,
     ) -> Result<SearchResponse> {
-        request.validate()?;
+        self.search_with(selection, request, access, Ok).await
+    }
+
+    /// Search and decode the sources of returned hits and inner hits into `T`.
+    /// Full sources without highlighting are decoded directly from stored JSON.
+    /// For projected sources, `T` must match the selected fields. A disabled
+    /// source yields `None`. Aggregations retain their own result types.
+    ///
+    /// ```
+    /// use serde::Deserialize;
+    /// use tantivy_server_engine::{Engine, IndexSelection, Result, SearchRequest};
+    ///
+    /// #[derive(Deserialize)]
+    /// struct Book { title: String }
+    ///
+    /// async fn titles(engine: &Engine) -> Result<Vec<String>> {
+    ///     let page = engine.search_typed::<Book>(
+    ///         IndexSelection::One("books"), SearchRequest::default()
+    ///     ).await?;
+    ///     Ok(page.hits.into_iter().filter_map(|hit| hit.source.map(|book| book.title)).collect())
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    /// Returns [`AppError::DocumentDecode`] with the physical index and ID for a
+    /// type mismatch, or the same errors as [`Self::search`].
+    pub async fn search_typed<T: DeserializeOwned + Send + 'static>(
+        &self,
+        selection: IndexSelection<'_>,
+        request: SearchRequest,
+    ) -> Result<SearchResponse<T>> {
+        self.search_typed_as(selection, request, ScrollAccess::Unrestricted)
+            .await
+    }
+
+    /// Run a typed search and assign any new scroll to the supplied scope.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::search_typed`].
+    pub async fn search_typed_as<T: DeserializeOwned + Send + 'static>(
+        &self,
+        selection: IndexSelection<'_>,
+        request: SearchRequest,
+        access: ScrollAccess,
+    ) -> Result<SearchResponse<T>> {
+        self.search_with(selection, request, access, serde_json::from_value)
+            .await
+    }
+
+    async fn search_with<T: DeserializeOwned + Send + 'static>(
+        &self,
+        selection: IndexSelection<'_>,
+        mut request: SearchRequest,
+        access: ScrollAccess,
+        projected: DecodeProjected<T>,
+    ) -> Result<SearchResponse<T>> {
+        let pagination = request.prepare_pagination()?;
         if let Some(highlight) = &mut request.highlight {
             highlight.normalize();
         }
         let timeout = request.timeout;
-        let search = self.execute_search(selection, request, access);
+        let search = self.execute_search(selection, request, pagination, access, projected);
         match timeout {
             Some(duration) => tokio::time::timeout(duration, search)
                 .await
@@ -160,61 +259,74 @@ impl Engine {
         }
     }
 
-    async fn execute_search(
+    async fn execute_search<T: DeserializeOwned + Send + 'static>(
         &self,
         selection: IndexSelection<'_>,
         request: SearchRequest,
+        pagination: Pagination,
         access: ScrollAccess,
-    ) -> Result<SearchResponse> {
+        projected: DecodeProjected<T>,
+    ) -> Result<SearchResponse<T>> {
         let started = Instant::now();
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut handles = self.search_targets(selection).await?;
         handles.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         let tracking = request.track_total_hits;
+        let deadline = match &pagination {
+            Pagination::Hits(page) => page.deadline,
+            Pagination::Scroll(scroll) => scroll.deadline,
+        };
+        deadline.check()?;
         if handles.is_empty() {
-            return Ok(SearchResult::default().finish(
-                crate::millis(started.elapsed()),
-                0,
-                tracking,
-            ));
+            return SearchResult::default().finish(started, 0, tracking, projected, deadline);
         }
-        if let Some(ttl) = request.scroll_ttl {
-            let mut readers = Vec::with_capacity(handles.len());
-            for handle in handles {
-                readers.push(handle.pin_for_scroll().await?);
+        let page = match pagination {
+            Pagination::Hits(page) => page,
+            Pagination::Scroll(scroll) => {
+                let mut readers = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    readers.push(handle.pin_for_scroll().await?);
+                }
+                return self
+                    .inner
+                    .scrolls
+                    .start(readers, request, now_ms, scroll, access, projected)
+                    .await;
             }
-            return self
-                .inner
-                .scrolls
-                .start(readers, request, now_ms, ttl, access)
-                .await;
-        }
+        };
 
         let mut shards = Vec::with_capacity(handles.len());
         for handle in handles {
             shards.push(handle.pin_search().await?);
         }
         let count = shards.len();
-        let result =
-            crate::blocking(move || Self::search_pinned(&shards, &request, now_ms)).await?;
-        Ok(result.finish(crate::millis(started.elapsed()), count, tracking))
+        crate::blocking(move || {
+            page.deadline.check()?;
+            let result = Self::search_pinned(&shards, &request, &page, now_ms)?;
+            page.deadline.check()?;
+            let response = result.finish(started, count, tracking, projected, page.deadline)?;
+            page.deadline.check()?;
+            Ok(response)
+        })
+        .await
     }
 
     fn search_pinned(
         shards: &[SearchShard],
         request: &SearchRequest,
+        window: &HitPage,
         now_ms: i64,
     ) -> Result<SearchResult> {
         let scoring = request.requires_scoring_for_filter();
         if let [shard] = shards {
-            let plan = shard.plan(request, scoring, SearchScope::Single, now_ms)?;
+            let plan = shard.plan(request, window, scoring, SearchScope::Single, now_ms)?;
             let mut result = plan.execute()?;
             plan.annotate_hits(&mut result)?;
             return Ok(result);
         }
         let plans = shards
             .iter()
-            .map(|shard| shard.plan(request, scoring, SearchScope::Distributed, now_ms))
+            .map(|shard| shard.plan(request, window, scoring, SearchScope::Distributed, now_ms))
             .collect::<Result<Vec<_>>>()?;
         let first = &plans[0];
         for other in &plans[1..] {
@@ -223,43 +335,23 @@ impl Engine {
                 a.check_compatible(b)?;
             }
         }
-        let mut result = if let Some(collapse) = &first.collapse {
+        let hits = if let Some(collapse) = &first.collapse {
             let contexts = plans.iter().map(ShardPlan::context).collect::<Vec<_>>();
-            let collapsed = search::execute_collapsed(&contexts, collapse)?;
-            SearchResult {
-                hits: collapsed.hits,
-                total: collapsed.total,
-                max_score: collapsed.max_score,
-                aggs: None,
-            }
+            search::execute_collapsed(&contexts, collapse)?
         } else {
-            let mut merged = SearchResult::default();
-            for plan in &plans {
-                let part = plan.execute()?;
-                merged.total += part.total;
-                if let Some(ms) = part.max_score {
-                    merged.max_score = Some(merged.max_score.map_or(ms, |m| m.max(ms)));
-                }
-                merged.hits.extend(part.hits);
+            let mut page =
+                CandidatePage::new(&first.sort, MergeOrder::Search, first.context().size);
+            let mut readers = Vec::with_capacity(plans.len());
+            for (slot, plan) in plans.iter().enumerate() {
+                readers.push(plan.collect_page(slot, &mut page)?);
             }
-            merged.hits.sort_by(|a, b| match (&a.sort, &b.sort) {
-                (Some(sa), Some(sb)) => {
-                    cmp_sort_keys(sa, sb, first.sort.specs()).then_with(|| a.index.cmp(&b.index))
-                }
-                _ => b
-                    .score
-                    .unwrap_or_default()
-                    .total_cmp(&a.score.unwrap_or_default())
-                    .then_with(|| a.index.cmp(&b.index))
-                    .then_with(|| a.id.cmp(&b.id)),
-            });
-            merged.hits = merged
-                .hits
-                .into_iter()
-                .skip(request.from)
-                .take(request.size)
-                .collect();
-            merged
+            page.finish(window.from, &readers)?
+        };
+        let mut result = SearchResult {
+            hits: hits.hits,
+            total: hits.total,
+            max_score: hits.max_score,
+            aggs: None,
         };
         // Index is the final tie-breaker after the document ID. Only add
         // it to returned hits, never to each candidate on a local reader.
@@ -270,9 +362,10 @@ impl Engine {
                 }
             }
         }
-        if let Some(raw) = request.aggregations.as_ref().filter(|a| !a.is_empty()) {
+        window.deadline.check()?;
+        if let Some(aggs) = request.aggregations.as_ref().filter(|a| !a.is_empty()) {
             let contexts = plans.iter().map(ShardPlan::agg_context).collect::<Vec<_>>();
-            result.aggs = Some(execute_aggregations(raw, &contexts)?);
+            result.aggs = Some(execute_aggregations(aggs.as_ref(), &contexts)?);
         }
         for plan in &plans {
             plan.annotate_hits(&mut result)?;

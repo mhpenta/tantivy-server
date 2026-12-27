@@ -7,13 +7,13 @@ use crate::error::Result;
 
 /// A lookup result that retains the resolved target even for a missing document.
 #[derive(Debug)]
-pub struct DocumentRead {
+pub struct DocumentRead<T = Value> {
     /// Physical index searched.
     pub index: String,
     /// Document ID requested.
     pub id: String,
-    /// Stored JSON, or `None` if no document matched.
-    pub source: Option<Value>,
+    /// Decoded source, or `None` if no document matched.
+    pub source: Option<T>,
 }
 
 /// Receipt for a successful single-document operation.
@@ -52,8 +52,22 @@ impl Engine {
     ///
     /// Returns an error if resolution or reading fails. A missing document yields an empty source.
     pub async fn get_document(&self, name: &str, id: String) -> Result<DocumentRead> {
+        self.get_document_typed(name, id).await
+    }
+
+    /// Resolve an index or alias and decode the stored source directly into `T`.
+    /// A missing ID still returns the physical index name and the requested ID.
+    ///
+    /// # Errors
+    /// Returns [`crate::AppError::DocumentDecode`] for a type mismatch, or an
+    /// error if resolution or reading fails.
+    pub async fn get_document_typed<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        name: &str,
+        id: String,
+    ) -> Result<DocumentRead<T>> {
         let index = self.get_index(name).await?;
-        let source = index.get_document(&id).await?;
+        let source = index.get_document_typed(&id).await?;
         Ok(DocumentRead {
             index: index.name.clone(),
             id,

@@ -14,7 +14,7 @@ A single-binary, single-node search server written in Rust on top of [Tantivy](h
 - **Access and transport** include read-only and administrative keys, global request limits, CORS, gzip, and HTTPS with supplied certificates or automatic Let's Encrypt renewal.
 - **Operations** include scheduled snapshots and staged restore (local, GCS, S3), liveness/readiness probes (`/_live`, `/_ready`), and Prometheus metrics (`/_metrics`).
 
-For API details, query semantics, and limits, see [docs/architecture.md](docs/architecture.md).
+See the [changelog](CHANGELOG.md) for release and upgrade notes, and the [architecture guide](docs/architecture.md) for API details, query semantics, and limits.
 
 ## Quick Start
 
@@ -84,6 +84,8 @@ let request = SearchRequest::new(query)
 let response = engine.search(IndexSelection::One("books"), request).await?;
 let years: Option<Stats> = response.aggregation("years")?;
 ```
+
+For an owned type that implements `serde::Deserialize`, use `engine.search_typed::<Book>(selection, request)` or `index.get_document_typed::<Book>("1")`. Each call chooses its own document type. The existing JSON methods and HTTP responses keep their original formats. See [typed document retrieval](docs/architecture.md#typed-document-retrieval).
 
 Existing applications can keep the root package, their `tantivy_server::engine` imports and the [Elasticsearch compatibility methods](docs/architecture.md#rust-library-api). Disable the root's default `server` feature to leave out the executable, Axum, TLS and backup jobs.
 
@@ -187,6 +189,17 @@ The default suite checks concurrent search results and cache reuse. On a quiet m
 ```bash
 cargo test --locked --release -p tantivy-server-engine --lib benchmark_concurrent_mixed_workload -- --ignored --nocapture
 ```
+
+For repeatable embedded-engine comparisons, run the latency and allocation benchmarks separately on a quiet machine.
+
+```bash
+cargo bench --locked -p tantivy-server-engine --bench search
+cargo bench --locked -p tantivy-server-engine --bench search_alloc
+```
+
+Both commands build temporary indexes and warm the [same workloads](crates/engine/benches/support/mod.rs). They cover full, hidden and filtered source highlighting, multi-index pagination, ID retrieval, count thresholds, two sorted scroll pages with cleanup, and collapse with inner hits. The timing benchmark reports mean nanoseconds per operation and four-client throughput in queries per second. The allocation benchmark counts process-wide calls and requested bytes per operation, including reallocations and background work. It does not measure peak memory.
+
+For before-and-after comparisons, use the same harness and locked dependencies on both versions. Alternate run order and compare medians over several pairs. The fixture exercises the public engine API locally and excludes HTTP overhead.
 
 ## License
 

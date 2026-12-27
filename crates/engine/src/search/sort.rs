@@ -245,7 +245,7 @@ impl SortSpec {
         Ok(())
     }
 
-    pub(super) fn is_desc(&self) -> bool {
+    pub(crate) fn is_desc(&self) -> bool {
         match self {
             SortSpec::Score { desc }
             | SortSpec::Id { desc }
@@ -486,7 +486,7 @@ impl SortKeys {
     }
 }
 
-pub(crate) fn cmp_sort_keys(a: &[SortValue], b: &[SortValue], specs: &[SortSpec]) -> Ordering {
+fn cmp_sort_keys(a: &[SortValue], b: &[SortValue], specs: &[SortSpec]) -> Ordering {
     for ((va, vb), spec) in a.iter().zip(b.iter()).zip(specs.iter()) {
         let ord = va.cmp_with_order(vb, spec.is_desc(), spec.missing());
         if ord != Ordering::Equal {

@@ -141,10 +141,6 @@ impl SegmentOrder {
         }
     }
 
-    fn id_key(ids: &StrColumn, doc: DocId) -> std::io::Result<SortValue> {
-        decode_ordinal(ids, ids.ords().values.get_val(doc)).map(SortValue::Str)
-    }
-
     #[inline]
     fn collect(
         &self,
@@ -291,11 +287,15 @@ impl SegmentCollector for SortedTopDocsSegmentCollector {
         if let Some(SegmentOrder { ids: Some(ids), .. }) =
             self.readers.readers.into_inner().transpose()?
         {
-            for candidate in &mut candidates {
-                candidate
-                    .keys
-                    .push(SegmentOrder::id_key(&ids, candidate.addr.doc_id)?);
-            }
+            let ords = &ids.ords().values;
+            let mut positions: Vec<_> = candidates
+                .iter()
+                .enumerate()
+                .map(|(slot, hit)| (ords.get_val(hit.addr.doc_id), slot))
+                .collect();
+            super::ids::decode_ids(&ids, &mut positions, |slot, id| {
+                candidates[slot].keys.push(SortValue::Str(id));
+            })?;
         }
         Ok(SortedCandidates {
             candidates,

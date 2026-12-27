@@ -9,7 +9,8 @@ use tantivy::columnar::{Column, StrColumn};
 use tantivy::query::EnableScoring;
 use tantivy::{DateTime, DocId, SegmentReader, TERMINATED};
 
-use super::{dates::CalendarInterval, AggContext, PartialAggregation};
+use super::{AggContext, PartialAggregation};
+use crate::aggregation::CalendarInterval;
 use crate::error::{AppError, Result};
 use crate::fast_field_cache::decode_ordinal;
 use crate::schema::FieldKind;

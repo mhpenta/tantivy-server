@@ -81,7 +81,7 @@ pub use index::{
     CacheStats, ComponentUsage, FieldDiskUsage, IndexDiskUsage, IndexInfo, IndexStatus,
     ManagedIndex,
 };
-pub use mapping::{FieldMapping, Mapping};
+pub use mapping::{FieldMapping, Mapping, MultiFieldMapping};
 pub use query::input::{BoolQuery, MatchField, Query, Scalar};
 pub use result::{SearchResponse, TotalHits};
 pub use routing::BulkRequest;

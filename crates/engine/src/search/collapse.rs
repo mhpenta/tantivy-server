@@ -19,8 +19,8 @@ use tantivy::query::EnableScoring;
 use tantivy::{DocAddress, Score};
 
 use super::{
-    hydrate_hit, HitPhaseTimings, HitResult, SearchContext, SearchHit, SegmentSortReaders,
-    SortKeys, SortSpec,
+    hydrate_hit, page_ids, HitPhaseTimings, HitResult, SearchContext, SearchHit,
+    SegmentSortReaders, SortKeys, SortSpec,
 };
 use crate::error::{AppError, Result};
 
@@ -71,13 +71,13 @@ pub struct CollapsedField {
 
 /// One named page of members of a collapsed group.
 #[derive(Debug, Clone)]
-pub struct InnerHits {
+pub struct InnerHits<T = Value> {
     /// Matching group members before inner pagination.
     pub total: u64,
     /// Highest reported score, if available.
     pub max_score: Option<f64>,
     /// Group members in the requested inner sort order.
-    pub hits: Vec<SearchHit>,
+    pub hits: Vec<SearchHit<T>>,
 }
 
 #[derive(Clone, Copy)]
@@ -114,7 +114,7 @@ fn visit_collapsed(
 ) -> Result<()> {
     for (shard, ctx) in contexts.iter().enumerate() {
         let searcher = ctx.hit.searcher;
-        let cache = ctx.fast_field_cache.map(Arc::as_ref);
+        let cache = ctx.hit.fast_field_cache.map(Arc::as_ref);
         let weight = ctx.query.weight(if score {
             EnableScoring::enabled_from_searcher(searcher)
         } else {
@@ -252,6 +252,11 @@ pub(crate) fn execute_collapsed(
     ordered.sort_by(|a, b| compare_heads(&a.1, &b.1, sort_specs));
     let page: Vec<_> = ordered.into_iter().skip(from).take(size).collect();
     let mut inner = inner_hits::collect(contexts, collapse, compute_score, &page)?.into_iter();
+    let mut ids = page_ids(
+        |slot| contexts[slot].hit,
+        page.iter()
+            .map(|(_, group)| (group.head.shard, group.head.addr)),
+    )?;
     let mut hits = Vec::with_capacity(page.len());
     for (key, group) in page {
         let field = CollapsedField {
@@ -279,14 +284,16 @@ pub(crate) fn execute_collapsed(
             None
         };
 
-        hits.push(hydrate_hit(
+        let mut hit = hydrate_hit(
             contexts[group.head.shard].hit,
             group.head.addr,
             hit_score,
             sort_out,
-            Some(field),
-            inner_hits_map,
-        )?);
+            ids.next(),
+        )?;
+        hit.collapse = Some(field);
+        hit.inner_hits = inner_hits_map;
+        hits.push(hit);
     }
 
     Ok(finish(hits))

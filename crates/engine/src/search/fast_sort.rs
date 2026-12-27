@@ -22,6 +22,7 @@ use tantivy::{
 
 use super::collector::{merge_sorted_segments, SortCandidate, SortedCandidates};
 use super::sort::{SortKeys, SortMissing, SortSpec, SortValue};
+use super::CountMode;
 use crate::fast_field_cache::FastFieldCache;
 use crate::schema::FieldKind;
 
@@ -91,7 +92,7 @@ pub(super) struct FastNumericSortCollector {
     pub(super) desc: bool,
     pub(super) missing: SortMissing,
     pub(super) limit: usize,
-    pub(super) track_total_hits: bool,
+    pub(super) track_total_hits: CountMode,
     /// True when the index's `IndexSortByField` matches `(field, desc)`.
     pub(super) index_sorted: bool,
     pub(super) fast_field_cache: Option<Arc<FastFieldCache>>,
@@ -113,7 +114,7 @@ pub(crate) fn collect_numeric_page(
     let Some(collector) = FastNumericSortCollector::try_new(
         sort.specs(),
         limit,
-        true,
+        CountMode::Exact,
         Some(Arc::clone(cache)),
         searcher.index().settings().sort_by_field.as_ref(),
     ) else {
@@ -136,7 +137,7 @@ impl FastNumericSortCollector {
     pub(super) fn try_new(
         sort_specs: &[SortSpec],
         limit: usize,
-        track_total_hits: bool,
+        track_total_hits: CountMode,
         fast_field_cache: Option<Arc<FastFieldCache>>,
         index_sort: Option<&IndexSortByField>,
     ) -> Option<Self> {
@@ -159,6 +160,12 @@ impl FastNumericSortCollector {
         };
         let index_sorted =
             index_sort.is_some_and(|s| s.field == *name && s.order.is_desc() == *desc);
+        // A full top-K already proves a smaller threshold. When there
+        // are fewer than K hits no segment can have been pruned.
+        let track_total_hits = match track_total_hits {
+            CountMode::UpTo(stop) if stop <= limit as u64 => CountMode::Off,
+            mode => mode,
+        };
         Some(Self {
             field: name.clone(),
             kind: num_kind,
@@ -202,7 +209,7 @@ impl FastNumericSortCollector {
     {
         // Only inspect the column before the first match if we can prune
         // the whole segment or use the index's existing sort order.
-        let cutoff = if self.track_total_hits {
+        let cutoff = if self.track_total_hits.enabled() {
             None
         } else {
             self.global.load()
@@ -264,11 +271,9 @@ impl FastNumericSortCollector {
 
     /// Fast path for segments whose `doc_id` order already matches the requested sort.
     ///
-    /// - When `track_total_hits == false`: pulls only the first `limit` live matching
-    ///   documents via `weight.scorer(...)` and stops immediately.
-    /// - When `track_total_hits == true`: captures only the first `limit` live matches
-    ///   and counts remaining matches via `for_each_no_score` with zero fast-field reads
-    ///   or heap operations.
+    /// Keep only the first K live hits. Stop once the page and the requested
+    /// lower bound are both known. Exact totals still require the remaining
+    /// matches, but no additional sort keys.
     fn collect_presorted_segment<T>(
         &self,
         weight: &dyn Weight,
@@ -284,19 +289,26 @@ impl FastNumericSortCollector {
         let mut top_docs: Vec<DocId> = Vec::with_capacity(self.limit.min(64));
         let mut total_matches = 0u64;
 
-        if !self.track_total_hits {
+        let stop_after = match self.track_total_hits {
+            CountMode::Off => Some(self.limit as u64),
+            CountMode::UpTo(stop) if stop <= u64::from(reader.num_docs()) => Some(stop),
+            _ => None,
+        };
+        if let Some(stop) = stop_after {
             let mut scorer = weight.scorer(reader, 1.0)?;
             let mut doc = scorer.doc();
             while doc != TERMINATED {
                 if alive.is_none_or(|bs| bs.is_alive(doc)) {
-                    top_docs.push(doc);
-                    if top_docs.len() >= self.limit {
+                    total_matches += 1;
+                    if top_docs.len() < self.limit {
+                        top_docs.push(doc);
+                    }
+                    if total_matches == stop {
                         break;
                     }
                 }
                 doc = scorer.advance();
             }
-            total_matches = top_docs.len() as u64;
         } else {
             let limit = self.limit;
             weight.for_each_no_score(reader, &mut |docs| {
@@ -804,7 +816,7 @@ impl Collector for FastNumericSortCollector {
         segment_fruits: Vec<<Self::Child as SegmentCollector>::Fruit>,
     ) -> tantivy::Result<Self::Fruit> {
         let mut sorted = merge_sorted_segments(segment_fruits, &self.sort_specs, self.limit)?;
-        if !self.track_total_hits {
+        if !self.track_total_hits.enabled() {
             // Pruning may skip entire segments, so only count the retained hits.
             sorted.total_matches = sorted.candidates.len() as u64;
         }

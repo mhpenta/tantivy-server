@@ -36,6 +36,18 @@ pub enum AppError {
     #[error("scroll cannot be combined with {0}")]
     ScrollConflict(&'static str),
 
+    /// A returned document does not match the caller's Rust type.
+    #[error("cannot decode document '{index}/{id}' into the requested type: {source}")]
+    DocumentDecode {
+        /// Physical index containing the document.
+        index: String,
+        /// Document ID within that index.
+        id: String,
+        /// Serde error describing the mismatch.
+        #[source]
+        source: serde_json::Error,
+    },
+
     /// A named result could not be decoded into the requested Rust type.
     #[error("invalid aggregation result '{name}': {source}")]
     AggregationResult {

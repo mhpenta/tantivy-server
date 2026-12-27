@@ -75,6 +75,15 @@ impl<T> TopKHeap<T> {
         }
     }
 
+    /// Once full, the worst retained entry bounds every future winner.
+    pub(crate) fn cutoff(&self) -> Option<&T> {
+        if self.items.len() == self.limit {
+            self.items.first()
+        } else {
+            None
+        }
+    }
+
     pub(super) fn into_vec(self) -> Vec<T> {
         self.items
     }

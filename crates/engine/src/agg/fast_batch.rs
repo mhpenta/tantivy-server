@@ -27,8 +27,9 @@ use tantivy::{DocAddress, DocId, Score, SegmentOrdinal, SegmentReader, Term};
 
 use cardinality::{StrCardState, U64CardState};
 
-use super::options::{FieldAggregation, MetricKind, TermsOptions};
-use super::{needs_custom_execution, AggContext};
+use super::options::{needs_custom_execution, FieldAggregation, TermsOptions};
+use super::AggContext;
+use crate::aggregation::MetricKind;
 use crate::error::Result;
 use crate::fast_field_cache::FastFieldCache;
 use crate::schema::{CompiledSchema, FieldKind};
@@ -56,7 +57,7 @@ pub(super) enum FastAggSpec<'a> {
 /// Returns a single-pass fast spec if this aggregation can join [`FastAggBatch`].
 pub(super) fn classify<'a>(
     agg: FieldAggregation<'a>,
-    raw_obj: &Map<String, Value>,
+    raw_obj: Option<&Map<String, Value>>,
     schema: &CompiledSchema,
     distributed: bool,
 ) -> Option<FastAggSpec<'a>> {
@@ -82,13 +83,15 @@ pub(super) fn classify<'a>(
             field,
             kind: MetricKind::Cardinality,
         } => {
-            let def = raw_obj.get("cardinality")?.as_object()?;
             // Defer `missing` or extra options to Tantivy's native cardinality collector.
-            if !def
-                .keys()
-                .all(|k| matches!(k.as_str(), "field" | "precision_threshold"))
-            {
-                return None;
+            if let Some(obj) = raw_obj {
+                let def = obj.get("cardinality")?.as_object()?;
+                if !def
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "field" | "precision_threshold"))
+                {
+                    return None;
+                }
             }
             let kind = match schema.field_spec(field)?.kind {
                 FieldKind::Keyword => FastCardinalityKind::Keyword,
@@ -474,6 +477,7 @@ mod tests {
     use tantivy::Index;
 
     use crate::agg::{execute_aggregations_with_count, AggContext};
+    use crate::aggregation::Definitions;
     use crate::fast_field_cache::FastFieldCache;
     use crate::schema::CompiledSchema;
 
@@ -526,12 +530,13 @@ mod tests {
             schema: &schema,
             index: &index,
             index_name: "test",
+            deadline: Default::default(),
             compiled: None,
             force_scoring: false,
             fast_field_cache: Some(&cache),
             executor: None,
         };
-        let res = execute_aggregations_with_count(&aggs, &[ctx], true).unwrap();
+        let res = execute_aggregations_with_count(Definitions::Raw(&aggs), &[ctx], true).unwrap();
         assert_eq!(res.total, 120);
         assert_eq!(res.values["unique_docs"]["value"], 15);
         assert_eq!(res.values["unique_ciks"]["value"], 5);
@@ -590,6 +595,7 @@ mod tests {
             schema: &schema,
             index: &empty_index,
             index_name: "empty",
+            deadline: Default::default(),
             compiled: None,
             force_scoring: false,
             fast_field_cache: None,
@@ -601,6 +607,7 @@ mod tests {
             schema: &schema,
             index: &populated_index,
             index_name: "populated",
+            deadline: Default::default(),
             compiled: None,
             force_scoring: false,
             fast_field_cache: None,
@@ -608,7 +615,8 @@ mod tests {
         };
 
         // 1. Single empty index returns zero counts and empty buckets.
-        let empty_only = execute_aggregations_with_count(&aggs, &[empty_ctx()], true).unwrap();
+        let empty_only =
+            execute_aggregations_with_count(Definitions::Raw(&aggs), &[empty_ctx()], true).unwrap();
         assert_eq!(empty_only.total, 0);
         assert_eq!(
             serde_json::Value::Object(empty_only.values.clone()),
@@ -629,17 +637,31 @@ mod tests {
         );
 
         // 2. Multiple empty indexes also return the same zeroed structure.
-        let two_empty =
-            execute_aggregations_with_count(&aggs, &[empty_ctx(), empty_ctx()], true).unwrap();
+        let two_empty = execute_aggregations_with_count(
+            Definitions::Raw(&aggs),
+            &[empty_ctx(), empty_ctx()],
+            true,
+        )
+        .unwrap();
         assert_eq!(two_empty.total, 0);
         assert_eq!(two_empty.values, empty_only.values);
 
         // 3. Multi-index aggregation is identical whether empty index is first, last, or omitted.
-        let pop_only = execute_aggregations_with_count(&aggs, &[populated_ctx()], true).unwrap();
-        let empty_first =
-            execute_aggregations_with_count(&aggs, &[empty_ctx(), populated_ctx()], true).unwrap();
-        let empty_last =
-            execute_aggregations_with_count(&aggs, &[populated_ctx(), empty_ctx()], true).unwrap();
+        let pop_only =
+            execute_aggregations_with_count(Definitions::Raw(&aggs), &[populated_ctx()], true)
+                .unwrap();
+        let empty_first = execute_aggregations_with_count(
+            Definitions::Raw(&aggs),
+            &[empty_ctx(), populated_ctx()],
+            true,
+        )
+        .unwrap();
+        let empty_last = execute_aggregations_with_count(
+            Definitions::Raw(&aggs),
+            &[populated_ctx(), empty_ctx()],
+            true,
+        )
+        .unwrap();
 
         assert_eq!(pop_only.total, 10);
         assert_eq!(empty_first.total, 10);

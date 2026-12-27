@@ -13,6 +13,40 @@ use crate::{
 use chrono::Utc;
 use tantivy::{collector::Count, query::AllQuery};
 
+/// Number of live matches needed to prove the public total. For a
+/// threshold of N, match N + 1 distinguishes equality from a lower bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CountMode {
+    Off,
+    Exact,
+    UpTo(u64),
+}
+
+impl From<super::TrackTotalHits> for CountMode {
+    fn from(request: super::TrackTotalHits) -> Self {
+        use super::TrackTotalHits::{Enabled, Threshold};
+        match request {
+            Enabled(false) | Threshold(0) => Self::Off,
+            Enabled(true) | Threshold(u64::MAX) => Self::Exact,
+            Threshold(n) => Self::UpTo(n + 1),
+        }
+    }
+}
+
+impl CountMode {
+    pub(crate) fn enabled(self) -> bool {
+        self != Self::Off
+    }
+
+    pub(super) fn remaining(self, observed: u64) -> Self {
+        match self {
+            Self::UpTo(stop) if observed >= stop => Self::Off,
+            Self::UpTo(stop) => Self::UpTo(stop - observed),
+            mode => mode,
+        }
+    }
+}
+
 impl ManagedIndex {
     /// Count matches for an owned query, or all documents for `None`.
     ///
@@ -62,4 +96,39 @@ impl ManagedIndex {
         })
         .await
     }
+}
+
+/// One live match beyond the threshold distinguishes an exact total from
+/// a lower bound. Do not finish the segment or open later ones once proven.
+pub(super) fn count_up_to(ctx: super::SearchContext<'_>, stop: u64) -> Result<u64> {
+    use tantivy::query::EnableScoring;
+    use tantivy::COLLECT_BLOCK_BUFFER_LEN;
+
+    let searcher = ctx.hit.searcher;
+    let weight = ctx.query.weight(if ctx.scores.requires_scoring() {
+        EnableScoring::enabled_from_searcher(searcher)
+    } else {
+        EnableScoring::disabled_from_searcher(searcher)
+    })?;
+    let mut docs = [0; COLLECT_BLOCK_BUFFER_LEN];
+    let mut total = 0u64;
+    for segment in searcher.segment_readers() {
+        ctx.hit.deadline.check()?;
+        let mut scorer = weight.scorer(segment, 1.0)?;
+        let alive = segment.alive_bitset();
+        loop {
+            let n = scorer.fill_buffer(&mut docs);
+            if n == 0 {
+                break;
+            }
+            total += match alive {
+                Some(bits) => docs[..n].iter().filter(|&&d| bits.is_alive(d)).count() as u64,
+                None => n as u64,
+            };
+            if total >= stop {
+                return Ok(stop);
+            }
+        }
+    }
+    Ok(total)
 }

@@ -1,12 +1,11 @@
 //! Route each aggregation to its collector and scope nested queries to their parent buckets.
 
 mod composite;
-pub(super) mod dates;
+mod dates;
 mod fast_batch;
 mod filters;
 mod native;
 mod options;
-pub use options::BucketOrder;
 mod significant;
 mod stored;
 mod terms;
@@ -15,11 +14,13 @@ mod top_hits;
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
+use tantivy::aggregation::agg_req::Aggregations as NativeAggregations;
 use tantivy::collector::Count;
 use tantivy::query::{BooleanQuery, Occur, Query};
 use tantivy::{Executor, Index, Searcher};
 
-use self::options::FieldAggregation;
+use self::options::{sub_aggs, CustomAggregation, FieldAggregation};
+use crate::aggregation::{Definitions, Input};
 use crate::error::{AppError, Result};
 use crate::fast_field_cache::FastFieldCache;
 use crate::query::{compile_query, CompiledQuery};
@@ -31,6 +32,7 @@ use crate::search::{
 
 #[derive(Clone, Copy)]
 pub(super) struct AggContext<'a> {
+    pub(super) deadline: crate::search::Deadline,
     pub(super) query: &'a dyn Query,
     pub(super) searcher: &'a Searcher,
     pub(super) schema: &'a CompiledSchema,
@@ -63,20 +65,20 @@ pub(super) struct CountedAggregations {
 
 /// Reduce all matching shards before formatting the response.
 pub(super) fn execute_aggregations(
-    aggs_raw: &Map<String, Value>,
+    definitions: Definitions<'_>,
     shards: &[AggContext<'_>],
 ) -> Result<Map<String, Value>> {
-    Ok(execute_aggregations_inner(aggs_raw, shards, false)?.value)
+    Ok(execute_aggregations_inner(definitions, shards, false)?.value)
 }
 
 /// Execute aggregations AND return the total document count for `base_query` in a single
 /// search pass whenever possible (used when `size == 0` and `track_total_hits == true`).
 pub(super) fn execute_aggregations_with_count(
-    aggs_raw: &Map<String, Value>,
+    definitions: Definitions<'_>,
     shards: &[AggContext<'_>],
     track_total_hits: bool,
 ) -> Result<CountedAggregations> {
-    let partial = execute_aggregations_inner(aggs_raw, shards, track_total_hits)?;
+    let partial = execute_aggregations_inner(definitions, shards, track_total_hits)?;
     let total = match (track_total_hits, partial.total) {
         (false, _) => 0,
         (true, Some(count)) => count,
@@ -91,12 +93,12 @@ pub(super) fn execute_aggregations_with_count(
 struct ClassifiedAggs<'a> {
     fast_batch: Vec<(&'a str, fast_batch::FastAggSpec<'a>)>,
     stored_fallback: Vec<(&'a str, FieldAggregation<'a>)>,
-    native_json: Map<String, Value>,
-    custom: Vec<(&'a String, &'a Map<String, Value>)>,
+    native_aggs: NativeAggregations,
+    custom: Vec<(&'a str, CustomAggregation<'a>)>,
 }
 
 fn classify_aggregations<'a>(
-    aggs_raw: &'a Map<String, Value>,
+    definitions: Definitions<'a>,
     shards: &[AggContext<'_>],
 ) -> Result<ClassifiedAggs<'a>> {
     let first_schema = shards
@@ -105,45 +107,47 @@ fn classify_aggregations<'a>(
         .schema;
     let mut fast_batch = Vec::new();
     let mut stored_fallback = Vec::new();
-    let mut native_json = Map::new();
+    let mut native_aggs = NativeAggregations::default();
     let mut custom = Vec::new();
 
-    for (name, def) in aggs_raw {
-        let obj = def
-            .as_object()
-            .ok_or_else(|| AppError::Invalid(format!("aggregation '{name}' must be an object")))?;
+    for (name, def) in definitions.iter() {
+        let raw = match def {
+            Input::Raw(value) => Some(value.as_object().ok_or_else(|| {
+                AppError::Invalid(format!("aggregation '{name}' must be an object"))
+            })?),
+            Input::Typed(_) => None,
+        };
         let schema = if shards.len() > 1 {
-            aggregation_schema(obj, shards)?.unwrap_or(first_schema)
+            aggregation_schema(def.field(), shards)?.unwrap_or(first_schema)
         } else {
             first_schema
         };
-        if is_custom(obj) {
-            custom.push((name, obj));
+        if let Some(agg) = def.custom() {
+            custom.push((name, agg));
             continue;
         }
-        if let Some(agg) = FieldAggregation::parse(obj) {
+        if let Some(agg) = FieldAggregation::from_definition(def) {
             if agg.needs_source(schema) {
-                stored_fallback.push((name.as_str(), agg));
+                stored_fallback.push((name, agg));
                 continue;
             }
-            if let Some(spec) = fast_batch::classify(agg, obj, schema, shards.len() > 1) {
-                fast_batch.push((name.as_str(), spec));
+            if let Some(spec) = fast_batch::classify(agg, raw, schema, shards.len() > 1) {
+                fast_batch.push((name, spec));
                 continue;
             }
         }
-        if native::supports(obj) {
-            native_json.insert(name.clone(), native::normalize(def)?);
-        } else {
+        if raw.is_some_and(|obj| !native::supports(obj)) {
             return Err(AppError::Invalid(format!(
                 "unsupported aggregation '{name}'"
             )));
         }
+        native_aggs.insert(name.to_owned(), native::definition(def)?);
     }
 
     Ok(ClassifiedAggs {
         fast_batch,
         stored_fallback,
-        native_json,
+        native_aggs,
         custom,
     })
 }
@@ -153,7 +157,7 @@ fn classify_aggregations<'a>(
 /// stored-source fallback or custom aggregations.
 pub(super) fn execute_hits_and_aggregations(
     ctx: SearchContext<'_>,
-    aggs_raw: &Map<String, Value>,
+    definitions: Definitions<'_>,
     agg_ctx: AggContext<'_>,
     executor: Option<&Executor>,
 ) -> Result<(HitResult, Map<String, Value>)> {
@@ -161,18 +165,18 @@ pub(super) fn execute_hits_and_aggregations(
     let ClassifiedAggs {
         fast_batch,
         stored_fallback,
-        native_json,
+        native_aggs,
         custom,
-    } = classify_aggregations(aggs_raw, &shards)?;
+    } = classify_aggregations(definitions, &shards)?;
 
-    let mut out = Map::with_capacity(aggs_raw.len());
+    let mut out = Map::with_capacity(definitions.len());
     let mut precollected_stored_addrs = None;
     let capture_limit = (!stored_fallback.is_empty()).then_some(stored::MAX_STORED_AGG_DOCS);
 
-    let hit_result = match (!fast_batch.is_empty(), !native_json.is_empty()) {
+    let hit_result = match (!fast_batch.is_empty(), !native_aggs.is_empty()) {
         (true, true) => {
             let fast_col = fast_batch::build_collector(&fast_batch, agg_ctx, false, capture_limit);
-            let native_col = native::build_collector(native_json)?;
+            let native_col = native::build_collector(native_aggs);
             let (hits, (fast_fruit, native_res)) =
                 execute_single_index_hits_with_collector(ctx, (fast_col, native_col), executor)?;
             let batch = fast_batch::finish_single_shard(
@@ -205,7 +209,7 @@ pub(super) fn execute_hits_and_aggregations(
             hits
         }
         (false, true) => {
-            let native_col = native::build_collector(native_json)?;
+            let native_col = native::build_collector(native_aggs);
             let (hits, native_res) =
                 execute_single_index_hits_with_collector(ctx, native_col, executor)?;
             native::write_results(native_res, &mut out)?;
@@ -225,24 +229,28 @@ pub(super) fn execute_hits_and_aggregations(
     }
 
     for (name, def) in custom {
+        ctx.hit.deadline.check()?;
         let result = execute_custom_agg(def, &shards)?;
-        out.insert(name.clone(), result.value);
+        out.insert(name.to_owned(), result.value);
     }
 
     Ok((hit_result, out))
 }
 
 fn execute_aggregations_inner(
-    aggs_raw: &Map<String, Value>,
+    definitions: Definitions<'_>,
     shards: &[AggContext<'_>],
     need_count: bool,
 ) -> Result<PartialAggregation<Map<String, Value>>> {
+    if let Some(first) = shards.first() {
+        first.deadline.check()?;
+    }
     let ClassifiedAggs {
         fast_batch: fast_batch_aggs,
         stored_fallback: stored_fallback_aggs,
-        native_json: native_aggs_json,
+        native_aggs,
         custom: custom_aggs,
-    } = classify_aggregations(aggs_raw, shards)?;
+    } = classify_aggregations(definitions, shards)?;
 
     let mut out = Map::new();
     let mut counted_total: Option<u64> = None;
@@ -263,9 +271,9 @@ fn execute_aggregations_inner(
     }
 
     // 2. Run native Tantivy aggregations in a single fast-field pass (combined with Count if needed).
-    if !native_aggs_json.is_empty() {
+    if !native_aggs.is_empty() {
         let count = native::execute(
-            native_aggs_json,
+            native_aggs,
             shards,
             need_count && counted_total.is_none(),
             &mut out,
@@ -289,9 +297,10 @@ fn execute_aggregations_inner(
 
     // 4. Run custom aggregations (`filter`, `top_hits`, calendar `date_histogram`, `date_range`).
     for (name, def) in custom_aggs {
+        shards[0].deadline.check()?;
         let result = execute_custom_agg(def, shards)?;
         counted_total = counted_total.or(result.total);
-        out.insert(name.clone(), result.value);
+        out.insert(name.to_owned(), result.value);
     }
 
     Ok(PartialAggregation {
@@ -304,10 +313,10 @@ fn execute_aggregations_inner(
 // independently of index order. A stored-only mapping needs the source
 // fallback across the whole request, even if another shard has doc values.
 fn aggregation_schema<'a>(
-    obj: &Map<String, Value>,
+    field: Option<&str>,
     shards: &[AggContext<'a>],
 ) -> Result<Option<&'a CompiledSchema>> {
-    let Some(field) = obj.values().find_map(|opts| opts.get("field")?.as_str()) else {
+    let Some(field) = field else {
         return Ok(None);
     };
     let mut mapped = shards
@@ -333,34 +342,6 @@ fn bucket_response(buckets: Vec<Value>) -> Value {
     let mut out = Map::new();
     out.insert("buckets".into(), Value::Array(buckets));
     Value::Object(out)
-}
-
-fn sub_aggs(obj: &Map<String, Value>) -> Option<&Map<String, Value>> {
-    obj.get("aggs")
-        .or_else(|| obj.get("aggregations"))
-        .and_then(Value::as_object)
-        .filter(|aggs| !aggs.is_empty())
-}
-
-fn is_custom(obj: &Map<String, Value>) -> bool {
-    obj.contains_key("significant_text")
-        || obj.contains_key("filters")
-        || obj.contains_key("composite")
-        || obj.contains_key("filter")
-        || obj.contains_key("top_hits")
-        || obj.contains_key("date_range")
-        || obj
-            .get("date_histogram")
-            .and_then(Value::as_object)
-            .is_some_and(|dh| dh.contains_key("calendar_interval"))
-}
-
-fn needs_custom_execution(subs: &Map<String, Value>, schema: &CompiledSchema) -> bool {
-    subs.values().filter_map(Value::as_object).any(|obj| {
-        is_custom(obj)
-            || FieldAggregation::parse(obj).is_some_and(|agg| agg.needs_source(schema))
-            || sub_aggs(obj).is_some_and(|nested| needs_custom_execution(nested, schema))
-    })
 }
 
 // Both clauses contribute to scoring for nested top_hits.
@@ -391,7 +372,7 @@ fn count_shards(shards: &[AggContext<'_>]) -> Result<u64> {
 // the reduced bucket set is paged, so no shard can drop a global winner.
 fn children(
     shards: &[AggContext<'_>],
-    subs: &Map<String, Value>,
+    subs: Definitions<'_>,
     filter: impl Fn(AggContext<'_>) -> Result<Box<dyn Query>>,
 ) -> Result<Map<String, Value>> {
     if let [ctx] = shards {
@@ -417,9 +398,15 @@ fn children(
 }
 
 fn execute_custom_agg(
-    obj: &Map<String, Value>,
+    def: CustomAggregation<'_>,
     shards: &[AggContext<'_>],
 ) -> Result<PartialAggregation<Value>> {
+    let obj = match def {
+        CustomAggregation::Calendar(bucket, interval) => {
+            return dates::calendar(bucket, interval, shards)
+        }
+        CustomAggregation::Raw(obj) => obj,
+    };
     if let Some(dh_obj) = obj.get("date_histogram").and_then(Value::as_object) {
         return dates::histogram(dh_obj, sub_aggs(obj), shards);
     }
@@ -452,7 +439,7 @@ fn execute_custom_agg(
 
 fn filter_bucket(
     filter_q_raw: &Value,
-    subs: Option<&Map<String, Value>>,
+    subs: Option<Definitions<'_>>,
     shards: &[AggContext<'_>],
     keyed: bool,
 ) -> Result<Map<String, Value>> {
@@ -520,63 +507,68 @@ fn filter_bucket(
 
 // Validate these shapes before routing to a native or custom collector. In
 // particular, an empty parent must not mask an unsupported nested composite.
-pub(super) fn validate_screens(aggs: &Map<String, Value>) -> Result<()> {
-    fn visit(aggs: &Map<String, Value>, root: bool, fanout: usize) -> Result<()> {
-        for raw in aggs.values() {
-            let Some(obj) = raw.as_object() else {
-                continue;
+pub(super) fn validate_screens(aggs: Definitions<'_>) -> Result<()> {
+    fn visit(aggs: Definitions<'_>, root: bool, fanout: usize) -> Result<()> {
+        for (_, def) in aggs.iter() {
+            let next = match def {
+                Input::Raw(Value::Object(obj)) => validate_raw_screen(obj, root, fanout)?,
+                _ => fanout,
             };
-            if obj.contains_key("significant_text") && (!root || obj.len() != 1) {
-                return Err(AppError::Invalid(
-                    "significant_text requires a top-level aggregation without children".into(),
-                ));
-            }
-            let mut next = fanout;
-            if obj.contains_key("filters") || obj.contains_key("composite") {
-                let kind = if obj.contains_key("filters") {
-                    "filters"
-                } else {
-                    "composite"
-                };
-                if obj
-                    .keys()
-                    .any(|k| k != kind && k != "aggs" && k != "aggregations")
-                    || (obj.contains_key("aggs") && obj.contains_key("aggregations"))
-                {
-                    return Err(AppError::Invalid(format!(
-                        "unsupported or conflicting {kind} aggregation options"
-                    )));
-                }
-                if let Some(sub) = obj.get("aggs").or_else(|| obj.get("aggregations")) {
-                    if !sub.is_object() {
-                        return Err(AppError::Invalid(
-                            "sub-aggregations must be an object".into(),
-                        ));
-                    }
-                }
-                if kind == "composite" && (!root || sub_aggs(obj).is_some()) {
-                    return Err(AppError::Invalid(
-                        "composite must be a top-level aggregation without children".into(),
-                    ));
-                }
-                if let Some(named) = obj
-                    .get("filters")
-                    .and_then(|f| f.get("filters"))
-                    .and_then(Value::as_object)
-                {
-                    next = fanout.saturating_mul(named.len() + 1);
-                    if next > 1024 {
-                        return Err(AppError::Invalid(
-                            "nested filters exceed the bucket limit".into(),
-                        ));
-                    }
-                }
-            }
-            if let Some(sub) = sub_aggs(obj) {
+            if let Some(sub) = def.children() {
                 visit(sub, false, next)?;
             }
         }
         Ok(())
     }
     visit(aggs, true, 1)
+}
+
+fn validate_raw_screen(obj: &Map<String, Value>, root: bool, fanout: usize) -> Result<usize> {
+    if obj.contains_key("significant_text") && (!root || obj.len() != 1) {
+        return Err(AppError::Invalid(
+            "significant_text requires a top-level aggregation without children".into(),
+        ));
+    }
+    let mut next = fanout;
+    if obj.contains_key("filters") || obj.contains_key("composite") {
+        let kind = if obj.contains_key("filters") {
+            "filters"
+        } else {
+            "composite"
+        };
+        if obj
+            .keys()
+            .any(|k| k != kind && k != "aggs" && k != "aggregations")
+            || (obj.contains_key("aggs") && obj.contains_key("aggregations"))
+        {
+            return Err(AppError::Invalid(format!(
+                "unsupported or conflicting {kind} aggregation options"
+            )));
+        }
+        if let Some(sub) = obj.get("aggs").or_else(|| obj.get("aggregations")) {
+            if !sub.is_object() {
+                return Err(AppError::Invalid(
+                    "sub-aggregations must be an object".into(),
+                ));
+            }
+        }
+        if kind == "composite" && (!root || sub_aggs(obj).is_some()) {
+            return Err(AppError::Invalid(
+                "composite must be a top-level aggregation without children".into(),
+            ));
+        }
+        if let Some(named) = obj
+            .get("filters")
+            .and_then(|f| f.get("filters"))
+            .and_then(Value::as_object)
+        {
+            next = fanout.saturating_mul(named.len() + 1);
+            if next > 1024 {
+                return Err(AppError::Invalid(
+                    "nested filters exceed the bucket limit".into(),
+                ));
+            }
+        }
+    }
+    Ok(next)
 }

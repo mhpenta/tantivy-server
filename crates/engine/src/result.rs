@@ -1,9 +1,15 @@
-use super::{search::SearchHit, TrackTotalHits};
+use super::{
+    search::{Deadline, DecodeProjected, HitSource, SearchHit},
+    InnerHits, TrackTotalHits,
+};
+use crate::error::Result;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
+use std::time::Instant;
 
 #[derive(Default)]
 pub(super) struct SearchResult {
-    pub(super) hits: Vec<SearchHit>,
+    pub(super) hits: Vec<SearchHit<HitSource>>,
     pub(super) total: u64,
     pub(super) max_score: Option<f64>,
     pub(super) aggs: Option<Map<String, Value>>,
@@ -30,7 +36,7 @@ impl TrackTotalHits {
 
 /// A page of search results, including optional cursor and aggregation data.
 #[derive(Debug)]
-pub struct SearchResponse {
+pub struct SearchResponse<T = Value> {
     /// Elapsed search time in milliseconds.
     pub took_ms: u64,
     /// Number of physical indexes searched.
@@ -42,26 +48,83 @@ pub struct SearchResponse {
     /// Highest reported score, when available.
     pub max_score: Option<f64>,
     /// This page's hits in result order.
-    pub hits: Vec<SearchHit>,
+    pub hits: Vec<SearchHit<T>>,
     /// Raw named results. Use [`Self::aggregation`] for typed access.
     pub aggregations: Option<Map<String, Value>>,
 }
 
-impl SearchResult {
-    pub(super) fn finish(
+pub(crate) fn decode_hits<T: DeserializeOwned>(
+    hits: impl IntoIterator<Item = SearchHit<HitSource>>,
+    projected: DecodeProjected<T>,
+    deadline: Deadline,
+) -> Result<Vec<SearchHit<T>>> {
+    hits.into_iter()
+        .map(|hit| hit.decode(projected, deadline))
+        .collect()
+}
+
+impl SearchHit<HitSource> {
+    fn decode<T: DeserializeOwned>(
         self,
-        took_ms: u64,
+        projected: DecodeProjected<T>,
+        deadline: Deadline,
+    ) -> Result<SearchHit<T>> {
+        deadline.check()?;
+        let source = self
+            .source
+            .map(|source| source.decode(&self.index, &self.id, projected))
+            .transpose()?;
+        let inner_hits = self
+            .inner_hits
+            .map(|groups| {
+                groups
+                    .into_iter()
+                    .map(|(name, group)| {
+                        Ok((
+                            name,
+                            InnerHits {
+                                hits: decode_hits(group.hits, projected, deadline)?,
+                                total: group.total,
+                                max_score: group.max_score,
+                            },
+                        ))
+                    })
+                    .collect::<Result<_>>()
+            })
+            .transpose()?;
+        Ok(SearchHit {
+            addr: self.addr,
+            matched_queries: self.matched_queries,
+            index: self.index,
+            id: self.id,
+            score: self.score,
+            source,
+            sort: self.sort,
+            highlight: self.highlight,
+            collapse: self.collapse,
+            inner_hits,
+        })
+    }
+}
+
+impl SearchResult {
+    pub(super) fn finish<T: DeserializeOwned>(
+        self,
+        started: Instant,
         targets: usize,
         tracking: TrackTotalHits,
-    ) -> SearchResponse {
-        SearchResponse {
-            took_ms,
+        projected: DecodeProjected<T>,
+        deadline: Deadline,
+    ) -> Result<SearchResponse<T>> {
+        let hits = decode_hits(self.hits, projected, deadline)?;
+        Ok(SearchResponse {
+            took_ms: crate::millis(started.elapsed()),
             targets,
             scroll_id: None,
             total: tracking.report(self.total),
             max_score: self.max_score,
-            hits: self.hits,
+            hits,
             aggregations: self.aggs,
-        }
+        })
     }
 }

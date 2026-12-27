@@ -3,9 +3,12 @@
 mod collapse;
 mod collector;
 mod count;
+mod deadline;
+mod distributed;
 mod executor;
 mod fast_sort;
 mod hydrate;
+mod ids;
 mod plan;
 mod request;
 mod sort;
@@ -28,16 +31,20 @@ use tantivy::{DocAddress, Executor, Score, Searcher};
 pub(super) use collapse::{execute_collapsed, CollapseSpec};
 pub use collapse::{Collapse, CollapseKey, CollapsedField, InnerHits, InnerHitsRequest};
 pub(super) use collector::SegmentSortReaders;
-use collector::SortedTopDocsCollector;
+use collector::{SortedCandidates, SortedTopDocsCollector};
+pub(crate) use count::CountMode;
+pub(crate) use deadline::Deadline;
+pub(crate) use distributed::{CandidatePage, MergeOrder};
 pub(super) use executor::{
     run_search_with_executor, segment_executor, InFlightGuard, ScoringCollector,
 };
 pub(super) use fast_sort::collect_numeric_page;
-pub(super) use hydrate::{annotate_hits, hydrate_hit};
+pub(super) use hydrate::{annotate_hits, hydrate_hit, DecodeProjected, HitSource};
 use hydrate::{hydrate_score_hits, hydrate_sorted_hits};
-pub(super) use plan::{SearchScope, ShardPlan};
+pub(crate) use ids::page_ids;
+pub(super) use plan::{HitPage, Pagination, ScrollPage, SearchScope, ShardPlan};
 pub use request::{SearchRequest, TrackTotalHits};
-pub(super) use sort::{cmp_sort_keys, SearchAfter, SortKeys, SortOrder, SortSpec};
+pub(super) use sort::{SearchAfter, SortKeys, SortOrder, SortSpec};
 pub use sort::{Sort, SortMissing, SortValue};
 pub use source::SourceFilter;
 pub(super) use top_k::TopKHeap;
@@ -49,7 +56,7 @@ use crate::schema::CompiledSchema;
 
 /// A matching document and the optional metadata requested for it.
 #[derive(Debug, Clone)]
-pub struct SearchHit {
+pub struct SearchHit<T = Value> {
     pub(crate) addr: DocAddress,
     /// Names of query clauses that matched this document.
     pub matched_queries: Vec<Arc<str>>,
@@ -60,7 +67,7 @@ pub struct SearchHit {
     /// Relevance score when scoring is enabled.
     pub score: Option<f64>,
     /// Stored document after source filtering, omitted when disabled.
-    pub source: Option<Value>,
+    pub source: Option<T>,
     /// Complete sort tuple to pass to [`SearchRequest::with_search_after`].
     pub sort: Option<Vec<SortValue>>,
     /// Rendered snippets keyed by field name.
@@ -68,7 +75,7 @@ pub struct SearchHit {
     /// Group identity when the hit represents a collapsed group.
     pub collapse: Option<CollapsedField>,
     /// Requested group expansions keyed by inner hit name.
-    pub inner_hits: Option<BTreeMap<String, InnerHits>>,
+    pub inner_hits: Option<BTreeMap<String, InnerHits<T>>>,
 }
 
 /// Per-phase execution timings captured during single-index hit execution.
@@ -89,6 +96,8 @@ pub(super) struct HitContext<'a> {
     pub(super) searcher: &'a Searcher,
     pub(super) schema: &'a CompiledSchema,
     pub(super) index_name: &'a str,
+    pub(super) deadline: Deadline,
+    pub(super) fast_field_cache: Option<&'a Arc<FastFieldCache>>,
     pub(super) source_filter: &'a SourceFilter,
     pub(super) highlight: Option<HighlightContext<'a>>,
 }
@@ -137,18 +146,17 @@ pub(super) struct SearchContext<'a> {
     pub(super) query: &'a dyn Query,
     pub(super) from: usize,
     pub(super) size: usize,
-    pub(super) track_total_hits: bool,
+    pub(super) track_total_hits: CountMode,
     pub(super) scores: ScoreMode,
     pub(super) sort: &'a SortOrder,
     pub(super) search_after: Option<&'a SearchAfter>,
     // Inner hits can request highlighting independently of the outer hits.
     pub(super) collapse: Option<(&'a CollapseSpec, &'a HighlightSpec)>,
-    pub(super) fast_field_cache: Option<&'a Arc<FastFieldCache>>,
 }
 
 #[derive(Default)]
 pub(super) struct HitResult {
-    pub(super) hits: Vec<SearchHit>,
+    pub(super) hits: Vec<SearchHit<HitSource>>,
     pub(super) total: u64,
     pub(super) max_score: Option<f64>,
     pub(super) timings: HitPhaseTimings,
@@ -176,7 +184,7 @@ impl SearchContext<'_> {
                 self.sort.specs(),
                 limit,
                 self.track_total_hits,
-                self.fast_field_cache.cloned(),
+                self.hit.fast_field_cache.cloned(),
                 self.hit.searcher.index().settings().sort_by_field.as_ref(),
             ) {
                 return HitPlan::Numeric(collector);
@@ -187,84 +195,99 @@ impl SearchContext<'_> {
             sort_specs: Arc::from(self.sort.specs()),
             search_after: self.search_after.cloned(),
             scores: self.scores,
-            fast_field_cache: self.fast_field_cache.cloned(),
+            fast_field_cache: self.hit.fast_field_cache.cloned(),
         })
     }
+}
+
+// Keep Tantivy's score-only result compact. Single-index searches can
+// hydrate it directly, and distributed searches can merge it before I/O.
+enum Candidates {
+    Count(u64),
+    Scored {
+        docs: Vec<(Score, DocAddress)>,
+        total: u64,
+    },
+    Sorted(SortedCandidates),
 }
 
 pub(super) fn execute_single_index_hits(
     ctx: SearchContext<'_>,
     executor: Option<&Executor>,
 ) -> Result<HitResult> {
-    let HitContext { searcher, .. } = ctx.hit;
-    let SearchContext {
-        query,
-        size,
-        track_total_hits,
-        scores,
-        ..
-    } = ctx;
     if let Some((spec, _)) = ctx.collapse {
         return execute_collapsed(&[ctx], spec);
     }
+    let start = Instant::now();
+    let candidates = collect_candidates(ctx, executor)?;
+    let search_ms = crate::millis(start.elapsed());
+    match candidates {
+        Candidates::Count(total) => Ok(HitResult {
+            total,
+            timings: HitPhaseTimings {
+                search_ms,
+                hydrate_ms: 0,
+            },
+            ..Default::default()
+        }),
+        Candidates::Scored { docs, total } => hydrate_score_hits(ctx, docs, total, search_ms),
+        Candidates::Sorted(sorted) => hydrate_sorted_hits(ctx, sorted, search_ms),
+    }
+}
 
-    if size == 0 {
-        let t_search = Instant::now();
-        let total = if track_total_hits {
-            if scores.requires_scoring() {
+fn collect_candidates(ctx: SearchContext<'_>, executor: Option<&Executor>) -> Result<Candidates> {
+    let searcher = ctx.hit.searcher;
+    let query = ctx.query;
+    if ctx.size == 0 {
+        let total = match ctx.track_total_hits {
+            CountMode::Off => 0,
+            CountMode::UpTo(limit) if limit <= searcher.num_docs() => {
+                count::count_up_to(ctx, limit)?
+            }
+            _ if ctx.scores.requires_scoring() => {
                 run_search_with_executor(searcher, query, &ScoringCollector(Count), executor)?
                     as u64
-            } else {
-                run_search_with_executor(searcher, query, &Count, executor)? as u64
             }
-        } else {
-            0
+            _ => run_search_with_executor(searcher, query, &Count, executor)? as u64,
         };
-        let timings = HitPhaseTimings {
-            search_ms: crate::millis(t_search.elapsed()),
-            hydrate_ms: 0,
-        };
-        return Ok(HitResult {
-            total,
-            timings,
-            ..Default::default()
-        });
+        return Ok(Candidates::Count(total));
     }
-
-    let plan = ctx.hit_plan();
-    let t_search = Instant::now();
-    let sorted = match plan {
+    match ctx.hit_plan() {
         HitPlan::Score { limit } => {
-            let (top_docs, total): (Vec<(Score, DocAddress)>, u64) = if track_total_hits {
-                let (td, cnt) = run_search_with_executor(
-                    searcher,
-                    query,
-                    &(TopDocs::with_limit(limit).order_by_score(), Count),
-                    executor,
-                )?;
-                (td, cnt as u64)
-            } else {
-                let td = run_search_with_executor(
-                    searcher,
-                    query,
-                    &TopDocs::with_limit(limit).order_by_score(),
-                    executor,
-                )?;
-                let cnt = td.len() as u64;
-                (td, cnt)
+            let top = TopDocs::with_limit(limit).order_by_score();
+            let (docs, total) = match ctx.track_total_hits {
+                CountMode::Off => {
+                    let docs = run_search_with_executor(searcher, query, &top, executor)?;
+                    let total = docs.len() as u64;
+                    (docs, total)
+                }
+                // A full window may itself prove the lower bound. Only
+                // probe further when the retained hits leave it undecided.
+                CountMode::UpTo(n) if n <= searcher.num_docs() => {
+                    let docs = run_search_with_executor(searcher, query, &top, executor)?;
+                    let kept = docs.len() as u64;
+                    let total = if docs.len() == limit && kept < n {
+                        count::count_up_to(ctx, n)?
+                    } else {
+                        kept
+                    };
+                    (docs, total)
+                }
+                _ => {
+                    let (docs, count) =
+                        run_search_with_executor(searcher, query, &(top, Count), executor)?;
+                    (docs, count as u64)
+                }
             };
-            let search_ms = crate::millis(t_search.elapsed());
-            return hydrate_score_hits(ctx, top_docs, total, search_ms);
+            Ok(Candidates::Scored { docs, total })
         }
-
-        HitPlan::Numeric(collector) => {
-            run_search_with_executor(searcher, query, &collector, executor)?
-        }
-        HitPlan::Sorted(collector) => {
-            run_search_with_executor(searcher, query, &collector, executor)?
-        }
-    };
-    hydrate_sorted_hits(ctx, sorted, crate::millis(t_search.elapsed()))
+        HitPlan::Numeric(collector) => Ok(Candidates::Sorted(run_search_with_executor(
+            searcher, query, &collector, executor,
+        )?)),
+        HitPlan::Sorted(collector) => Ok(Candidates::Sorted(run_search_with_executor(
+            searcher, query, &collector, executor,
+        )?)),
+    }
 }
 
 /// Executes single-index hits together with an additional Tantivy `Collector` (typically
@@ -287,7 +310,7 @@ pub(super) fn execute_single_index_hits_with_collector<C: Collector>(
     let (sorted, extra_fruit) = match plan {
         HitPlan::Score { limit } => {
             let (top_docs, total, extra_fruit): (Vec<(Score, DocAddress)>, u64, C::Fruit) =
-                if track_total_hits {
+                if track_total_hits.enabled() {
                     let ((td, cnt), ef) = run_search_with_executor(
                         searcher,
                         query,

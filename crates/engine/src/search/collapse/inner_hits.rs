@@ -5,8 +5,8 @@ use super::options::InnerHitsSpec;
 use super::{visit_collapsed, CollapseKey, CollapseSpec, GroupMember, GroupState, InnerHits};
 use crate::error::Result;
 use crate::search::{
-    hydrate_hit, HighlightContext, HitContext, SearchContext, SegmentSortReaders, SortKeys,
-    SortSpec, TopKHeap,
+    hydrate_hit, page_ids, HighlightContext, HitContext, HitSource, SearchContext,
+    SegmentSortReaders, SortKeys, SortSpec, TopKHeap,
 };
 
 // Revisit only the requested groups for inner ranking, including members
@@ -87,7 +87,7 @@ impl InnerPage {
         self,
         contexts: &[SearchContext<'_>],
         ih: &InnerHitsSpec,
-    ) -> Result<InnerHits> {
+    ) -> Result<InnerHits<HitSource>> {
         let Self {
             total,
             max_score,
@@ -95,8 +95,26 @@ impl InnerPage {
         } = self;
         let expose_score = SortSpec::includes_score(ih.sort.specs());
         let ranked = best.into_sorted_vec(|a, b| Self::compare(a, b, ih));
-        let mut hits = Vec::with_capacity(ih.size.min(ranked.len()));
-        for (member, keys) in ranked.into_iter().skip(ih.from).take(ih.size) {
+        let reader = |shard: usize| HitContext {
+            source_filter: &ih.source_filter,
+            highlight: ih
+                .highlight
+                .as_ref()
+                .zip(contexts[shard].collapse)
+                .map(|(request, (_, spec))| HighlightContext { request, spec }),
+            ..contexts[shard].hit
+        };
+        let mut ids = page_ids(
+            reader,
+            ranked
+                .iter()
+                .skip(ih.from)
+                .take(ih.size)
+                .map(|(member, _)| (member.shard, member.addr)),
+        )?;
+        let page = ranked.into_iter().skip(ih.from).take(ih.size);
+        let mut hits = Vec::with_capacity(page.len());
+        for (member, keys) in page {
             let GroupMember { shard, addr, score } = member;
             let hit_score = if expose_score {
                 Some(score as f64)
@@ -108,23 +126,13 @@ impl InnerPage {
             } else {
                 None
             };
-            let h = hydrate_hit(
-                HitContext {
-                    source_filter: &ih.source_filter,
-                    highlight: ih
-                        .highlight
-                        .as_ref()
-                        .zip(contexts[shard].collapse)
-                        .map(|(request, (_, spec))| HighlightContext { request, spec }),
-                    ..contexts[shard].hit
-                },
+            hits.push(hydrate_hit(
+                reader(shard),
                 addr,
                 hit_score,
                 sort_out,
-                None,
-                None,
-            )?;
-            hits.push(h);
+                ids.next(),
+            )?);
         }
         Ok(InnerHits {
             total,

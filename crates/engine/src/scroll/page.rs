@@ -1,8 +1,9 @@
 use super::{ScrollContext, ScrollCursor, ScrollProgress, ScrollStats};
 use crate::error::{AppError, Result};
+use crate::result::decode_hits;
 use crate::search::{
-    annotate_hits, collect_numeric_page, hydrate_hit, HighlightContext, HitContext, SearchHit,
-    SegmentSortReaders, SortOrder, TopKHeap,
+    annotate_hits, collect_numeric_page, hydrate_hit, page_ids, Deadline, DecodeProjected,
+    HighlightContext, HitContext, HitSource, SearchHit, SegmentSortReaders, SortOrder, TopKHeap,
 };
 use crate::{SearchResponse, SortValue};
 use std::time::Instant;
@@ -11,9 +12,22 @@ use tantivy::{DocAddress, Score, COLLECT_BLOCK_BUFFER_LEN, TERMINATED};
 
 type Candidate = (ScrollCursor, Score);
 
+impl ScrollCursor {
+    fn integer_key(&self) -> Option<i64> {
+        match self.keys {
+            super::SortKeys::Single(SortValue::I64(value)) => Some(value),
+            _ => None,
+        }
+    }
+}
+
 impl ScrollContext {
     // Advance only after the registry has accepted a fully hydrated page.
-    pub(super) fn prepare_page(&self) -> Result<(SearchResponse, ScrollProgress)> {
+    pub(super) fn prepare_page<T: serde::de::DeserializeOwned>(
+        &self,
+        projected: DecodeProjected<T>,
+        deadline: Deadline,
+    ) -> Result<(SearchResponse<T>, ScrollProgress)> {
         if self.shards.iter().any(|s| s.lifetime.strong_count() == 0) {
             return Err(AppError::ScrollNotFound);
         }
@@ -35,7 +49,8 @@ impl ScrollContext {
             .first()
             .map_or(&SortOrder::Relevance, |s| &s.sort);
 
-        let (page_candidates, observed) = self.collect_page(sort, after)?;
+        let (page_candidates, observed) = self.collect_page(sort, after, deadline)?;
+        deadline.check()?;
         let stats = stats.unwrap_or(observed);
         let next = match page_candidates.last() {
             Some((pos, _)) => ScrollProgress::Active {
@@ -45,7 +60,11 @@ impl ScrollContext {
             None => ScrollProgress::Exhausted(stats),
         };
 
-        let hits = self.hydrate_page(sort, page_candidates)?;
+        let hits = decode_hits(
+            self.hydrate_page(sort, page_candidates, deadline)?,
+            projected,
+            deadline,
+        )?;
         Ok((self.format_response(started, stats, hits), next))
     }
 
@@ -53,6 +72,7 @@ impl ScrollContext {
         &self,
         sort: &SortOrder,
         after: Option<&ScrollCursor>,
+        deadline: Deadline,
     ) -> Result<(Vec<Candidate>, ScrollStats)> {
         let specs = sort.specs();
         let expose_score = self.options.scores.returns_scores();
@@ -65,12 +85,14 @@ impl ScrollContext {
         let mut page_max_score: Option<f64> = None;
 
         for (shard_idx, shard) in self.shards.iter().enumerate() {
+            deadline.check()?;
             let weight = shard.compiled.query.weight(if compute_score {
                 EnableScoring::enabled_from_searcher(&shard.searcher)
             } else {
                 EnableScoring::disabled_from_searcher(&shard.searcher)
             })?;
 
+            let weight = deadline.weight(weight);
             // Before the first cursor, each segment can use ordinary numeric
             // top-K selection. Later pages must compare the complete cursor
             // before discarding any candidates, including ties across shards.
@@ -118,7 +140,7 @@ impl ScrollContext {
                         )
                     })
                     .transpose()?;
-                let mut consider = |doc, keys, score| {
+                let consider = |heap: &mut TopKHeap<Candidate>, doc, keys, score| {
                     let pos = ScrollCursor {
                         keys,
                         shard_idx,
@@ -129,13 +151,16 @@ impl ScrollContext {
                     }
                 };
 
-                // Later pages need every candidate's full cursor. Read dense
-                // integer keys in blocks but use the same tie-breaks as other sorts.
+                // Bound each dense block by the previous page and the worst
+                // retained hit. The heap can only improve during the block.
+                // Keep both endpoints for the full cursor tie-breaks.
                 if let Some(col) = readers
                     .as_ref()
                     .filter(|_| !compute_score)
                     .and_then(SegmentSortReaders::dense_i64)
                 {
+                    let boundary = after.and_then(ScrollCursor::integer_key);
+                    let descending = specs[0].is_desc();
                     let mut docs = [0; COLLECT_BLOCK_BUFFER_LEN];
                     let mut values = [0; COLLECT_BLOCK_BUFFER_LEN];
                     loop {
@@ -143,11 +168,25 @@ impl ScrollContext {
                         if n == 0 {
                             break;
                         }
+                        let cutoff = heap.cutoff().and_then(|(cursor, _)| cursor.integer_key());
+                        let (lo, hi) = if descending {
+                            (cutoff, boundary)
+                        } else {
+                            (boundary, cutoff)
+                        };
+                        let range = lo.unwrap_or(i64::MIN)..=hi.unwrap_or(i64::MAX);
                         col.values.get_vals(&docs[..n], &mut values[..n]);
                         for (&doc, &value) in docs[..n].iter().zip(&values) {
                             if alive.is_none_or(|b| b.is_alive(doc)) {
                                 page_total += 1;
-                                consider(doc, super::SortKeys::Single(SortValue::I64(value)), 0.0);
+                                if range.contains(&value) {
+                                    consider(
+                                        &mut heap,
+                                        doc,
+                                        super::SortKeys::Single(SortValue::I64(value)),
+                                        0.0,
+                                    );
+                                }
                             }
                         }
                     }
@@ -163,7 +202,12 @@ impl ScrollContext {
                             page_max_score = Some(page_max_score.map_or(s64, |m| m.max(s64)));
                         }
                         if let Some(readers) = &readers {
-                            consider(doc, readers.extract_sort_keys(doc, score)?, score);
+                            consider(
+                                &mut heap,
+                                doc,
+                                readers.extract_sort_keys(doc, score)?,
+                                score,
+                            );
                         }
                     }
                     doc = scorer.advance();
@@ -186,9 +230,35 @@ impl ScrollContext {
         &self,
         sort: &SortOrder,
         page_candidates: Vec<Candidate>,
-    ) -> Result<Vec<SearchHit>> {
+        deadline: Deadline,
+    ) -> Result<Vec<SearchHit<HitSource>>> {
         let expose_score = self.options.scores.returns_scores();
-        let mut hits: Vec<SearchHit> = Vec::with_capacity(page_candidates.len());
+        let reader = |slot: usize| {
+            let shard = &self.shards[slot];
+            HitContext {
+                searcher: &shard.searcher,
+                schema: &shard.schema,
+                index_name: &shard.index_name,
+                deadline,
+                fast_field_cache: Some(&shard.fast_field_cache),
+                source_filter: &self.options.source_filter,
+                highlight: self
+                    .options
+                    .hl_req
+                    .as_ref()
+                    .map(|request| HighlightContext {
+                        request,
+                        spec: &shard.compiled.highlight,
+                    }),
+            }
+        };
+        let mut ids = page_ids(
+            reader,
+            page_candidates
+                .iter()
+                .map(|(cursor, _)| (cursor.shard_idx, cursor.addr)),
+        )?;
+        let mut hits = Vec::with_capacity(page_candidates.len());
         for (
             ScrollCursor {
                 keys,
@@ -198,7 +268,6 @@ impl ScrollContext {
             score,
         ) in page_candidates
         {
-            let shard = &self.shards[shard_idx];
             let hit_score = if expose_score {
                 Some(score as f64)
             } else {
@@ -210,25 +279,11 @@ impl ScrollContext {
                 None
             };
             hits.push(hydrate_hit(
-                HitContext {
-                    searcher: &shard.searcher,
-                    schema: &shard.schema,
-                    index_name: &shard.index_name,
-                    source_filter: &self.options.source_filter,
-                    highlight: self
-                        .options
-                        .hl_req
-                        .as_ref()
-                        .map(|request| HighlightContext {
-                            request,
-                            spec: &shard.compiled.highlight,
-                        }),
-                },
+                reader(shard_idx),
                 addr,
                 hit_score,
                 sort_out,
-                None,
-                None,
+                ids.next(),
             )?);
         }
 
@@ -244,12 +299,12 @@ impl ScrollContext {
         Ok(hits)
     }
 
-    fn format_response(
+    fn format_response<T>(
         &self,
         started: Instant,
         stats: ScrollStats,
-        hits: Vec<SearchHit>,
-    ) -> SearchResponse {
+        hits: Vec<SearchHit<T>>,
+    ) -> SearchResponse<T> {
         SearchResponse {
             took_ms: crate::millis(started.elapsed()),
             hits,

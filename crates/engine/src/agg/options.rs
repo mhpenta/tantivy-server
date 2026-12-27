@@ -6,8 +6,10 @@ use std::cmp::Ordering;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
-use super::sub_aggs;
-
+use crate::aggregation::{
+    BucketAggregation, BucketKind, BucketOrder, CalendarInterval, Definition, Definitions, Input,
+    MetricKind, NumericMetric, TypedAggregation,
+};
 use crate::schema::CompiledSchema;
 
 // These optional scalar settings have historically ignored values of the
@@ -18,19 +20,6 @@ where
     T: Deserialize<'de> + Default,
 {
     Ok(T::deserialize(deserializer).unwrap_or_default())
-}
-
-/// Ordering for term and date buckets. Tied counts use ascending key order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BucketOrder {
-    /// Most documents first.
-    CountDesc,
-    /// Fewest documents first.
-    CountAsc,
-    /// Increasing key order.
-    KeyAsc,
-    /// Decreasing key order.
-    KeyDesc,
 }
 
 impl BucketOrder {
@@ -82,7 +71,7 @@ pub(super) struct TermsOptions<'a> {
     pub(super) size: usize,
     pub(super) min_doc_count: u64,
     pub(super) order: BucketOrder,
-    pub(super) children: Option<&'a Map<String, Value>>,
+    pub(super) children: Option<Definitions<'a>>,
     pub(super) supports_fast_path: bool,
 }
 
@@ -108,22 +97,6 @@ impl<'a> TermsOptions<'a> {
             supports_fast_path,
         })
     }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum NumericMetric {
-    Min,
-    Max,
-    Avg,
-    Sum,
-    Stats,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum MetricKind {
-    Cardinality,
-    ValueCount,
-    Numeric(NumericMetric),
 }
 
 impl MetricKind {
@@ -152,7 +125,27 @@ pub(super) enum FieldAggregation<'a> {
 }
 
 impl<'a> FieldAggregation<'a> {
-    pub(super) fn parse(obj: &'a Map<String, Value>) -> Option<Self> {
+    pub(super) fn from_definition(def: Definition<'a>) -> Option<Self> {
+        match def {
+            Input::Typed(TypedAggregation::Metric { field, kind }) => {
+                Some(Self::Metric { field, kind: *kind })
+            }
+            Input::Typed(TypedAggregation::Bucket(bucket)) => match bucket.kind {
+                BucketKind::Terms { size } => Some(Self::Terms(TermsOptions {
+                    field: &bucket.field,
+                    size,
+                    min_doc_count: bucket.min_doc_count.unwrap_or(1),
+                    order: bucket.order.unwrap_or(BucketOrder::CountDesc),
+                    children: bucket.children(),
+                    supports_fast_path: true,
+                })),
+                BucketKind::Calendar { .. } => None,
+            },
+            Input::Raw(raw) => Self::parse(raw.as_object()?),
+        }
+    }
+
+    fn parse(obj: &'a Map<String, Value>) -> Option<Self> {
         if let Some(terms) = TermsOptions::parse(obj) {
             return Some(Self::Terms(terms));
         }
@@ -174,4 +167,77 @@ impl<'a> FieldAggregation<'a> {
             Self::Metric { field, .. } => field,
         }
     }
+}
+
+pub(super) fn sub_aggs(obj: &Map<String, Value>) -> Option<Definitions<'_>> {
+    obj.get("aggs")
+        .or_else(|| obj.get("aggregations"))
+        .and_then(Value::as_object)
+        .filter(|aggs| !aggs.is_empty())
+        .map(Definitions::Raw)
+}
+
+fn is_custom(obj: &Map<String, Value>) -> bool {
+    obj.contains_key("significant_text")
+        || obj.contains_key("filters")
+        || obj.contains_key("composite")
+        || obj.contains_key("filter")
+        || obj.contains_key("top_hits")
+        || obj.contains_key("date_range")
+        || obj
+            .get("date_histogram")
+            .and_then(Value::as_object)
+            .is_some_and(|dh| dh.contains_key("calendar_interval"))
+}
+
+pub(super) enum CustomAggregation<'a> {
+    Raw(&'a Map<String, Value>),
+    Calendar(&'a BucketAggregation, CalendarInterval),
+}
+
+impl<'a> Definition<'a> {
+    pub(super) fn field(self) -> Option<&'a str> {
+        match self {
+            Input::Typed(TypedAggregation::Metric { field, .. }) => Some(field),
+            Input::Typed(TypedAggregation::Bucket(bucket)) => Some(&bucket.field),
+            Input::Raw(raw) => raw
+                .as_object()?
+                .values()
+                .find_map(|opts| opts.get("field")?.as_str()),
+        }
+    }
+
+    pub(super) fn custom(self) -> Option<CustomAggregation<'a>> {
+        match self {
+            Input::Typed(TypedAggregation::Metric { .. }) => None,
+            Input::Typed(TypedAggregation::Bucket(bucket)) => match bucket.kind {
+                BucketKind::Terms { .. } => None,
+                BucketKind::Calendar { interval } => {
+                    Some(CustomAggregation::Calendar(bucket, interval))
+                }
+            },
+            Input::Raw(raw) => raw
+                .as_object()
+                .filter(|obj| is_custom(obj))
+                .map(CustomAggregation::Raw),
+        }
+    }
+
+    pub(super) fn children(self) -> Option<Definitions<'a>> {
+        match self {
+            Input::Typed(TypedAggregation::Metric { .. }) => None,
+            Input::Typed(TypedAggregation::Bucket(bucket)) => bucket.children(),
+            Input::Raw(raw) => sub_aggs(raw.as_object()?),
+        }
+    }
+}
+
+pub(super) fn needs_custom_execution(subs: Definitions<'_>, schema: &CompiledSchema) -> bool {
+    subs.iter().any(|(_, def)| {
+        def.custom().is_some()
+            || FieldAggregation::from_definition(def).is_some_and(|agg| agg.needs_source(schema))
+            || def
+                .children()
+                .is_some_and(|nested| needs_custom_execution(nested, schema))
+    })
 }

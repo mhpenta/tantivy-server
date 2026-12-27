@@ -94,6 +94,7 @@ impl AppError {
                 ErrorInfo::new(StatusCode::PAYLOAD_TOO_LARGE, "content_too_long_exception")
             }
             AppError::IndexShutdown { .. }
+            | AppError::DocumentDecode { .. }
             | AppError::AggregationResult { .. }
             | AppError::InvalidStoredSource { .. }
             | AppError::SpawnWriter(_)

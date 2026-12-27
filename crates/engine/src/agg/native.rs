@@ -1,25 +1,31 @@
 use std::collections::BTreeMap;
 
 use serde_json::{json, Map, Value};
-use tantivy::aggregation::agg_req::Aggregations;
+use tantivy::aggregation::agg_req::{Aggregation, AggregationVariants as Variant, Aggregations};
 use tantivy::aggregation::agg_result::{
     AggregationResult, AggregationResults, BucketEntries, BucketResult, MetricResult,
 };
+use tantivy::aggregation::bucket::{
+    CustomOrder, DateHistogramAggregationReq, Order, OrderTarget, TermsAggregation,
+};
 use tantivy::aggregation::intermediate_agg_result::IntermediateAggregationResults;
+use tantivy::aggregation::metric::{
+    AverageAggregation, CardinalityAggregationReq, CountAggregation, MaxAggregation,
+    MinAggregation, StatsAggregation, SumAggregation,
+};
 use tantivy::aggregation::{AggregationCollector, DistributedAggregationCollector};
 use tantivy::collector::Count;
 
-use super::{dates::CalendarInterval, options::MetricKind, terms, AggContext};
+use super::{terms, AggContext};
+use crate::aggregation::{
+    BucketKind, BucketOrder, CalendarInterval, Definition, Input, MetricKind, NumericMetric,
+    TypedAggregation,
+};
 use crate::error::{AppError, Result};
 use crate::search::{run_search_with_executor, ScoringCollector};
 
-pub(super) fn build_collector(definitions: Map<String, Value>) -> Result<AggregationCollector> {
-    let tantivy_aggs: Aggregations = serde_json::from_value(Value::Object(definitions))
-        .map_err(|e| AppError::Invalid(format!("invalid aggregation definition: {e}")))?;
-    Ok(AggregationCollector::from_aggs(
-        tantivy_aggs,
-        Default::default(),
-    ))
+pub(super) fn build_collector(definitions: Aggregations) -> AggregationCollector {
+    AggregationCollector::from_aggs(definitions, Default::default())
 }
 
 pub(super) fn write_results(
@@ -33,15 +39,13 @@ pub(super) fn write_results(
 }
 
 pub(super) fn execute(
-    definitions: Map<String, Value>,
+    tantivy_aggs: Aggregations,
     shards: &[AggContext<'_>],
     need_count: bool,
     out: &mut Map<String, Value>,
 ) -> Result<Option<u64>> {
-    let tantivy_aggs: Aggregations = serde_json::from_value(Value::Object(definitions))
-        .map_err(|e| AppError::Invalid(format!("invalid aggregation definition: {e}")))?;
     let (result, count) = if let [ctx] = shards {
-        let collector = AggregationCollector::from_aggs(tantivy_aggs, Default::default());
+        let collector = build_collector(tantivy_aggs);
         collect(collector, *ctx, need_count)?
     } else {
         let mut merged = IntermediateAggregationResults::default();
@@ -109,10 +113,82 @@ pub(super) fn supports(obj: &Map<String, Value>) -> bool {
         || obj.contains_key("percentiles")
 }
 
-pub(super) fn normalize(def: &Value) -> Result<Value> {
-    let mut normalized = def.clone();
-    normalize_in_place(&mut normalized)?;
-    Ok(normalized)
+// Only raw clauses go through Tantivy's JSON decoder. The typed path keeps
+// the distinction between an omitted option and an explicit value.
+pub(super) fn definition(def: Definition<'_>) -> Result<Aggregation> {
+    match def {
+        Input::Raw(value) => {
+            let mut normalized = value.clone();
+            normalize_in_place(&mut normalized)?;
+            serde_json::from_value(normalized)
+                .map_err(|e| AppError::Invalid(format!("invalid aggregation definition: {e}")))
+        }
+        Input::Typed(TypedAggregation::Metric { field, kind }) => Ok(Aggregation {
+            agg: metric(*kind, field.clone()),
+            sub_aggregation: Aggregations::default(),
+        }),
+        Input::Typed(TypedAggregation::Bucket(bucket)) => {
+            let field = bucket.field.clone();
+            let min_doc_count = bucket.min_doc_count;
+            let agg = match bucket.kind {
+                BucketKind::Terms { size } => Variant::Terms(TermsAggregation {
+                    field,
+                    size: Some(u32::try_from(size).map_err(|_| {
+                        AppError::Invalid("terms size exceeds the native collector limit".into())
+                    })?),
+                    min_doc_count,
+                    order: bucket.order.map(order),
+                    ..Default::default()
+                }),
+                // A calendar bucket nested in a native collector uses the
+                // same fixed interval as a normalized JSON request.
+                BucketKind::Calendar { interval } => {
+                    Variant::DateHistogram(DateHistogramAggregationReq {
+                        field,
+                        fixed_interval: Some(interval.fixed_interval().into()),
+                        min_doc_count,
+                        ..Default::default()
+                    })
+                }
+            };
+            let mut sub_aggregation = Aggregations::default();
+            if let Some(children) = bucket.children() {
+                for (name, child) in children.iter() {
+                    sub_aggregation.insert(name.to_owned(), definition(child)?);
+                }
+            }
+            Ok(Aggregation {
+                agg,
+                sub_aggregation,
+            })
+        }
+    }
+}
+
+fn metric(kind: MetricKind, field: String) -> Variant {
+    match kind {
+        MetricKind::Cardinality => {
+            Variant::Cardinality(CardinalityAggregationReq::from_field_name(field))
+        }
+        MetricKind::ValueCount => Variant::Count(CountAggregation::from_field_name(field)),
+        MetricKind::Numeric(numeric) => match numeric {
+            NumericMetric::Min => Variant::Min(MinAggregation::from_field_name(field)),
+            NumericMetric::Max => Variant::Max(MaxAggregation::from_field_name(field)),
+            NumericMetric::Avg => Variant::Average(AverageAggregation::from_field_name(field)),
+            NumericMetric::Sum => Variant::Sum(SumAggregation::from_field_name(field)),
+            NumericMetric::Stats => Variant::Stats(StatsAggregation::from_field_name(field)),
+        },
+    }
+}
+
+fn order(value: BucketOrder) -> CustomOrder {
+    let (target, order) = match value {
+        BucketOrder::KeyAsc => (OrderTarget::Key, Order::Asc),
+        BucketOrder::KeyDesc => (OrderTarget::Key, Order::Desc),
+        BucketOrder::CountAsc => (OrderTarget::Count, Order::Asc),
+        BucketOrder::CountDesc => (OrderTarget::Count, Order::Desc),
+    };
+    CustomOrder { target, order }
 }
 
 fn normalize_in_place(def: &mut Value) -> Result<()> {

@@ -1,5 +1,7 @@
 use super::boundary::snap_boundaries;
+use super::spec::PreparedField;
 use super::*;
+use crate::error::Result;
 use serde_json::json;
 
 #[test]
@@ -14,16 +16,6 @@ fn literal_matches_take_precedence_over_prefixes_at_any_term_count() {
         assert_eq!(lookup("review"), Some("rev"));
         assert_eq!(lookup("unrelated"), None);
     }
-}
-
-#[test]
-fn arrays_obey_the_byte_budget_without_splitting_or_copying_a_borrowed_value() {
-    let source = json!({"a":[{"b":"café"}, {"b":"hello"}],"a.b":"world"});
-    let text = |limit| FieldText::extract(&source, "a.b", limit).map(|value| value.text);
-    assert!(matches!(text(4), Some(Cow::Borrowed("caf"))));
-    assert!(matches!(text(5), Some(Cow::Borrowed("café"))));
-    assert_eq!(text(8).as_deref(), Some("café he"));
-    assert_eq!(text(30).as_deref(), Some("café hello world"));
 }
 
 #[test]

@@ -163,8 +163,8 @@ impl<T: Copy + Eq + Hash + Into<i128> + PartialOrd + Debug + Send + Sync + 'stat
 
 #[cfg(test)]
 mod tests {
-    use super::super::options::BucketOrder;
     use super::*;
+    use crate::aggregation::BucketOrder;
     use serde_json::json;
 
     #[test]

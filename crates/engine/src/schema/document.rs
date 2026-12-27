@@ -27,7 +27,11 @@ pub(crate) use stream::validate_document_json;
 impl CompiledSchema {
     /// Read the committed source by ID. Both point lookups and the writer's
     /// pending-document overlay fall back to this same stored representation.
-    pub(crate) fn read_document(&self, searcher: &Searcher, id: &str) -> Result<Option<Value>> {
+    pub(crate) fn read_document<T: serde::de::DeserializeOwned>(
+        &self,
+        searcher: &Searcher,
+        id: &str,
+    ) -> Result<Option<T>> {
         let term = Term::from_field_text(self.id_field, id);
         let q = TermQuery::new(term, IndexRecordOption::Basic);
         let top = searcher.search(&q, &TopDocs::with_limit(1).order_by_score())?;
@@ -39,7 +43,7 @@ impl CompiledSchema {
             .get_first(self.source_field)
             .and_then(|v| v.as_str())
             .ok_or_else(|| AppError::Internal("missing stored source".into()))?;
-        let parsed: Value = serde_json::from_str(raw).map_err(AppError::StoredJson)?;
+        let parsed = serde_json::from_str(raw).map_err(AppError::StoredJson)?;
         Ok(Some(parsed))
     }
 

@@ -31,64 +31,124 @@
 //! }
 //! ```
 
+mod input;
+use input::Named;
+pub(crate) use input::{Aggregations, Definition, Definitions, Input};
+
 use crate::{AppError, Result, SearchResponse};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-pub use crate::agg::{dates::CalendarInterval, BucketOrder};
+/// Ordering for term and date buckets. Tied counts use ascending key order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BucketOrder {
+    /// Most documents first.
+    CountDesc,
+    /// Fewest documents first.
+    CountAsc,
+    /// Increasing key order.
+    KeyAsc,
+    /// Decreasing key order.
+    KeyDesc,
+}
+
+/// Calendar unit used to group timestamps in a date histogram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalendarInterval {
+    /// One calendar second.
+    Second,
+    /// One calendar minute.
+    Minute,
+    /// One calendar hour.
+    Hour,
+    /// One calendar day.
+    Day,
+    /// One calendar week.
+    Week,
+    /// One calendar month.
+    Month,
+    /// One calendar quarter.
+    Quarter,
+    /// One calendar year.
+    Year,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum NumericMetric {
+    Min,
+    Max,
+    Avg,
+    Sum,
+    Stats,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MetricKind {
+    Cardinality,
+    ValueCount,
+    Numeric(NumericMetric),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum TypedAggregation {
+    Metric { field: String, kind: MetricKind },
+    Bucket(BucketAggregation),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum BucketKind {
+    Terms { size: usize },
+    Calendar { interval: CalendarInterval },
+}
 
 /// A single aggregation definition. The enclosing request supplies its name.
 #[derive(Debug, Clone)]
 #[must_use]
-pub struct Aggregation(pub(crate) Value);
+pub struct Aggregation(pub(crate) Input<TypedAggregation, Value>);
 
 impl Aggregation {
-    fn metric(kind: &str, field: String) -> Self {
-        let options = Map::from_iter([("field".into(), field.into())]);
-        Self(Value::Object(Map::from_iter([(
-            kind.into(),
-            Value::Object(options),
-        )])))
+    fn metric(kind: MetricKind, field: String) -> Self {
+        Self(Input::Typed(TypedAggregation::Metric { field, kind }))
     }
 
     /// Smallest numeric value, or null for no values.
     pub fn min(field: impl Into<String>) -> Self {
-        Self::metric("min", field.into())
+        Self::metric(MetricKind::Numeric(NumericMetric::Min), field.into())
     }
 
     /// Largest numeric value, or null for no values.
     pub fn max(field: impl Into<String>) -> Self {
-        Self::metric("max", field.into())
+        Self::metric(MetricKind::Numeric(NumericMetric::Max), field.into())
     }
 
     /// Arithmetic mean of numeric values.
     pub fn avg(field: impl Into<String>) -> Self {
-        Self::metric("avg", field.into())
+        Self::metric(MetricKind::Numeric(NumericMetric::Avg), field.into())
     }
 
     /// Sum of numeric values.
     pub fn sum(field: impl Into<String>) -> Self {
-        Self::metric("sum", field.into())
+        Self::metric(MetricKind::Numeric(NumericMetric::Sum), field.into())
     }
 
     /// Collect count, sum, minimum, maximum and mean in one [`Stats`] result.
     pub fn stats(field: impl Into<String>) -> Self {
-        Self::metric("stats", field.into())
+        Self::metric(MetricKind::Numeric(NumericMetric::Stats), field.into())
     }
 
     /// Count field values, including repetitions. Decode with `Metric<u64>`.
     pub fn value_count(field: impl Into<String>) -> Self {
-        Self::metric("value_count", field.into())
+        Self::metric(MetricKind::ValueCount, field.into())
     }
 
     /// Estimate the number of distinct values. Decode with `Metric<u64>`.
     pub fn cardinality(field: impl Into<String>) -> Self {
-        Self::metric("cardinality", field.into())
+        Self::metric(MetricKind::Cardinality, field.into())
     }
 
     /// Return up to `size` distinct terms, ordered by descending document count by default.
     pub fn terms(field: impl Into<String>, size: usize) -> BucketAggregation {
-        BucketAggregation::new("terms", field.into()).option("size", size)
+        BucketAggregation::new(BucketKind::Terms { size }, field.into())
     }
 
     /// Group dates by calendar boundaries, ordered by ascending start time.
@@ -96,13 +156,12 @@ impl Aggregation {
         field: impl Into<String>,
         interval: CalendarInterval,
     ) -> BucketAggregation {
-        BucketAggregation::new("date_histogram", field.into())
-            .option("calendar_interval", interval.as_str())
+        BucketAggregation::new(BucketKind::Calendar { interval }, field.into())
     }
 
     /// Use a raw definition for other aggregation kinds, including nested ones.
     pub fn raw(definition: Value) -> Self {
-        Self(definition)
+        Self(Input::Raw(definition))
     }
 }
 
@@ -110,42 +169,38 @@ impl Aggregation {
 #[derive(Debug, Clone)]
 #[must_use]
 pub struct BucketAggregation {
-    kind: &'static str,
-    options: Map<String, Value>,
-    children: Map<String, Value>,
+    pub(crate) kind: BucketKind,
+    pub(crate) field: String,
+    pub(crate) min_doc_count: Option<u64>,
+    pub(crate) order: Option<BucketOrder>,
+    children: Named,
 }
 
 impl BucketAggregation {
-    fn new(kind: &'static str, field: String) -> Self {
+    fn new(kind: BucketKind, field: String) -> Self {
         Self {
             kind,
-            options: Map::from_iter([("field".into(), field.into())]),
-            children: Map::new(),
+            field,
+            min_doc_count: None,
+            order: None,
+            children: Named::new(),
         }
     }
 
-    fn option(mut self, key: &str, value: impl Into<Value>) -> Self {
-        self.options.insert(key.into(), value.into());
-        self
+    pub(crate) fn children(&self) -> Option<Definitions<'_>> {
+        (!self.children.is_empty()).then_some(Definitions::Typed(&self.children))
     }
 
     /// Exclude buckets with fewer than this many matching documents.
-    pub fn with_min_doc_count(self, minimum: u64) -> Self {
-        self.option("min_doc_count", minimum)
+    pub fn with_min_doc_count(mut self, minimum: u64) -> Self {
+        self.min_doc_count = Some(minimum);
+        self
     }
 
     /// Choose which buckets come first.
-    pub fn with_order(self, order: BucketOrder) -> Self {
-        let (key, direction) = match order {
-            BucketOrder::CountAsc => ("_count", "asc"),
-            BucketOrder::CountDesc => ("_count", "desc"),
-            BucketOrder::KeyAsc => ("_key", "asc"),
-            BucketOrder::KeyDesc => ("_key", "desc"),
-        };
-        self.option(
-            "order",
-            Value::Object(Map::from_iter([(key.into(), direction.into())])),
-        )
+    pub fn with_order(mut self, order: BucketOrder) -> Self {
+        self.order = Some(order);
+        self
     }
 
     /// Add or replace a named aggregation computed within each bucket.
@@ -154,19 +209,14 @@ impl BucketAggregation {
         name: impl Into<String>,
         child: impl Into<Aggregation>,
     ) -> Self {
-        self.children.insert(name.into(), child.into().0);
+        self.children.insert(name.into(), child.into());
         self
     }
 }
 
 impl From<BucketAggregation> for Aggregation {
     fn from(bucket: BucketAggregation) -> Self {
-        let mut definition = Map::new();
-        definition.insert(bucket.kind.into(), Value::Object(bucket.options));
-        if !bucket.children.is_empty() {
-            definition.insert("aggs".into(), Value::Object(bucket.children));
-        }
-        Self(Value::Object(definition))
+        Self(Input::Typed(TypedAggregation::Bucket(bucket)))
     }
 }
 
@@ -222,7 +272,7 @@ pub struct Bucket<K, A = Map<String, Value>> {
     pub aggregations: A,
 }
 
-impl SearchResponse {
+impl<D> SearchResponse<D> {
     /// Decode one named result directly from the response. Missing names yield `None`.
     /// Use [`Metric`], [`Stats`], [`Buckets`] or your own deserializable type.
     ///

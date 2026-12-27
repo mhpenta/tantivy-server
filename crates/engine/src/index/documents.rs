@@ -1,8 +1,9 @@
 //! Public point reads and writes against a concrete index.
 
 use super::ManagedIndex;
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use crate::{BulkAction, RefreshPolicy, WriteOutcome};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -14,18 +15,42 @@ impl ManagedIndex {
     /// Returns an error if the index is unavailable or the stored source
     /// cannot be read or decoded.
     pub async fn get_document(&self, id: &str) -> Result<Option<Value>> {
+        self.get_document_typed(id).await
+    }
+
+    /// Decode a stored document directly into an owned Rust value.
+    /// A missing ID returns `Ok(None)`.
+    ///
+    /// # Errors
+    /// Returns [`AppError::DocumentDecode`] for a type mismatch, or an error
+    /// if the index or stored document cannot be read.
+    pub async fn get_document_typed<T: DeserializeOwned + Send + 'static>(
+        &self,
+        id: &str,
+    ) -> Result<Option<T>> {
         let searcher = self.read_handle().await?.reader.searcher();
         // Avoid queueing a second task for short point lookups when Tokio
         // can hand the worker's other tasks to a replacement thread.
-        if matches!(
+        let result = if matches!(
             tokio::runtime::Handle::current().runtime_flavor(),
             tokio::runtime::RuntimeFlavor::MultiThread
         ) {
-            return tokio::task::block_in_place(|| self.schema.read_document(&searcher, id));
+            tokio::task::block_in_place(|| self.schema.read_document(&searcher, id))
+        } else {
+            let schema = Arc::clone(&self.schema);
+            let id = id.to_owned();
+            crate::blocking(move || schema.read_document(&searcher, &id)).await
+        };
+        match result {
+            Err(AppError::StoredJson(source)) if source.is_data() => {
+                Err(AppError::DocumentDecode {
+                    index: self.name.clone(),
+                    id: id.to_owned(),
+                    source,
+                })
+            }
+            other => other,
         }
-        let schema = Arc::clone(&self.schema);
-        let id = id.to_owned();
-        crate::blocking(move || schema.read_document(&searcher, &id)).await
     }
 
     /// Create a document or replace the entire source of an existing document.

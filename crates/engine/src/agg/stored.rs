@@ -13,8 +13,9 @@ use tantivy::query::{EmptyQuery, Query, TermQuery};
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocAddress, DocId, Score, SegmentOrdinal, SegmentReader, TantivyDocument};
 
-use super::options::{FieldAggregation, MetricKind, NumericMetric, TermsOptions};
+use super::options::{FieldAggregation, TermsOptions};
 use super::{AggContext, CountedAggregations};
+use crate::aggregation::{MetricKind, NumericMetric};
 use crate::error::{AppError, Result};
 use crate::query::build_exact_term;
 use crate::search::run_search_with_executor;
@@ -354,6 +355,7 @@ pub(super) fn execute_with_addrs(
     let mut ordinal = 0usize;
     for (ctx, addrs) in shards.iter().zip(shard_addrs) {
         for addr in addrs {
+            ctx.deadline.check()?;
             let doc_ord = ordinal;
             ordinal += 1;
             let doc: TantivyDocument = ctx.searcher.doc(addr)?;

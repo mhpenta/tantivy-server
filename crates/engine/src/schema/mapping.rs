@@ -118,22 +118,28 @@ fn parse_properties(
         out.insert(full_path.clone(), spec);
 
         // Multi-fields (e.g., category.keyword, name.keyword_case_insensitive)
-        if let Some(multi) = def.get("fields").and_then(|f| f.as_object()) {
+        if let Some(fields) = def.get("fields") {
+            let multi = fields.as_object().ok_or_else(|| {
+                AppError::Invalid(format!("'fields' on '{full_path}' must be an object"))
+            })?;
             for (sub_name, sub_raw) in multi {
-                let sub_def = sub_raw.as_object().ok_or_else(|| {
-                    AppError::Invalid(format!(
-                        "multi-field '{full_path}.{sub_name}' must be an object"
-                    ))
-                })?;
-                let sub_type = sub_def
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        AppError::Invalid(format!(
-                            "multi-field '{full_path}.{sub_name}' requires a type"
-                        ))
-                    })?;
                 let sub_path = format!("{full_path}.{sub_name}");
+                let sub_def = sub_raw.as_object().ok_or_else(|| {
+                    AppError::Invalid(format!("multi-field '{sub_path}' must be an object"))
+                })?;
+                for key in ["fields", "properties"] {
+                    if let Some(nested) = sub_def.get(key) {
+                        if matches!(nested, Value::Object(fields) if fields.is_empty()) {
+                            continue;
+                        }
+                        return Err(AppError::Invalid(format!(
+                            "multi-field '{sub_path}' cannot contain nested '{key}'"
+                        )));
+                    }
+                }
+                let sub_type = sub_def.get("type").and_then(Value::as_str).ok_or_else(|| {
+                    AppError::Invalid(format!("multi-field '{sub_path}' requires a type"))
+                })?;
                 let sub_spec = parse_leaf_field(
                     &sub_path,
                     &full_path,

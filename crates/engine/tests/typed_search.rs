@@ -227,3 +227,176 @@ async fn typed_requests_cannot_bypass_validation() -> Result<()> {
     assert!(bad.is_validation_error());
     engine.shutdown().await
 }
+
+#[test]
+fn multi_fields_keep_primary_options_and_scalar_siblings() {
+    let name = FieldMapping::analyzed_text("english")
+        .with_indexing(false)
+        .with_subfield("raw", FieldMapping::text())
+        .with_subfield("lower", FieldMapping::normalized_keyword("lowercase"))
+        .with_doc_values(false)
+        .with_subfield("raw", FieldMapping::keyword().with_indexing(false))
+        .with_indexing(true);
+    let mapping = Mapping::new()
+        .with_dynamic(false)
+        .field("author", FieldMapping::keyword())
+        .object(
+            "author",
+            Mapping::new().with_analyzer("standard").field("name", name),
+        );
+    let request = CreateIndexRequest::default().with_mapping(mapping);
+    assert_eq!(
+        request.mappings,
+        Some(json!({
+            "dynamic":false,
+            "properties":{"author":{"analyzer":"standard","properties":{
+                "name":{"type":"text","analyzer":"english","index":true,"doc_values":false,
+                    "fields":{
+                        "raw":{"type":"keyword","index":false},
+                        "lower":{"type":"keyword","normalizer":"lowercase"}
+                    }
+                }
+            }}}
+        }))
+    );
+}
+
+#[tokio::test]
+async fn invalid_raw_multi_fields_are_rejected_before_publication() -> Result<()> {
+    let (_dir, engine) = fixture().await?;
+    for (fields, path) in [
+        (json!([]), "author.name"),
+        (
+            json!({"raw":{"type":"text","fields":{"deep":{"type":"keyword"}}}}),
+            "author.name.raw",
+        ),
+        (
+            json!({"raw":{"type":"keyword","properties":{"deep":{"type":"text"}}}}),
+            "author.name.raw",
+        ),
+    ] {
+        let request = CreateIndexRequest {
+            mappings: Some(json!({"properties":{"author":{"properties":{
+                "name":{"type":"text","fields":fields}
+            }}}})),
+            ..Default::default()
+        };
+        let result = engine.create_index("invalid", request).await;
+        assert!(matches!(result, Err(AppError::Invalid(message)) if message.contains(path)));
+        assert!(!engine.index_exists(IndexSelection::One("invalid")).await);
+    }
+    engine.shutdown().await
+}
+
+#[tokio::test]
+async fn mixed_aggregations_keep_raw_options_and_replace_names() -> Result<()> {
+    let (_dir, engine) = fixture().await?;
+    let request = SearchRequest::from_body(json!({"size":1, "aggregations":{
+        "mean":{"avg":{"field":"price"}},
+        "months":{"unsupported":{}}
+    }}))?
+    .with_aggregation(
+        "months",
+        Aggregation::date_histogram("published", CalendarInterval::Month)
+            .with_order(BucketOrder::KeyDesc)
+            .with_min_doc_count(2)
+            .with_aggregation("summary", Aggregation::raw(json!({"unsupported":{}})))
+            .with_aggregation("summary", Aggregation::sum("price")),
+    )
+    .with_aggregation(
+        "genres",
+        Aggregation::terms("genre", 5)
+            .with_order(BucketOrder::KeyDesc)
+            .with_aggregation(
+                "cheap",
+                Aggregation::raw(json!({
+                    "filter":{"range":{"price":{"lt":15}}},
+                    "aggs":{"total":{"sum":{"field":"price"}}}
+                })),
+            ),
+    );
+    let response = engine.search(BOOKS, request.clone()).await?.into_es_json();
+    let aggs = &response["aggregations"];
+    assert_eq!(aggs["mean"]["value"], 30.0);
+    assert_eq!(aggs["months"]["buckets"].as_array().unwrap().len(), 1);
+    assert_eq!(aggs["months"]["buckets"][0]["summary"]["value"], 30.0);
+    assert_eq!(aggs["genres"]["buckets"][0]["key"], "tech");
+    assert_eq!(aggs["genres"]["buckets"][0]["cheap"]["doc_count"], 1);
+    assert_eq!(
+        aggs["genres"]["buckets"][0]["cheap"]["total"]["value"],
+        10.0
+    );
+
+    let replaced = request.with_raw_aggregations(
+        [("total".to_owned(), json!({"sum":{"field":"price"}}))]
+            .into_iter()
+            .collect(),
+    );
+    let response = engine.search(BOOKS, replaced).await?.into_es_json();
+    assert_eq!(response["aggregations"], json!({"total":{"value":90.0}}));
+    engine.shutdown().await
+}
+
+#[tokio::test]
+async fn typed_buckets_validate_raw_children_and_date_mappings_with_no_matches() -> Result<()> {
+    let (_dir, engine) = fixture().await?;
+    let empty = SearchRequest::new(Query::term("title.raw", "Absent")).with_size(0);
+    let nested = Aggregation::terms("genre", 2).with_aggregation(
+        "months",
+        Aggregation::date_histogram("published", CalendarInterval::Month)
+            .with_aggregation("invalid", Aggregation::raw(json!({"composite":{}}))),
+    );
+    let result = engine
+        .search(BOOKS, empty.clone().with_aggregation("genres", nested))
+        .await;
+    assert!(matches!(result, Err(AppError::Invalid(message)) if message.contains("composite")));
+    let dates = Aggregation::date_histogram("price", CalendarInterval::Day);
+    let result = engine
+        .search(BOOKS, empty.with_aggregation("days", dates))
+        .await;
+    assert!(
+        matches!(result, Err(AppError::Invalid(message)) if message.contains("mapped as date"))
+    );
+    engine.shutdown().await
+}
+
+#[tokio::test]
+async fn typed_aggregations_reduce_fast_and_stored_fields_across_indexes() -> Result<()> {
+    let (_dir, engine) = fixture().await?;
+    let mapping = Mapping::new()
+        .field("genre", FieldMapping::keyword())
+        .field("price", FieldMapping::long().with_doc_values(false));
+    let other = engine
+        .create_managed_index("other", CreateIndexRequest::default().with_mapping(mapping))
+        .await?;
+    let actions = vec![BulkAction::Create {
+        id: "d".into(),
+        source: json!({"genre":"tech", "price":30}),
+    }];
+    for item in other.bulk_items(actions, RefreshPolicy::WaitFor).await? {
+        item.outcome.unwrap();
+    }
+    let request = SearchRequest::default()
+        .with_size(0)
+        .with_aggregation("summary", Aggregation::stats("price"))
+        .with_aggregation(
+            "genres",
+            Aggregation::terms("genre", 2)
+                .with_min_doc_count(2)
+                .with_aggregation("mean", Aggregation::avg("price")),
+        );
+    let response = engine
+        .search(IndexSelection::All, request)
+        .await?
+        .into_es_json();
+    let aggs = &response["aggregations"];
+    assert_eq!(aggs["summary"]["count"], 4);
+    assert_eq!(aggs["summary"]["sum"], 120.0);
+    assert_eq!(
+        aggs["genres"]["buckets"],
+        json!([{
+            "key":"tech", "doc_count":3, "mean":{"value":20.0}
+        }])
+    );
+    engine.shutdown().await
+}

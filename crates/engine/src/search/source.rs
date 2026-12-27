@@ -1,8 +1,12 @@
-//! Shared source projection for stored JSON and already decoded, highlighted hits.
+//! Shared source projection for stored JSON and already decoded hits.
+
+mod read;
+
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::error::{AppError, Result};
+use crate::source_extract::is_path_prefix;
 use crate::OneOrMany;
 
 /// Projection of stored JSON into a search hit.
@@ -75,23 +79,6 @@ impl SourceFilter {
         }
         Some(source)
     }
-
-    // Without highlighting, skip excluded values while reading the stored JSON.
-    pub(super) fn read_source(&self, raw: &str) -> serde_json::Result<Option<Value>> {
-        match self {
-            Self::None => Ok(None),
-            Self::All => serde_json::from_str(raw).map(Some),
-            Self::Filter { includes, excludes } => {
-                let mut de = serde_json::Deserializer::from_str(raw);
-                let filtered = serde::Deserializer::deserialize_map(
-                    &mut de,
-                    Projection::new(includes, excludes),
-                )?;
-                de.end()?;
-                Ok(Some(filtered))
-            }
-        }
-    }
 }
 
 // A field can be selected as a whole, skipped without decoding its value,
@@ -126,7 +113,7 @@ impl<'a> Projection<'a> {
     fn select(&self, path: &str) -> Selection {
         // Plain field lists can accept or skip whole values, including objects.
         if self.flat {
-            let matches = |p: &String| matches_literal(p, path);
+            let matches = |p: &String| is_path_prefix(p, path);
             return if (self.includes.is_empty() || self.includes.iter().any(matches))
                 && !self.excludes.iter().any(matches)
             {
@@ -194,15 +181,9 @@ impl<'a> Projection<'a> {
     }
 }
 
-// Dots inside a stored key have the same meaning as nested object boundaries.
-fn matches_literal(pattern: &str, path: &str) -> bool {
-    path.strip_prefix(pattern)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-}
-
 fn matches_path(pattern: &str, path: &str) -> bool {
     let Some((prefix, mut suffix)) = pattern.split_once('*') else {
-        return matches_literal(pattern, path);
+        return is_path_prefix(pattern, path);
     };
     let Some(mut rest) = path.strip_prefix(prefix) else {
         return false;
@@ -232,37 +213,42 @@ fn may_match_child(pattern: &str, path: &str) -> bool {
         || (prefix.len() < pattern.len() && path.starts_with(prefix))
 }
 
-impl<'de> serde::de::Visitor<'de> for Projection<'_> {
-    type Value = Value;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a stored JSON document")
-    }
-
-    fn visit_map<M: serde::de::MapAccess<'de>>(
-        self,
-        mut map: M,
-    ) -> std::result::Result<Value, M::Error> {
-        let mut out = Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            let selection = self.select(&key);
-            if matches!(selection, Selection::Skip) {
-                map.next_value::<serde::de::IgnoredAny>()?;
-                continue;
-            }
-            let mut value = map.next_value()?;
-            if self.retain(&key, &mut value, selection) {
-                out.insert(key, value);
-            }
-        }
-        Ok(Value::Object(out))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn streamed_projection_preserves_explicit_empties_and_scalar_types() {
+        let source = json!({
+            "records":[{},[],[{}],false,null,-42,18446744073709551615_u64,2.5,"a\nb",
+                {"tags":[],"other":true}, {"tags":[1,null,{"secret":1}]}, {"hidden":true}],
+            "records.tags":{}, "empty":[]
+        });
+        let raw = source.to_string();
+        for patterns in [
+            json!({"exclude":"records.hidden"}),
+            json!({"include":"records.tags", "exclude":"*.secret"}),
+            json!({"include":["records","empty"],"exclude":"records.tags.secret"}),
+            json!({"include":"*","exclude":"*.hidden"}),
+            json!("records.*"),
+        ] {
+            let filter = SourceFilter::from_es(Some(&patterns)).unwrap();
+            assert_eq!(
+                filter.read_source(&raw).unwrap(),
+                filter.apply(source.clone()),
+                "{patterns}"
+            );
+        }
+    }
+
+    #[test]
+    fn streamed_projection_rejects_truncated_and_trailing_json() {
+        let filter = SourceFilter::from_es(Some(&json!("a.b"))).unwrap();
+        for raw in [r#"{"a":{"b":1,"drop":[}"#, r#"{"a":{}} []"#] {
+            assert!(filter.read_source(raw).is_err(), "{raw}");
+        }
+    }
 
     #[test]
     fn projected_paths_handle_nested_arrays_dotted_keys_and_unmatched_children() {

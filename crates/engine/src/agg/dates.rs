@@ -14,8 +14,8 @@ use tantivy::schema::Field;
 use tantivy::{DateTime, DocId, Score, SegmentOrdinal, SegmentReader, Term};
 
 use self::options::{DateOptions, DateRangeBound, DateRangeOptions, HistogramOptions};
-use super::options::BucketOrder;
 use super::{AggContext, PartialAggregation};
+use crate::aggregation::{BucketAggregation, BucketOrder, CalendarInterval, Definitions};
 use crate::error::{AppError, Result};
 use crate::fast_field_cache::{FastFieldCache, LazyColumn};
 use crate::schema::datetime_from_millis_clamped;
@@ -29,27 +29,6 @@ fn bucket_filter(field: Field, from: Option<i64>, to: Option<i64>) -> Box<dyn Qu
     let lower = from.map_or(Bound::Unbounded, |ms| Bound::Included(term(ms)));
     let upper = to.map_or(Bound::Unbounded, |ms| Bound::Excluded(term(ms)));
     Box::new(RangeQuery::new(lower, upper))
-}
-
-/// Calendar unit used to group timestamps in a date histogram.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CalendarInterval {
-    /// One calendar second.
-    Second,
-    /// One calendar minute.
-    Minute,
-    /// One calendar hour.
-    Hour,
-    /// One calendar day.
-    Day,
-    /// One calendar week.
-    Week,
-    /// One calendar month.
-    Month,
-    /// One calendar quarter.
-    Quarter,
-    /// One calendar year.
-    Year,
 }
 
 impl FromStr for CalendarInterval {
@@ -73,19 +52,6 @@ impl FromStr for CalendarInterval {
 }
 
 impl CalendarInterval {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Second => "second",
-            Self::Minute => "minute",
-            Self::Hour => "hour",
-            Self::Day => "day",
-            Self::Week => "week",
-            Self::Month => "month",
-            Self::Quarter => "quarter",
-            Self::Year => "year",
-        }
-    }
-
     // Tantivy only supports fixed intervals inside a native aggregation.
     pub(super) fn fixed_interval(self) -> &'static str {
         match self {
@@ -270,7 +236,27 @@ impl SegmentCollector for CalendarDateHistogramSegmentCollector {
 
 pub(super) fn histogram(
     dh: &Map<String, Value>,
-    children: Option<&Map<String, Value>>,
+    children: Option<Definitions<'_>>,
+    shards: &[AggContext<'_>],
+) -> Result<PartialAggregation<Value>> {
+    collect_histogram(HistogramOptions::parse(dh, shards)?, children, shards)
+}
+
+pub(super) fn calendar(
+    bucket: &BucketAggregation,
+    interval: CalendarInterval,
+    shards: &[AggContext<'_>],
+) -> Result<PartialAggregation<Value>> {
+    collect_histogram(
+        HistogramOptions::calendar(bucket, interval, shards)?,
+        bucket.children(),
+        shards,
+    )
+}
+
+fn collect_histogram(
+    options: HistogramOptions<'_>,
+    children: Option<Definitions<'_>>,
     shards: &[AggContext<'_>],
 ) -> Result<PartialAggregation<Value>> {
     let ctx = shards[0];
@@ -280,7 +266,7 @@ pub(super) fn histogram(
         min_doc_count,
         extended_bounds,
         order,
-    } = HistogramOptions::parse(dh, shards)?;
+    } = options;
 
     let mut partials = Vec::with_capacity(shards.len());
     let mut collector = CalendarDateHistogramCollector {
@@ -466,7 +452,7 @@ impl SegmentCollector for DateRangeSegmentCollector {
 
 pub(super) fn range(
     dr: &Map<String, Value>,
-    children: Option<&Map<String, Value>>,
+    children: Option<Definitions<'_>>,
     shards: &[AggContext<'_>],
 ) -> Result<PartialAggregation<Value>> {
     let ctx = shards[0];
@@ -529,7 +515,7 @@ pub(super) fn range(
 
 fn date_children(
     shards: &[AggContext<'_>],
-    subs: &Map<String, Value>,
+    subs: Definitions<'_>,
     field: &str,
     from: Option<i64>,
     to: Option<i64>,

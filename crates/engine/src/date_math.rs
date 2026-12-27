@@ -4,9 +4,9 @@ use chrono::{Duration, Months};
 use serde_json::Value;
 use tantivy::DateTime;
 
-use super::agg::dates::CalendarInterval;
 use super::schema::{datetime_from_millis_clamped, parse_date_at, DayBoundary};
 use super::tz::TimeZone;
+use crate::aggregation::CalendarInterval;
 
 pub(super) fn is_math(v: &Value) -> bool {
     v.as_str().is_some_and(|s| {

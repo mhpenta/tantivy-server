@@ -26,7 +26,8 @@ fn missing_and_failed_columns_are_opened_only_once() -> tantivy::Result<()> {
         desc: true,
         missing: SortMissing::Last,
     }];
-    let collector = FastNumericSortCollector::try_new(&specs, 2, true, None, None).unwrap();
+    let collector =
+        FastNumericSortCollector::try_new(&specs, 2, CountMode::Exact, None, None).unwrap();
     let segment = || TypedFastSortSegment::<i64>::new(&collector, 0, reader, SortColumn::Unopened);
     let never_open: ColumnOpener<i64> = |_, _, _| panic!("unexpected column open");
     let mut missing = segment();
@@ -140,7 +141,7 @@ fn fast_numeric_sort_matches_general_collector_across_segments_deletes_and_missi
                 let fast = FastNumericSortCollector::try_new(
                     &specs,
                     15,
-                    tth,
+                    crate::TrackTotalHits::Enabled(tth).into(),
                     Some(Arc::clone(&cache)),
                     searcher.index().settings().sort_by_field.as_ref(),
                 )
@@ -245,7 +246,13 @@ fn presorted_index_early_termination_matches_general_sort() {
 
         for desc in [true, false] {
             for missing in [SortMissing::Last, SortMissing::First] {
-                for tth in [true, false] {
+                for mode in [
+                    CountMode::Exact,
+                    CountMode::Off,
+                    CountMode::UpTo(10),
+                    CountMode::UpTo(31),
+                    CountMode::UpTo(10000),
+                ] {
                     let specs = vec![SortSpec::Field {
                         name: "filing_date".to_owned(),
                         kind: FieldKind::Date,
@@ -265,7 +272,7 @@ fn presorted_index_early_termination_matches_general_sort() {
                     let fast = FastNumericSortCollector::try_new(
                         &specs,
                         15,
-                        tth,
+                        mode,
                         Some(Arc::clone(&cache)),
                         searcher.index().settings().sort_by_field.as_ref(),
                     )
@@ -275,7 +282,12 @@ fn presorted_index_early_termination_matches_general_sort() {
                     let actual =
                         run_search_with_executor(&searcher, &AllQuery, &fast, None).unwrap();
 
-                    if tth {
+                    if let CountMode::UpTo(stop) = mode {
+                        assert_eq!(
+                            actual.total_matches.min(stop),
+                            expected.total_matches.min(stop)
+                        );
+                    } else if mode == CountMode::Exact {
                         assert_eq!(
                             actual.total_matches, expected.total_matches,
                             "order={index_order:?} desc={desc} missing={missing:?}"

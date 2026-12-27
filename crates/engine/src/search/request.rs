@@ -1,6 +1,7 @@
 //! Owned search parameters for the embedded and Elasticsearch entry points.
 
 use super::{collapse::CollapseInput, Collapse, Sort, SortValue, SourceFilter};
+use crate::aggregation::Aggregations;
 use crate::error::{AppError, Result};
 use crate::{highlight::HighlightRequest, schema::parse_es_duration, Query};
 use serde::Deserialize;
@@ -92,7 +93,7 @@ pub struct SearchRequest {
     pub(crate) source_filter: SourceFilter,
     pub(crate) highlight: Option<HighlightRequest>,
     pub(crate) collapse: Option<CollapseInput>,
-    pub(crate) aggregations: Option<Map<String, Value>>,
+    pub(crate) aggregations: Option<Aggregations>,
 }
 
 impl Default for SearchRequest {
@@ -178,8 +179,9 @@ impl SearchRequest {
         self
     }
 
-    /// Set a positive deadline for waiting on the result. Already running
-    /// blocking work may continue after the caller times out.
+    /// Set a positive deadline for this search, including the initial scroll page.
+    /// Workers check the deadline during collection and between hits. An
+    /// operation in progress may finish after the caller receives a timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -224,14 +226,14 @@ impl SearchRequest {
         aggregation: impl Into<crate::Aggregation>,
     ) -> Self {
         self.aggregations
-            .get_or_insert_with(Map::new)
-            .insert(name.into(), aggregation.into().0);
+            .get_or_insert_with(|| Aggregations::Typed(Default::default()))
+            .insert(name.into(), aggregation.into());
         self
     }
 
     /// Replace all aggregation definitions with a map of Elasticsearch clauses.
     pub fn with_raw_aggregations(mut self, aggregations: Map<String, Value>) -> Self {
-        self.aggregations = Some(aggregations);
+        self.aggregations = Some(Aggregations::Raw(aggregations));
         self
     }
 
@@ -281,7 +283,7 @@ impl SearchRequest {
             Some(_) => return Err(AppError::Invalid("search_after must be an array".into())),
         };
         let aggregations = match obj.remove("aggs").or_else(|| obj.remove("aggregations")) {
-            Some(Value::Object(aggs)) => Some(aggs),
+            Some(Value::Object(aggs)) => Some(Aggregations::Raw(aggs)),
             None | Some(Value::Null) => None,
             Some(_) => return Err(AppError::Invalid("aggregations must be an object".into())),
         };

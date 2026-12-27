@@ -82,6 +82,11 @@ fn step_dotted_key<'a>(target: &'a str, key: &str) -> PathStep<'a> {
     }
 }
 
+/// Does this key or object path include the target at a dotted boundary?
+pub(super) fn is_path_prefix(prefix: &str, target: &str) -> bool {
+    !matches!(step_dotted_key(target, prefix), PathStep::Unrelated)
+}
+
 /// Visit the same dotted paths in an already decoded source. A visitor can
 /// stop early, for example when a field's analysis budget is exhausted.
 pub(super) fn visit_source_strings<'a>(
@@ -164,7 +169,7 @@ where
 }
 
 /// Deserializes a JSON object key with zero allocation when unescaped.
-struct KeyStr<'de>(Cow<'de, str>);
+pub(super) struct KeyStr<'de>(pub(super) Cow<'de, str>);
 
 impl<'de> de::Deserialize<'de> for KeyStr<'de> {
     #[inline]

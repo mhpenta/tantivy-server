@@ -10,7 +10,7 @@ The server supports a subset of the Elasticsearch v8 API. It sends the `X-Elasti
 |---|---|
 | Search and count | `/_search` and `/_count` accept a query body or a `q` URL parameter. A supplied `q` takes precedence. Use `/{index}/_search` or `/{index}/_count` to target specific indexes. |
 | Multiple searches | GET or POST to `/_msearch` or `/{index}/_msearch` with up to 32 NDJSON header and body pairs. See [batch searches and passage discovery](#batch-searches-and-passage-discovery). |
-| Pagination | `from + size` is limited to 10,000. Use `search_after` for deeper pages or a scroll for a fixed view of the results. |
+| Pagination | `from + size` is limited to 10,000. Use `search_after` for deeper pages. With a cursor, `from` skips additional matches after that cursor. A scroll pins a fixed view of the results. |
 | Scroll | Each page honors the original `track_total_hits` setting. Each keep-alive is limited to five minutes. A read-only key may continue or clear only its own scrolls. Clearing `_all` requires an administrator. The server rejects scroll requests with `from > 0`, `search_after`, `collapse`, or aggregations. |
 | Nested documents | The engine flattens objects into dotted fields. Conditions on different fields can match different objects in the same array. |
 | Native API | `/v1/indexes`, `/v1/bulk`, and `/v1/search` use their own request and response formats. |
@@ -51,7 +51,11 @@ The schema stores `_id` as an exact, sortable string and `_source` as JSON. A mu
 
 An index can declare `settings.index.sort` (or flat `index.sort.field` and `index.sort.order`) on one explicitly mapped `long`, `date`, `double` or `keyword` field with doc values. Tantivy sorts segments by that field at index and merge time. Boolean fields are unsupported.
 
-For a single `long` or `date` sort matching the index field and direction, the collector can stop after `from + size` live matches per segment. This requires `track_total_hits: false`, no scoring, no `search_after` and no aggregation that needs the remaining matches. Each document must have at most one value. When values are missing, the request must place them first for ascending order or last for descending order.
+The default `track_total_hits: true` returns an exact total. Setting it to `false` or zero disables counting. A positive threshold N reports exact totals through N and a lower bound of N once the engine finds match N + 1. Count-only searches can stop there. A relevance search can use the hits it already retained to prove the bound, or run a bounded count if its window was too small. Aggregations and other collectors that need every match still scan the full result set.
+
+For a single `long` or `date` sort matching the index field and direction, the collector can stop after `from + size` live matches per segment when tracking is disabled. With a threshold it also needs enough matches to prove the lower bound. Early termination requires no scoring, no `search_after` and no aggregation that needs the remaining matches. Each document must have at most one value. When values are missing, the request must place them first for ascending order or last for descending order.
+
+For unscored scrolls sorted by a single integer field with one value per document, later pages read blocks of sort values. The previous cursor and the worst hit in the full page heap bound the range that can still win a slot. Values on either boundary still go through the complete cursor comparison, including the index and document address.
 
 A `bool.boost` must be finite and nonnegative. A nested `function_score` checks its own `min_score` before the enclosing Boolean boost scales the score. Search, count, aggregations and delete by query use the same rule.
 
@@ -86,7 +90,7 @@ Supply a nonempty `queries` array. A document must match at least one clause. Th
 - Force merge is exempt from the default HTTP request timeout. Explicit closed index targets return HTTP 400. Wildcard and global targets skip closed indexes.
 - `GET` or `POST` to `/{index}/_disk_usage` or `/_disk_usage` inspects Tantivy's `Searcher::space_usage()` and returns total `store_size_in_bytes`, `num_docs`, `deleted_docs`, `segments`, per-component bytes (`store`, `postings`, `positions`, `termdict`, `fast_fields`, `fieldnorms`, `deletes`), and per-field totals. `GET /_stats` and `GET /{index}/_stats` also report live `docs.deleted` and `segments.count`.
 
-The query compiler resolves fields against each index's schema. The custom `intervals` query uses token positions for ordered phrases and proximity matches. Highlighting reads the original text before source filtering, so a response can include a highlighted passage while omitting the full text from `_source`.
+The query compiler resolves fields against each index's schema. The custom `intervals` query uses token positions for ordered phrases and proximity matches. Highlighting uses the original text even when a source filter omits it from the response.
 
 ### Query diagnostics
 
@@ -309,6 +313,8 @@ Highlight selection is independent of BM25 document scoring. Each field defaults
 
 Highlighting uses the mapped field's analyzer and the byte offsets of the original source. English stems retain their original spelling in the result. Phrase matching respects the positions of removed stop words and the extra position between indexed text values. Multi-fields read their parent's source path. Dotted keys and arrays of objects follow the same path rules as stored-source extraction.
 
+When a hit requests full `_source`, the highlighter borrows strings from the decoded document. With filtered or disabled `_source`, the engine reads the stored JSON once, collecting highlight text while building only the requested response fields. It skips unrelated values even inside nested arrays and objects. This saves JSON allocations after Tantivy has read the stored document. It does not reduce the bytes read from the store.
+
 The highlighter collects text up to `max_analyzed_offset` bytes per field, stopping at a UTF-8 character boundary. Keyword arrays are matched one value at a time. A field-level `encoder` overrides the request default. The HTML encoder escapes the source text while keeping the configured highlight tags intact.
 
 Each candidate passage is scored on the matches it displays, including matches shared with an overlapping passage. For a text field with multiple literal terms or phrases, each distinct matched word earns `1 / (1 + doc_freq)^RARITY_EXPONENT`. The highlighter looks up document frequencies in the same index snapshot used for the search. A single term, a single phrase, or a field with prefix or wildcard patterns skips rarity weighting.
@@ -353,6 +359,8 @@ The Rust search API changed in 0.2. The HTTP request format and persisted indexe
 
 `SearchRequest::default()` starts at offset zero, returns up to ten hits, tracks exact totals and includes the full source. Use `SearchRequest::new(query)` to apply those defaults to a query. Each builder takes ownership of the request. Omitting `with_timeout` leaves the search without a deadline. Both Rust and JSON requests reject a zero timeout.
 
+An explicit search timeout bounds the async wait. Blocking workers check the same deadline between shards, during query iteration, and while loading and decoding hits. An individual operation can finish after the caller times out. The engine discards partial results and leaves an expired initial scroll unpublished. Subsequent scroll pages have their own keep-alive and do not inherit that search deadline. The HTTP request timeout is a separate adapter setting.
+
 ```rust
 use tantivy_server::engine::{
     HighlightRequest, IndexSelection, MatchField, Query, SearchRequest, Sort,
@@ -381,7 +389,9 @@ Implicit relevance ordering omits sort keys. `Sort::score()` orders by descendin
 
 ### Mappings, groups and aggregations
 
-Use `Mapping` and `FieldMapping` for new indexes. A multi-field reads the same source value through different mappings. A nested object uses dotted paths. `CreateIndexRequest::with_mapping` preserves settings and aliases. You can also supply the original JSON through the request's `mappings` field.
+Use `Mapping` and `FieldMapping` for new indexes. A multi-field reads the same source value through different mappings. Use `Mapping::object` for nested source objects. `CreateIndexRequest::with_mapping` preserves settings and aliases. You can also supply the original JSON through the request's `mappings` field.
+
+`FieldMapping::with_subfield` returns a `MultiFieldMapping`. If a helper returns a field with subfields, use that return type. Chain more calls to `with_subfield` to add siblings. Each subfield must be a scalar `FieldMapping`. The JSON decoder rejects nested subfields and identifies the offending path.
 
 ```rust
 use tantivy_server_engine::{CreateIndexRequest, FieldMapping, Mapping};
@@ -418,9 +428,48 @@ if let Some(genres) = page.aggregation::<Buckets<&str>>("genres")? {
 
 The [typed API tests](../crates/engine/tests/typed_search.rs) demonstrate nested results, calendar histograms and inner-hit projections. `SearchResponse::aggregation` borrows the named result. A missing name yields `Ok(None)`. An empty average yields a `Metric` with `value: None`. A shape mismatch returns `AppError::AggregationResult` with the name and decoding error. Use `Metric<u64>` for integer counts.
 
-Use `Query::raw` and `Aggregation::raw` for individual Elasticsearch clauses. `with_raw_aggregations` replaces the whole aggregation map, while `with_aggregation` inserts or replaces one name. `with_raw_collapse` and `with_collapse` each replace the previous grouping request.
+Typed metrics, terms and calendar histograms keep their Rust types through collector selection. You can mix them with `Aggregation::raw` clauses at the top level or within a bucket. Use `Query::raw` for individual Elasticsearch queries. `with_raw_aggregations` replaces the whole aggregation map, while `with_aggregation` inserts or replaces one name. `with_raw_collapse` and `with_collapse` each replace the previous grouping request.
 
 **Error matching in embedded clients.** Request decoding, oversized pages and conflicting scroll options now have dedicated `AppError` variants (`InvalidJson`, `ResultWindow` and `ScrollConflict`). Use `is_validation_error()` to recognize invalid input, or match individual variants for more detail. Update exhaustive matches to account for the new variants. HTTP error status codes and exception names are unchanged.
+
+### Typed document retrieval
+
+Choose the document type at the read site. It must implement `DeserializeOwned + Send + 'static` because the engine returns owned documents from a blocking worker. Different searches can use different types on the same engine. The existing `search`, `scroll_page` and `get_document` methods still return JSON.
+
+```rust
+use serde::Deserialize;
+use tantivy_server_engine::{Engine, IndexSelection, Result, SearchRequest};
+
+#[derive(Deserialize)]
+struct Book {
+    title: String,
+    year: i64,
+}
+
+async fn read_books(engine: &Engine) -> Result<()> {
+    let index = engine.get_index("books").await?;
+    let one = index.get_document_typed::<Book>("1").await?;
+    if let Some(book) = one {
+        println!("{} ({})", book.title, book.year);
+    }
+
+    let page = engine.search_typed::<Book>(
+        IndexSelection::One("books"), SearchRequest::default()
+    ).await?;
+    for hit in page.hits {
+        if let Some(book) = hit.source {
+            println!("{} {}", hit.id, book.title);
+        }
+    }
+    Ok(())
+}
+```
+
+Use `engine.get_document_typed::<Book>("books", id)` to retain the resolved index name and ID. A missing ID gives an empty source. Full documents without highlighting decode directly from the stored JSON. Filtered hits decode from the projected JSON. Highlighting can read fields omitted from the returned source. With `_source: false`, no document is decoded into the requested Rust type.
+
+The same type applies to hits and inner hits. Select a type matching the requested fields, or make fields optional when projections differ. Disabling source returns `None`. Only documents on the final page must match the type. A mismatch returns `AppError::DocumentDecode` with the physical index, document ID and Serde error. Aggregations retain their independent result types.
+
+Continue a cursor with `scroll_page_typed::<Book>`. Use `search_typed_as` and `scroll_page_typed_as` to enforce a reader scope. A decoding failure leaves the current page available for retry, including through the JSON API. The [retrieval tests](../crates/engine/tests/typed_retrieval.rs) cover projections, multi-index pages and scroll retries.
 
 ### Targets and results
 
@@ -529,11 +578,13 @@ The HTTP adapter parses bulk framing. `Engine::prepare_bulk` captures one regist
 | `crates/engine/src/coordinator.rs` and `coordinator/shard.rs` | Request validation, shard execution, aggregation coordination and global pagination |
 | `crates/engine/src/search/plan.rs` | Mapping-dependent compilation, sort resolution and cursors |
 | `crates/engine/src/search.rs`, `search/executor.rs` and `search/count.rs` | Hit collection, segment parallelism and counts |
-| `crates/engine/src/search/hydrate.rs` | Stored fields, hit assembly, highlighting and named matches |
+| `crates/engine/src/search/distributed.rs` | Bounded cross-index ranking for searches and `top_hits` |
+| `crates/engine/src/search/deadline.rs` | Cooperative cancellation of timed queries and scorers |
+| `crates/engine/src/search/hydrate.rs` and `search/ids.rs` | Batched ID reads, stored fields, hit assembly, highlighting and named matches |
 | `crates/engine/src/search/sort.rs` and `top_k.rs` | Sort keys, cursor comparisons and bounded heaps |
 | `crates/engine/src/search/collector.rs` and `fast_sort.rs` | General and optimized numeric sort collectors |
 | `crates/engine/src/search/collapse.rs` and `search/collapse/` | Group heads, option validation, segment keys and inner hit ranking |
-| `crates/engine/src/search/source.rs` | Source projection for stored JSON and highlighted hits |
+| `crates/engine/src/search/source.rs` and `search/source/read.rs` | Source projection and streaming highlight extraction |
 | `crates/engine/src/scroll.rs` and `scroll/page.rs` | Cursor ownership and expiration, candidate collection and page hydration |
 | `src/backup/` | Admission, snapshot creation, manifest checks, retention, staged restore and storage backends |
 | `src/api/mod.rs` and `api/routes.rs` | Shared middleware, route groups and timeout exemptions |
@@ -542,6 +593,8 @@ The HTTP adapter parses bulk framing. `Engine::prepare_bulk` captures one regist
 
 HTTP handlers call `Engine` with logical index names. The catalog holds physical indexes and alias memberships in one registry. Routing resolves names under a shared lock, clones the selected handles, and releases the lock before any writer or search runs. An alias spanning multiple indexes can serve a search or count. An operation requiring exactly one target rejects it with HTTP 400. Bulk requests group actions by physical index and return results in input order, including individual routing failures.
 
-The coordinator pins local readers for hits and aggregations. A single index runs its plan directly. For multiple indexes it checks sort compatibility, merges hits, and applies the requested page globally. Collapsed groups include members from all participating readers before `inner_hits` pagination. A `post_filter` narrows hits and their total while aggregations still use the main query. V1 omits `total` when total tracking is disabled.
+The coordinator pins local readers for hits and aggregations. A single index runs its plan directly. For multiple indexes it checks sort compatibility and keeps a bounded heap of document addresses, scores and ordering keys. Both ordinary searches and `top_hits` select the global page before fetching its stored sources and computing highlights. When `_source` is disabled and highlighting is absent, the engine reads IDs from the fast field in batches by reader and segment, restoring page order afterwards. It falls back to the stored ID when the fast field has no value.
+
+Collapsed groups include members from all participating readers before `inner_hits` pagination. A `post_filter` narrows hits and their total while aggregations still use the main query. V1 omits `total` when total tracking is disabled.
 
 For an explicitly sorted multi-index search without a scroll, pass the **entire** `sort` array from the last hit back as `search_after`. The server appends an ascending document ID if the sort does not already include `_id`, then the index name. This distinguishes equal values even if indexes share document IDs. For example, sorting on `rank` may return `[7, "doc42", "east"]`. Start a new page sequence when upgrading from shorter multi-index cursors or changing the set of indexes. Single-index cursors keep their existing shape. Include `_id` in a single-index sort when other keys can tie.

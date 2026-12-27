@@ -97,18 +97,19 @@ fn lazy_fast_field_open_and_cache_reuse_across_segments() {
             searcher: &searcher,
             schema: &schema,
             index_name: "reports",
+            deadline: Deadline::default(),
+            fast_field_cache: Some(&cache),
             source_filter: &SourceFilter::All,
             highlight: None,
         },
         query: &EmptyQuery,
         from: 0,
         size: 10,
-        track_total_hits: true,
+        track_total_hits: CountMode::Exact,
         scores: ScoreMode::Skip,
         sort: &sort,
         search_after: None,
         collapse: None,
-        fast_field_cache: Some(&cache),
     };
     // 1. EmptyQuery (0 matching docs across all 3 segments) must NOT open any fast-field column.
     let empty = execute_single_index_hits(defaults, None).unwrap();
@@ -251,4 +252,69 @@ fn lazy_fast_field_open_and_cache_reuse_across_segments() {
     assert_eq!(merged_searcher.segment_readers().len(), 1);
     cache.retain_segments(&merged_searcher);
     assert_eq!(cache.len(), 0);
+}
+
+#[test]
+fn distributed_hydration_never_projects_discarded_candidates() {
+    let schema = CompiledSchema::from_es_definition(None, None).unwrap();
+    let index = Index::create_in_ram(schema.tantivy_schema.clone());
+    crate::schema::register_analyzers(&index);
+    let mut writer = index.writer_with_num_threads(1, 15_000_000).unwrap();
+    for (id, source) in [("a", r#"{"title":"winner"}"#), ("z", "invalid")] {
+        writer
+            .add_document(tantivy::doc!(schema.id_field => id, schema.source_field => source))
+            .unwrap();
+    }
+    writer.commit().unwrap();
+    let searcher = index.reader().unwrap().searcher();
+    let hit = HitContext {
+        searcher: &searcher,
+        schema: &schema,
+        index_name: "first",
+        deadline: Deadline::default(),
+        fast_field_cache: None,
+        source_filter: &SourceFilter::Filter {
+            includes: vec!["title".into()],
+            excludes: vec![],
+        },
+        highlight: None,
+    };
+    let readers = [
+        hit,
+        HitContext {
+            index_name: "second",
+            ..hit
+        },
+    ];
+    let run = |from| {
+        let mut page = CandidatePage::new(&SortOrder::Relevance, MergeOrder::Search, from + 1);
+        for (slot, id) in ["a", "z"].into_iter().enumerate() {
+            let query = TermQuery::new(
+                Term::from_field_text(schema.id_field, id),
+                IndexRecordOption::Basic,
+            );
+            page.collect(
+                slot,
+                SearchContext {
+                    hit: readers[slot],
+                    query: &query,
+                    from: 0,
+                    size: from + 1,
+                    track_total_hits: CountMode::Exact,
+                    scores: ScoreMode::Return,
+                    sort: &SortOrder::Relevance,
+                    search_after: None,
+                    collapse: None,
+                },
+                None,
+            )?;
+        }
+        page.finish(from, &readers)
+    };
+    let first = run(0).unwrap();
+    assert_eq!(first.total, 2);
+    assert_eq!(first.hits[0].id, "a");
+    assert!(
+        matches!(run(1), Err(crate::error::AppError::InvalidStoredSource { id, .. }) if id == "z")
+    );
 }

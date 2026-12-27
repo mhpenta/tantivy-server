@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 
 use super::{AggContext, BucketOrder, CalendarInterval};
 use crate::agg::options::or_default;
+use crate::aggregation::BucketAggregation;
 use crate::date_math::aggregation_date;
 use crate::error::{AppError, Result};
 use crate::schema::FieldKind;
@@ -31,16 +32,7 @@ impl<'a> DateInput<'a> {
     fn parse(raw: &'a Map<String, Value>, name: &str, shards: &[AggContext<'_>]) -> Result<Self> {
         let input = Self::deserialize(raw)
             .map_err(|_| AppError::Invalid(format!("{name} requires 'field'")))?;
-        if shards
-            .iter()
-            .find_map(|ctx| ctx.schema.field_spec(input.field))
-            .is_some_and(|spec| spec.kind != FieldKind::Date)
-        {
-            return Err(AppError::Invalid(format!(
-                "{name} field '{}' must be mapped as date",
-                input.field
-            )));
-        }
+        validate_date_field(input.field, name, shards)?;
         Ok(input)
     }
 
@@ -53,6 +45,19 @@ impl<'a> DateInput<'a> {
             format: self.format,
         })
     }
+}
+
+fn validate_date_field(field: &str, name: &str, shards: &[AggContext<'_>]) -> Result<()> {
+    if shards
+        .iter()
+        .find_map(|ctx| ctx.schema.field_spec(field))
+        .is_some_and(|spec| spec.kind != FieldKind::Date)
+    {
+        return Err(AppError::Invalid(format!(
+            "{name} field '{field}' must be mapped as date"
+        )));
+    }
+    Ok(())
 }
 
 pub(super) struct DateOptions<'a> {
@@ -70,6 +75,25 @@ pub(super) struct HistogramOptions<'a> {
 }
 
 impl<'a> HistogramOptions<'a> {
+    pub(super) fn calendar(
+        bucket: &'a BucketAggregation,
+        interval: CalendarInterval,
+        shards: &[AggContext<'_>],
+    ) -> Result<Self> {
+        validate_date_field(&bucket.field, "date_histogram", shards)?;
+        Ok(Self {
+            date: DateOptions {
+                field: &bucket.field,
+                tz: TimeZone::parse(None)?,
+                format: None,
+            },
+            interval,
+            min_doc_count: bucket.min_doc_count.unwrap_or(0),
+            order: bucket.order.unwrap_or(BucketOrder::KeyAsc),
+            extended_bounds: None,
+        })
+    }
+
     pub(super) fn parse(raw: &'a Map<String, Value>, shards: &[AggContext<'_>]) -> Result<Self> {
         let input = DateInput::parse(raw, "date_histogram", shards)?;
         let interval = input

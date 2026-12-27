@@ -18,7 +18,10 @@ use crate::fast_field_cache::FastFieldCache;
 use crate::highlight::HighlightRequest;
 use crate::query::CompiledQuery;
 use crate::schema::CompiledSchema;
-use crate::search::{ScoreMode, SortKeys, SortOrder, SortSpec, SourceFilter};
+use crate::search::{
+    Deadline, DecodeProjected, ScoreMode, ScrollPage, SortKeys, SortOrder, SortSpec, SourceFilter,
+};
+use serde::de::DeserializeOwned;
 
 const MAX_SCROLL_TTL: Duration = Duration::from_secs(300);
 const MAX_ACTIVE_SCROLLS: usize = 64;
@@ -246,15 +249,17 @@ impl ScrollManager {
         });
     }
 
-    pub(super) async fn start(
+    pub(super) async fn start<T: DeserializeOwned + Send + 'static>(
         &self,
         readers: Vec<ScrollReader>,
         request: SearchRequest,
         now_ms: i64,
-        ttl: Duration,
+        page: ScrollPage,
         owner: ScrollAccess,
-    ) -> Result<SearchResponse> {
-        Self::validate_ttl(ttl)?;
+        projected: DecodeProjected<T>,
+    ) -> Result<SearchResponse<T>> {
+        let ScrollPage { ttl, deadline } = page;
+        deadline.check()?;
         self.sweep_expired();
 
         let id = Uuid::new_v4().simple().to_string();
@@ -283,13 +288,16 @@ impl ScrollManager {
             id: Some(id.clone()),
         };
         let (context, page) = crate::blocking(move || {
+            deadline.check()?;
             let mut context = ScrollContext::plan(id, readers, request, now_ms, ttl)?;
-            let (page, next) = context.prepare_page()?;
+            let (page, next) = context.prepare_page(projected, deadline)?;
+            deadline.check()?;
             context.advance(next, None);
             Ok((context, page))
         })
         .await?;
 
+        deadline.check()?;
         // A clear, close or restore can invalidate the reservation during planning.
         let mut map = self.scrolls.lock();
         let entry = map
@@ -301,12 +309,13 @@ impl ScrollManager {
         Ok(page)
     }
 
-    pub(super) async fn continue_scroll(
+    pub(super) async fn continue_scroll<T: DeserializeOwned + Send + 'static>(
         &self,
         scroll_id: &str,
         ttl_override: Option<Duration>,
         access: ScrollAccess,
-    ) -> Result<SearchResponse> {
+        projected: DecodeProjected<T>,
+    ) -> Result<SearchResponse<T>> {
         if scroll_id.trim().is_empty() {
             return Err(AppError::Invalid("scroll_id is required".into()));
         }
@@ -329,7 +338,7 @@ impl ScrollManager {
             if Instant::now() > guard.expires_at {
                 return Err(AppError::ScrollNotFound);
             }
-            let (page, next) = guard.prepare_page()?;
+            let (page, next) = guard.prepare_page(projected, Deadline::default())?;
             Ok((guard, page, next))
         })
         .await;

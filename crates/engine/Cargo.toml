@@ -29,6 +29,8 @@ http = { workspace = true, optional = true }
 tz-rs = "0.7"
 tzdb = { version = "0.7", default-features = false }
 bytes = "1"
+indexmap = "2"
+smallvec = "1"
 unicode-segmentation = "1"
 
 [dev-dependencies]
@@ -37,3 +39,11 @@ futures-util = "0.3"
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "search"
+harness = false
+
+[[bench]]
+name = "search_alloc"
+harness = false

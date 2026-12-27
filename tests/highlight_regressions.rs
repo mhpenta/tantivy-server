@@ -4,7 +4,7 @@ use tantivy_server::{
     config::{DataConfig, WriterConfig},
     engine::{
         CreateIndexRequest, Engine, HighlightFieldConfig, HighlightRequest, IndexSelection, Query,
-        RefreshPolicy, SearchRequest,
+        RefreshPolicy, SearchRequest, SourceFilter,
     },
     error::Result,
 };
@@ -31,6 +31,7 @@ async fn snippets(field: &str, request: SearchRequest) -> Result<Vec<String>> {
                     "greek": {"type": "text"},
                     "words": {"type": "text", "analyzer": "english"},
                     "plain": {"type": "text", "fields": {"raw": {"type":"keyword"}}},
+                    "titles": {"type":"text", "fields":{"raw":{"type":"keyword"}}},
                     "tag": {"type":"keyword"},
                     "other":{"properties":{"label":{"type":"text"}}},
                     "escaped":{"type":"text"},
@@ -48,19 +49,31 @@ async fn snippets(field: &str, request: SearchRequest) -> Result<Vec<String>> {
                 "greek": "ΟΣ",
                 "words": "running fast red and blue",
                 "plain": "alpha",
+                "titles": ["Café \"news\"", "Café \"news\""],
                 "tag": ["Blue Sky", "RED SKY"],
                 "escaped": "<alpha>",
                 "other.label": "Ready",
-                "company": [{"name": "Star"}]
+                "company": [{"name": "Star", "private": "hidden"}]
             }),
             RefreshPolicy::WaitFor,
         )
         .await?;
-    let response = engine
-        .search(IndexSelection::One("examples"), request)
-        .await?;
-    engine.shutdown().await?;
+    let selection = IndexSelection::One("examples");
+    let response = engine.search(selection, request.clone()).await?;
     assert_eq!(response.hits.len(), 1, "query should return the fixture");
+    for filter in [
+        SourceFilter::None,
+        SourceFilter::Filter {
+            includes: vec!["company.*".into(), "plain".into()],
+            excludes: vec!["company.private".into()],
+        },
+    ] {
+        let page = engine
+            .search(selection, request.clone().with_source_filter(filter))
+            .await?;
+        assert_eq!(page.hits[0].highlight, response.hits[0].highlight);
+    }
+    engine.shutdown().await?;
     Ok(response.hits[0]
         .highlight
         .as_ref()
@@ -181,5 +194,29 @@ async fn typed_and_json_fragment_limits_agree() -> Result<()> {
     let json_fragments = snippets("plain", request).await?;
     assert_eq!(json_fragments.len(), 1);
     assert_eq!(snippets("plain", typed).await?, json_fragments);
+    Ok(())
+}
+
+#[tokio::test]
+async fn text_and_keyword_subfields_keep_independent_limits_on_escaped_array_values() -> Result<()>
+{
+    let request = SearchRequest::from_body(json!({
+        "query":{"bool":{"must":[
+            {"match":{"titles":"café"}},
+            {"term":{"titles.raw":"Café \"news\""}}
+        ]}},
+        "highlight":{"fields":{
+            "titles":{"max_analyzed_offset":5},
+            "titles.raw":{"number_of_fragments":1}
+        }}
+    }))?;
+    assert_eq!(
+        snippets("titles", request.clone()).await?,
+        ["<em>Café</em>"]
+    );
+    assert_eq!(
+        snippets("titles.raw", request).await?,
+        ["<em>Café \"news\"</em>"]
+    );
     Ok(())
 }
