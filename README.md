@@ -176,7 +176,10 @@ Excess requests get `429` with `Retry-After: 1` immediately. A batch counts as o
 
 ## Development
 
+Local development and CI use the Rust, rustfmt and Clippy versions pinned in [rust-toolchain.toml](rust-toolchain.toml). Update that file to upgrade them together. The minimum supported Rust version is declared separately in [Cargo.toml](Cargo.toml).
+
 ```bash
+rustup toolchain install
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace

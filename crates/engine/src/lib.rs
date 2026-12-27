@@ -237,15 +237,6 @@ impl Engine {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    mod concurrency_perf;
-    mod function_score;
-    mod query_semantics;
-    mod structural_queries;
-    mod text_queries;
-}
-
 /// Request fields that accept either a single value or an array.
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
@@ -281,4 +272,13 @@ pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> error::Result<T> + Send + 'static,
 ) -> error::Result<T> {
     tokio::task::spawn_blocking(work).await?
+}
+
+#[cfg(test)]
+mod tests {
+    mod concurrency_perf;
+    mod function_score;
+    mod query_semantics;
+    mod structural_queries;
+    mod text_queries;
 }
